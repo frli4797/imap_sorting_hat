@@ -189,8 +189,10 @@ With the standalone Compose binary, use `docker-compose` in the commands above.
 
 ## Account API and picker
 
-Install the project with `python -m pip install -e .` to get the `ish` command.
-Existing sorter commands such as `python -m ish.app --dry-run` work as before.
+Install the project and its runtime dependencies with `python -m pip install .`
+(or `python -m pip install -e .` for development). Run `ish --help` for sorter
+options or `ish accounts --help` for account commands. Existing sorter commands
+such as `python -m ish.app --dry-run` work as before.
 
 Create a private directory for the registry, then register an existing settings
 file with an explicit owner and display name.
@@ -206,8 +208,15 @@ ish accounts serve --registry ~/.ish-accounts/registry.sqlite
 Bootstrap prints an account summary. Repeating it with the same owner and the
 same canonical settings path retains the account ID and updates its display
 name. Register additional settings files for additional accounts. Display names
-can repeat. A registered file can belong to only one owner. Bootstrap records a
-path without reading or changing the settings file.
+can repeat. A registered file can belong to only one owner. Bootstrap reads the
+file as UTF-8 YAML and checks for a mapping with a nonempty `host` and
+`username`. The registry stores the path without copying credentials or
+changing the file.
+
+The registry must be owned by the account API service user and have mode
+`0600`. New files use this mode automatically. For an existing registry,
+take ownership as the intended service user and run `chmod 600` on the file
+before starting the API. Keep the registry in a private directory.
 
 The token command prints the owner's credential once. Store it privately.
 Issuing a new token replaces the existing token and revokes that owner's browser
@@ -237,6 +246,21 @@ Responses include only `id` and `display_name` for each account.
 `ISH_ACCOUNT_REGISTRY` to the initialized database and `ISH_ACCOUNT_HOSTS` to
 the comma-separated hostnames allowed to reach the app. The WSGI factory uses
 HTTPS-only session cookies by default.
+
+### Test the picker in Chromium
+
+Run the browser regression from the repository root in an environment with the
+project installed. It creates a temporary registry and serves it over loopback
+HTTP.
+
+```sh
+python -m pip install pytest==9.0.1 playwright==1.66.0
+python -m playwright install chromium
+ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py -k chromium
+```
+
+Set `ISH_TEST_BROWSER_EXECUTABLE` to an installed Chrome or Chromium executable
+to use it in place of Playwright's downloaded browser.
 
 ## Take care
 

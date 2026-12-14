@@ -17,6 +17,11 @@ from ish.account_api import COOKIE_NAME, create_app
 from ish.account_cli import main
 from ish.account_registry import SESSION_SECONDS, AccountRegistry
 
+LEGACY_SETTINGS = (
+    "host: imap.example.test\nusername: sample@example.test\n"
+    "password: fixture-imap-secret\nopenai_api_key: fixture-embedding-secret\n"
+)
+
 
 @pytest.fixture
 def accounts(tmp_path):
@@ -25,7 +30,7 @@ def accounts(tmp_path):
     summaries = []
     for index, owner in enumerate(("alice", "alice", "bob")):
         path = tmp_path / f"legacy-{index}.yaml"
-        path.write_text("password: imap-secret\nopenai_api_key: embedding-secret\n")
+        path.write_text(LEGACY_SETTINGS)
         summaries.append(registry.bootstrap(owner, "Work", path))
     tokens = {owner: registry.issue_token(owner) for owner in ("alice", "bob", "empty")}
     return registry, summaries, tokens
@@ -173,10 +178,10 @@ def test_cli_queries_api_without_initializing_sorter(url, accounts, tmp_path):
     assert not config_dir.exists()
 
 
-def test_bootstrap_is_repeatable_without_reading_config_or_initializing_sorter(tmp_path, capsys):
+def test_bootstrap_is_repeatable_without_modifying_config_or_initializing_sorter(tmp_path, capsys):
     database = tmp_path / "registry.sqlite"
     legacy = tmp_path / "settings.yaml"
-    legacy.write_text("legacy-password: hidden\n")
+    legacy.write_text(LEGACY_SETTINGS)
 
     def bootstrap(owner, display_name):
         return main([
@@ -191,15 +196,16 @@ def test_bootstrap_is_repeatable_without_reading_config_or_initializing_sorter(t
     assert before.id == after.id and after.display_name == "Renamed"
     assert bootstrap("bob", "Other") == 1
     assert AccountRegistry(database).list_accounts("bob") == []
-    assert legacy.read_text() == "legacy-password: hidden\n"
+    assert legacy.read_text() == LEGACY_SETTINGS
     assert sorted(path.name for path in tmp_path.iterdir()) == ["registry.sqlite", "settings.yaml"]
-    assert "hidden" not in repr(capsys.readouterr())
+    assert "fixture-imap-secret" not in repr(capsys.readouterr())
 
 
 def test_initialization_rejects_an_existing_sorter_database(tmp_path):
     path = tmp_path / "cache.sqlite"
     with sqlite3.connect(path) as database:
         database.execute("CREATE TABLE messages (uid INTEGER)")
+    path.chmod(0o600)
     with pytest.raises(ValueError, match="not an ish account registry"):
         AccountRegistry(path).initialize()
 
@@ -208,7 +214,7 @@ def test_failed_bootstrap_rolls_back_owner_and_can_be_retried(tmp_path):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     registry.initialize()
     config = tmp_path / "settings.yaml"
-    config.write_text("password: untouched\n")
+    config.write_text(LEGACY_SETTINGS)
     with sqlite3.connect(registry.path) as db:
         db.execute("""CREATE TRIGGER interrupt_bootstrap BEFORE INSERT ON accounts
                       BEGIN SELECT RAISE(ABORT, 'interrupted bootstrap'); END""")
@@ -223,3 +229,113 @@ def test_failed_bootstrap_rolls_back_owner_and_can_be_retried(tmp_path):
 
     recovered = registry.bootstrap("alice", "Work", config)
     assert registry.bootstrap("alice", "Work", config) == recovered
+
+
+@pytest.mark.parametrize("contents", [
+    b"",
+    b"[]\n",
+    b"unrelated: true\n",
+    b"host: imap.example.test\nusername: []\n",
+    b"host: imap.example.test\nusername: [fixture-imap-secret\n",
+    b"\xff\xfe\xff",
+])
+def test_invalid_legacy_settings_create_no_registration(tmp_path, contents, capsys):
+    database = tmp_path / "registry.sqlite"
+    legacy = tmp_path / "settings.yaml"
+    legacy.write_bytes(contents)
+    args = [
+        "bootstrap", "--registry", str(database), "--owner", "alice",
+        "--config", str(legacy), "--display-name", "Work",
+    ]
+    assert main(args) == 1
+    assert not database.exists()
+    assert legacy.read_bytes() == contents
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Legacy settings must be" in output.err
+    assert "fixture-imap-secret" not in output.err
+
+    registry = AccountRegistry(database)
+    registry.initialize()
+    assert main(args) == 1
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT id FROM owners").fetchall() == []
+        assert db.execute("SELECT id FROM accounts").fetchall() == []
+
+
+def test_bootstrap_refuses_registry_as_legacy_settings(tmp_path):
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    registry.initialize()
+    alias = tmp_path / "settings.yaml"
+    alias.hardlink_to(registry.path)
+    for path in (registry.path, alias):
+        with pytest.raises(ValueError, match="Choose the legacy settings file"):
+            registry.bootstrap("alice", "Work", path)
+    assert registry.list_accounts("alice") == []
+
+
+def test_registry_rejects_unsafe_permissions_before_adoption_or_startup(tmp_path):
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    registry.initialize()
+    assert registry.path.stat().st_mode & 0o777 == 0o600
+
+    registry.path.chmod(0o644)
+    for operation in (registry.initialize, registry.check_schema, lambda: create_app(registry.path)):
+        with pytest.raises(ValueError, match="chmod 600"):
+            operation()
+    assert registry.path.stat().st_mode & 0o777 == 0o644
+
+    registry.path.chmod(0o600)
+    registry.initialize()
+    registry.check_schema()
+    assert create_app(registry.path)
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_account_picker_in_chromium(url, accounts):
+    from playwright.sync_api import expect, sync_playwright
+
+    _, (first, second, foreign), tokens = accounts
+    executable = os.environ.get("ISH_TEST_BROWSER_EXECUTABLE")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=executable)
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(url)
+
+        credential = page.get_by_label("Account credential")
+        sign_in = page.get_by_role("button", name="Sign in")
+        status = page.get_by_role("status")
+        expect(credential).to_be_focused()
+        credential.fill("invalid")
+        sign_in.click()
+        expect(status).to_have_text("The account credential is invalid.")
+
+        credential.fill(tokens["alice"])
+        sign_in.click()
+        picker = page.get_by_label("Select an account")
+        options = picker.locator("option")
+        expect(options).to_have_count(3)
+        assert sorted(options.all_text_contents()[1:]) == sorted([
+            f"Work · {first.id}", f"Work · {second.id}",
+        ])
+        for summary in (first, second):
+            picker.select_option(summary.id)
+            expect(page.locator("#account-id")).to_have_text(summary.id)
+        foreign_response = page.request.get(f"{url}/v1/accounts/{foreign.id}")
+        assert foreign_response.status == 404
+
+        page.reload()
+        expect(picker).to_be_visible()
+        expect(options).to_have_count(3)
+        picker.select_option(first.id)
+        expect(page.locator("#account-id")).to_have_text(first.id)
+
+        page.get_by_role("button", name="Sign out").click()
+        expect(credential).to_be_focused()
+        expect(status).to_have_text("Signed out.")
+        expect(picker).to_be_hidden()
+        assert page.request.get(f"{url}/v1/accounts").status == 401
+        assert not errors
+        browser.close()

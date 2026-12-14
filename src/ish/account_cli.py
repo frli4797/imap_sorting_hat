@@ -97,13 +97,12 @@ def main(argv: list[str]) -> int:
             create_app(registry.path, secure_cookie=False).run(
                 host="127.0.0.1", port=args.port, debug=False,
             )
+        elif args.action == "bootstrap":
+            account = registry.bootstrap(args.owner, args.display_name, args.config)
+            print(json.dumps(asdict(account)))
         else:
             registry.initialize()
-            if args.action == "bootstrap":
-                account = registry.bootstrap(args.owner, args.display_name, args.config)
-                print(json.dumps(asdict(account)))
-            else:
-                print(registry.issue_token(args.owner))
+            print(registry.issue_token(args.owner))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1

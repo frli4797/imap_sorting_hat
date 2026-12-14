@@ -5,11 +5,14 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
+
+import yaml
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
 SESSION_SECONDS = 8 * 60 * 60
@@ -37,9 +40,20 @@ class AccountRegistry:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
 
+    def _check_permissions(self) -> None:
+        """Require a private regular file owned by the account API operator."""
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Choose a regular file for the account registry.")
+        if info.st_uid != os.geteuid():
+            raise ValueError("Run as the registry owner or transfer ownership to the API service user.")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("Account registry permissions must be private. Run chmod 600 on the registry file.")
+
     @contextmanager
     def _connect(self):
-        """Open an existing database and close it after commit or rollback."""
+        """Open a private registry and close it after commit or rollback."""
+        self._check_permissions()
         connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
@@ -50,8 +64,15 @@ class AccountRegistry:
 
     def initialize(self) -> None:
         """Create a private registry file and initialize its schema once."""
-        descriptor = os.open(self.path, os.O_CREAT | os.O_RDONLY, 0o600)
-        os.close(descriptor)
+        try:
+            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                os.fchmod(descriptor, 0o600)
+            finally:
+                os.close(descriptor)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
@@ -86,14 +107,32 @@ class AccountRegistry:
             if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
                 raise ValueError("The specified database is not an ish account registry.")
 
+    def _validate_legacy_config(self, config: Path) -> Path:
+        """Check the legacy YAML account fields without loading sorter settings."""
+        path = config.expanduser().resolve(strict=True)
+        if path == self.path or (self.path.exists() and path.samefile(self.path)):
+            raise ValueError("Choose the legacy settings file, not the account registry.")
+        if not path.is_file():
+            raise ValueError("Choose a regular legacy settings file.")
+        try:
+            with path.open(encoding="utf-8") as file:
+                settings = yaml.safe_load(file)
+        except (UnicodeError, yaml.YAMLError):
+            raise ValueError("Legacy settings must be valid UTF-8 YAML.") from None
+        if not isinstance(settings, dict) or not all(
+            isinstance(settings.get(key), str) and settings[key].strip()
+            for key in ("host", "username")
+        ):
+            raise ValueError("Legacy settings must be a YAML mapping with a nonempty host and username.")
+        return path
+
     def bootstrap(self, owner: str, display_name: str, config: Path) -> AccountSummary:
-        """Register a legacy settings path without loading its contents."""
+        """Validate legacy settings and atomically register their canonical path."""
         owner, display_name = owner.strip(), display_name.strip()
         if not owner or not display_name:
             raise ValueError("Owner and display name must be nonempty.")
-        config_path = config.expanduser().resolve(strict=True)
-        if not config_path.is_file():
-            raise ValueError("Choose a legacy settings file.")
+        config_path = self._validate_legacy_config(config)
+        self.initialize()
         with self._connect() as db:
             db.execute("INSERT INTO owners(id) VALUES (?) ON CONFLICT(id) DO NOTHING", (owner,))
             row = db.execute(

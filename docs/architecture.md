@@ -144,5 +144,6 @@ commands, and the browser picker share the account-summary contract. The
 registry checks ownership in its SQL lookups and only returns account IDs and
 display names. Bearer credentials and browser sessions resolve to the same
 owner ID. The registry stores a canonical reference to each registered settings
-file for future account operations. It does not read settings or construct the
-sorter, mailbox, embedding, cache, or model services.
+file for future account operations. Bootstrap validates the account fields in
+the YAML before registering its path. Account discovery only opens the registry.
+Neither path constructs the sorter, mailbox, embedding, cache, or model services.
