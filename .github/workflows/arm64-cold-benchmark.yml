@@ -1,0 +1,93 @@
+name: One-off cold ARM64 build benchmark
+
+on:
+  push:
+    branches: [benchmark/arm64-cold-53d1f96]
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    name: ${{ matrix.label }}
+    timeout-minutes: 20
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Native ARM64
+            runner: ubuntu-24.04-arm
+            host: aarch64
+          - label: x64 with ARM64 QEMU
+            runner: ubuntu-24.04
+            host: x86_64
+    steps:
+      - name: Check out the exact source revision
+        uses: actions/checkout@v6
+        with:
+          ref: 53d1f96105e716942e5e16d26610ef5fc85a5209
+          persist-credentials: false
+      - name: Register ARM64 emulation on x64
+        if: matrix.host == 'x86_64'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Set up a fresh BuildKit builder
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2
+          cache-binary: false
+      - name: Record environment and pin the same base image
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_HOST"
+          printf 'Source SHA: %s\nRunner image: %s %s\n' "$(git rev-parse HEAD)" "$ImageOS" "$ImageVersion"
+          uname -a
+          printf 'vCPUs: %s\n' "$(nproc)"
+          docker version
+          docker buildx version
+          docker buildx inspect --bootstrap
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          path = Path("Dockerfile")
+          source = path.read_text()
+          base = "FROM python:3.13-slim"
+          digest = "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
+          assert source.count(base) == 2
+          path.write_text(source.replace(base, f"{base}@{digest}"))
+          print(f"Base image digest: {digest}")
+          print(f"Pinned Dockerfile SHA256: {hashlib.sha256(path.read_bytes()).hexdigest()}")
+          PY
+      - name: Time a cold ARM64 OCI build
+        run: |
+          /usr/bin/time -f 'COLD_BUILD_WALL_SECONDS=%e' docker buildx build \
+            --platform linux/arm64 --no-cache --progress plain --provenance=false \
+            --output "type=oci,dest=$RUNNER_TEMP/arm64-image.tar" .
+      - name: Verify the local ARM64 OCI export
+        run: |
+          python3 - "$RUNNER_TEMP/arm64-image.tar" <<'PY'
+          import json
+          import sys
+          import tarfile
+
+          with tarfile.open(sys.argv[1]) as archive:
+              def read(path):
+                  return json.load(archive.extractfile(path))
+
+              def read_blob(digest):
+                  return read("blobs/" + digest.replace(":", "/"))
+
+              entries = read("index.json")["manifests"]
+              while len(entries) == 1 and entries[0]["mediaType"] == "application/vnd.oci.image.index.v1+json":
+                  entries = read_blob(entries[0]["digest"])["manifests"]
+              manifest, = entries
+              config = read_blob(read_blob(manifest["digest"])["config"]["digest"])
+              assert (config["os"], config["architecture"]) == ("linux", "arm64")
+              assert config["config"]["Cmd"] == ["python", "-m", "ish.app"]
+              print(f"Verified linux/arm64 local OCI image and default sorter command: {manifest['digest']}")
+          PY
