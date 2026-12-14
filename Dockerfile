@@ -10,21 +10,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy project metadata first for better caching
+# Cache dependencies independently of application code and release metadata.
+COPY requirements.txt .
+RUN pip install --upgrade pip && \
+    pip install -r requirements.txt
+
+# Install the application from the current source and metadata.
 COPY pyproject.toml ./
 COPY README.md .
 COPY LICENSE .
-
-# Copy application code
 COPY src/ src/
-
-# Cipy requirements file
-COPY requirements.txt .
-
-# Install the package (no dev deps)
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt && \
-    pip install .
+RUN pip install --no-deps . && pip check
 
 # ============================
 # 2. Runtime image
