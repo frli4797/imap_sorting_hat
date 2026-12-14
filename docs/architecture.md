@@ -136,3 +136,14 @@ Design pressure this creates now:
 - avoid mixing terminal interaction with application services
 - prefer interfaces that could later support API and UI callers
 - avoid persistence assumptions that hard-code a forever single-user model
+
+## Account discovery
+
+The account API is a separate WSGI entry point. The API, the HTTP account
+commands, and the browser picker share the account-summary contract. The
+registry checks ownership in its SQL lookups and only returns account IDs and
+display names. Bearer credentials and browser sessions resolve to the same
+owner ID. The registry stores a canonical reference to each registered settings
+file for future account operations. Bootstrap validates the account fields in
+the YAML before registering its path. Account discovery only opens the registry.
+Neither path constructs the sorter, mailbox, embedding, cache, or model services.
