@@ -70,17 +70,93 @@ options:
   -h, --help            show this help message and exit
   --learn-folders, -l   Learn based on the contents of the destination folders
   --interactive, -i     Prompt user before moving anything
-  --dry-run, -n         Don't actually move emails
+  --dry-run, -n         Preview moves using read-only IMAP and a separate cache and model
   --daemon, -D          Run in daemon/polling mode
   --config-path, -C CONFIG_PATH
                         Path for config file and data. Will default to /Users/fredriklilja/.ish
   --verbose, -v         Verbose/debug mode
 ```
 
-### In Docker
+### Run production and simulation side by side
 
-You can also run **ish** in a Docker container.
-`docker run -it  -v ./.ish:/opt/ish/config -e ISH_DAEMON=True -e ISH_DEBUG=True -e ISH_LEARN=True frli4797/ish`
+Start each command in its own terminal or service. Both can use the same
+`settings.yaml`.
+
+```sh
+# Production
+python -m ish.app --daemon
+
+# Read-only simulation on a different metrics port
+ISH_METRICS_PORT=9101 python -m ish.app --daemon --dry-run
+```
+
+In dry-run mode, **ish** opens IMAP folders read-only and fetches messages without
+marking them as read. It indexes messages, trains a classifier as needed, and
+logs proposed moves. Its cache and model live in the `simulation/` subdirectory
+of the configured data directory (by default `~/.ish/data/simulation/`). The
+first run builds its own index and may send message text to OpenAI for embeddings.
+
+For a persistent simulation service, set `ISH_DRY_RUN=1` or set `dry_run: true`
+in a separate `settings.yaml` and start it with `--config-path /path/to/simulation-config`.
+Use an unset `ISH_DRY_RUN` and omit `--dry-run` for production. You can also set
+`ISH_METRICS_PORT=` to disable the simulation metrics listener.
+
+Both processes see the mailbox as it exists when they poll. Production may move
+a message before simulation sees it, and simulation may report the same proposal
+on successive polls. For repeatable development runs, use a dedicated test
+mailbox and separate configuration. The local mailbox fixture test exercises
+sorting and simulation with fake IMAP and embeddings.
+
+### Production in Docker
+
+```sh
+docker build -t ish:local .
+docker run -d --name ish-live -p 9100:9100 -v "$PWD/.ish:/opt/ish/config" \
+  -e ISH_CONFIG_PATH=/opt/ish/config -e ISH_DAEMON=1 ish:local
+```
+
+### Simulation with Docker Compose
+
+From the repository root, create a local simulation configuration.
+
+```sh
+mkdir -p .ish-simulation
+cp config/settings.simulation.example.yaml .ish-simulation/settings.yaml
+```
+
+Fill in the dedicated test mailbox credentials, folders, and staging OpenAI
+key. Keep `data_directory: /var/lib/ish` to use the Compose volumes. For initial
+training, put at least two messages in each of two destination folders. Leave
+unread samples in a source folder to exercise classification. The config
+file is ignored by Git and mounted read-only. You can point another checkout
+at the same staging settings using `ISH_SIMULATION_SETTINGS=/absolute/path/to/settings.yaml`.
+When reusing settings with an absolute `data_directory`, set
+`ISH_SIMULATION_DATA_DIR` to that container path so the named volume covers it.
+If the settings omit `data_directory` or leave it empty, use
+`ISH_SIMULATION_DATA_DIR=/etc/ish-simulation/data`.
+
+Run the staging service continuously.
+
+```sh
+docker compose -f compose.simulation.yaml up --build -d simulation
+docker compose -f compose.simulation.yaml logs -f simulation
+```
+
+For a one-shot check of the current checkout, build and run a single read-only
+pass in the foreground.
+
+```sh
+docker compose -f compose.simulation.yaml run --build --rm -T simulation-check
+```
+
+The check exits after one pass and removes its container. It uses its own
+persistent cache and model volume, so it can run alongside the daemon and reuse
+embeddings on later checks. Use a distinct Compose project name with `-p` for
+concurrent worktrees or a check with fresh state. Both services use the
+configured test mailbox and call OpenAI for uncached embeddings.
+
+For an offline check, run `pytest tests/test_local_mailbox_workflow.py`.
+With the standalone Compose binary, use `docker-compose` in the commands above.
 
 ## Take care
 

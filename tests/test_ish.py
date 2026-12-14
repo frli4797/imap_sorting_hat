@@ -73,6 +73,7 @@ def test_move_messages_calls_imap_move_when_not_dry_run():
 def test_ish_reads_thresholds_from_settings(monkeypatch):
     fake_settings = SimpleNamespace(
         data_directory="/tmp/data",
+        dry_run=False,
         source_folders=["INBOX"],
         destination_folders=["Important"],
         ignore_folders=[],
@@ -132,6 +133,7 @@ def test_init_skips_migration_without_legacy_cache(monkeypatch, tmp_path):
 def test_run_calls_learn_when_no_model_file(tmp_path, monkeypatch):
     fake_settings = SimpleNamespace(
         data_directory="/tmp/data",
+        dry_run=False,
         source_folders=["INBOX"],
         destination_folders=["Important"],
         ignore_folders=[],
@@ -161,6 +163,7 @@ def test_run_retrains_when_existing_model_has_mismatched_embedding_profile(tmp_p
     data_dir.mkdir()
     fake_settings = SimpleNamespace(
         data_directory=str(data_dir),
+        dry_run=False,
         source_folders=["INBOX"],
         destination_folders=["Important"],
         ignore_folders=[],

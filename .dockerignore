@@ -1,0 +1,11 @@
+# Send only the inputs copied by the Dockerfile to the builder.
+*
+!Dockerfile
+!LICENSE
+!README.md
+!pyproject.toml
+!requirements.txt
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]

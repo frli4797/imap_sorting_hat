@@ -147,9 +147,9 @@ class ClassificationService:
             uids = [message["uid"] for message in message_list]
             if self._dry_run:
                 if uids:
-                    self._logger.debug(
-                        "Dry run. WOULD have moved UID %s from %s to %s",
-                        uids,
+                    self._logger.info(
+                        "Dry run. Would move %i from %s to %s",
+                        len(uids),
                         folder,
                         dest_folder,
                     )

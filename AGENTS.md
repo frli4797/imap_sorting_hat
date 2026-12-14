@@ -30,6 +30,8 @@ This is the main repo guidance for Codex and similar coding agents.
   - `pytest tests/test_ish.py`
   - `pytest tests/test_imap.py`
   - `pytest tests/test_settings.py tests/test_metrics.py`
+  - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
+- With explicit authorization to use the staging mailbox and OpenAI, run one Compose simulation pass with `docker compose -f compose.simulation.yaml run --build --rm -T simulation-check`. See [staging setup](README.md#simulation-with-docker-compose).
 - Current code entry point: `python -m ish.app`
 
 Notes:
@@ -90,6 +92,7 @@ For longer-lived context, see:
 
 - When practical, pair code changes with unit tests or non-regression tests that cover the new behavior or the bug being fixed.
 - If a code change is not paired with tests, explain why the test was skipped or why it was not practical.
+- Add concise docstrings for new or changed public and private classes, functions, and methods when they carry behavior, workflow, or domain meaning. Prefer comments that explain purpose and intent for human readers over line-by-line narration.
 - For mail movement behavior, think through `ClassificationService.move_messages()` and `ImapHandler.move()` together.
 - For fetch and embedding work, preserve the cache-first flow across `MessageRepository` and `EmbeddingStore`.
 - For persistence changes, account for the current SQLite cache schema and the legacy shelve migration path.

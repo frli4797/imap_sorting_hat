@@ -68,12 +68,21 @@ def test_parse_mesg_present_and_missing_keys():
 
 
 
-def make_handler_with_mock_conn():
+def make_handler_with_mock_conn(readonly=False):
     # Build a handler and attach a mock imap client
-    handler = ImapHandler(settings=mock.MagicMock(), readonly=False)
+    handler = ImapHandler(settings=mock.MagicMock(), readonly=readonly)
     conn = mock.MagicMock()
     handler._ImapHandler__imap_conn = conn
     return handler, conn
+
+
+def test_readonly_handler_rejects_moves_before_sending_imap_commands():
+    handler, conn = make_handler_with_mock_conn(readonly=True)
+
+    with pytest.raises(PermissionError, match="read-only IMAP"):
+        handler.move("INBOX", [1], "Archive")
+
+    assert conn.mock_calls == []
 
 
 def test_move_non_iterable_raises_value_error():

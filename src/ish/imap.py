@@ -229,7 +229,12 @@ class ImapHandler:
         ),
     )
     def __fetch_batch(self, uid_batch: list):
-        return self.__imap_conn.fetch(uid_batch, [HEADER_KEY, BODY_KEY])
+        """Fetch message parts, using PEEK to protect read status in read-only mode."""
+        fields = [HEADER_KEY, BODY_KEY]
+        if self.__readonly:
+            # The server still returns BODY[...] keys for BODY.PEEK[...] requests.
+            fields = [field.replace(b"BODY[", b"BODY.PEEK[", 1) for field in fields]
+        return self.__imap_conn.fetch(uid_batch, fields)
 
     @backoff.on_exception(
         backoff.expo,
@@ -278,7 +283,7 @@ class ImapHandler:
         flag_messages=True,
         flag_unseen=True,
     ) -> int:
-        """Move a message from one folder to another
+        """Move messages from one folder to another on a writable connection.
 
         Args:
             folder (str): source folder
@@ -289,6 +294,9 @@ class ImapHandler:
         Returns:
             int: number of messages moved
         """
+        if self.__readonly:
+            raise PermissionError("Cannot move messages on a read-only IMAP connection")
+
         # Accept any iterable of uids except str/bytes; normalize to list
         from collections.abc import Iterable
         if isinstance(uids, (str, bytes)) or not isinstance(uids, Iterable):
