@@ -208,8 +208,9 @@ ish accounts serve --registry ~/.ish-accounts/registry.sqlite
 Bootstrap prints an account summary. Repeating it with the same owner and the
 same canonical settings path retains the account ID and updates its display
 name. Register additional settings files for additional accounts. Display names
-can repeat. A registered file can belong to only one owner. Bootstrap reads the
-file as UTF-8 YAML and checks for a mapping with a nonempty `host` and
+can repeat. A registered file can belong to only one owner. Bootstrap requires a
+settings file with a single hard link so aliases cannot create separate
+registrations. It reads the file as UTF-8 YAML and checks for a mapping with a nonempty `host` and
 `username`. The registry stores the path without copying credentials or
 changing the file.
 

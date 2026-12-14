@@ -274,6 +274,27 @@ def test_bootstrap_refuses_registry_as_legacy_settings(tmp_path):
     assert registry.list_accounts("alice") == []
 
 
+def test_bootstrap_refuses_hard_link_to_another_owners_settings(tmp_path):
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    config = tmp_path / "settings.yaml"
+    config.write_text(LEGACY_SETTINGS)
+    alice = registry.bootstrap("alice", "Work", config)
+
+    alias = tmp_path / "alias.yaml"
+    alias.hardlink_to(config)
+    with pytest.raises(ValueError, match="single hard link"):
+        registry.bootstrap("bob", "Other", alias)
+
+    with sqlite3.connect(registry.path) as db:
+        assert db.execute("SELECT id FROM owners").fetchall() == [("alice",)]
+        assert db.execute("SELECT id, owner_id, config_path FROM accounts").fetchall() == [
+            (alice.id, "alice", str(config.resolve())),
+        ]
+    assert registry.get_account("alice", alice.id) == alice
+    alias.unlink()
+    assert registry.bootstrap("alice", "Work", config) == alice
+
+
 def test_registry_rejects_unsafe_permissions_before_adoption_or_startup(tmp_path):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     registry.initialize()

@@ -107,7 +107,7 @@ class AccountRegistry:
             if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
                 raise ValueError("The specified database is not an ish account registry.")
 
-    def _validate_legacy_config(self, config: Path) -> Path:
+    def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result]:
         """Check the legacy YAML account fields without loading sorter settings."""
         path = config.expanduser().resolve(strict=True)
         if path == self.path or (self.path.exists() and path.samefile(self.path)):
@@ -116,6 +116,7 @@ class AccountRegistry:
             raise ValueError("Choose a regular legacy settings file.")
         try:
             with path.open(encoding="utf-8") as file:
+                identity = os.fstat(file.fileno())
                 settings = yaml.safe_load(file)
         except (UnicodeError, yaml.YAMLError):
             raise ValueError("Legacy settings must be valid UTF-8 YAML.") from None
@@ -124,16 +125,22 @@ class AccountRegistry:
             for key in ("host", "username")
         ):
             raise ValueError("Legacy settings must be a YAML mapping with a nonempty host and username.")
-        return path
+        return path, identity
 
     def bootstrap(self, owner: str, display_name: str, config: Path) -> AccountSummary:
         """Validate legacy settings and atomically register their canonical path."""
         owner, display_name = owner.strip(), display_name.strip()
         if not owner or not display_name:
             raise ValueError("Owner and display name must be nonempty.")
-        config_path = self._validate_legacy_config(config)
+        config_path, validated = self._validate_legacy_config(config)
         self.initialize()
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = config_path.stat()
+            if not os.path.samestat(validated, current):
+                raise ValueError("The legacy settings file was replaced during validation. Retry bootstrap.")
+            if current.st_nlink != 1:
+                raise ValueError("Legacy settings must have a single hard link before registration.")
             db.execute("INSERT INTO owners(id) VALUES (?) ON CONFLICT(id) DO NOTHING", (owner,))
             row = db.execute(
                 """INSERT INTO accounts(id, owner_id, display_name, config_path)
