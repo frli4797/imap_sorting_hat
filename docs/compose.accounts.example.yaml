@@ -1,0 +1,30 @@
+# Copy to compose.yaml in a dedicated directory alongside api.env and .env.
+# The local API image and its Gunicorn command are built in docs/migration.md.
+services:
+  api:
+    image: ${API_IMAGE:?Set API_IMAGE in .env}
+    pull_policy: never
+    user: "${API_UID:?Set API_UID}:${API_GID:?Set API_GID}"
+    env_file: ./api.env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - type: bind
+        source: ${WORK_YAML:?Set WORK_YAML to the existing settings.yaml}
+        target: /config/work/settings.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./registry
+        target: /var/lib/ish/accounts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./keys
+        target: /run/ish-keys
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    stop_grace_period: 60s

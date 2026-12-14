@@ -18,6 +18,9 @@ This is copied (but not forked) from @kenseehart/[imap_sorting_hat](https://gith
 
 ## Configuring
 
+Already running ish? See the [Docker and Compose migration guide](docs/migration.md)
+for existing volumes, the account API and rollback.
+
 To configure **ish** there needs to be a directory in which **ish** will put e-mail text and cached embeddings, used to train the model. It will also store the model as a pickle. Per default all these things will be contained within a directory, `${HOME}/.ish`
 
 ```text
@@ -137,6 +140,10 @@ mailbox and separate configuration. The local mailbox fixture test exercises
 sorting and simulation with fake IMAP and embeddings.
 
 ### Production in Docker
+
+To add the web UI to an existing sorter, follow the
+[Docker migration guide](docs/migration.md) and its
+[Compose example](docs/compose.accounts.example.yaml).
 
 ```sh
 docker build -t ish:local .
