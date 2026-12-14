@@ -13,6 +13,17 @@ const previewButton = document.querySelector("#preview-button");
 const previewStatus = document.querySelector("#preview-status");
 const previewResults = document.querySelector("#preview-results");
 const previewRows = previewResults.querySelector("tbody");
+const reviewMoves = document.querySelector("#review-moves");
+const recoverMoves = document.querySelector("#recover-moves");
+const moveStatus = document.querySelector("#move-status");
+const moveResults = document.querySelector("#move-results");
+const confirmMoves = document.querySelector("#confirm-moves");
+const confirmCount = document.querySelector("#confirm-count");
+const confirmList = document.querySelector("#confirm-list");
+const cancelMoves = document.querySelector("#cancel-moves");
+const applyMoves = document.querySelector("#apply-moves");
+let latestPreview = null;
+let confirmation = null;
 let selection = null;
 let pendingPreview = null;
 
@@ -33,6 +44,11 @@ function clearPreview() {
   previewStatus.textContent = "";
   previewResults.hidden = true;
   previewRows.replaceChildren();
+  resetApproval();
+  recoverMoves.hidden = true;
+  recoverMoves.disabled = false;
+  moveStatus.textContent = "";
+  moveResults.replaceChildren();
 }
 
 function showSignIn(message = "") {
@@ -116,6 +132,7 @@ account.addEventListener("change", async () => {
     accountId.textContent = summary.id;
     details.hidden = false;
     preview.hidden = false;
+    recoverMoves.hidden = !sessionStorage.getItem(operationStorageKey(selected));
   } catch {
     if (selection === requested) statusLine.textContent = "Could not load this account.";
   }
@@ -128,6 +145,7 @@ previewButton.addEventListener("click", async () => {
   pendingPreview = controller;
   previewButton.disabled = true;
   previewStatus.textContent = "Running read-only preview…";
+  resetApproval();
   previewResults.hidden = true;
   previewRows.replaceChildren();
   try {
@@ -149,6 +167,8 @@ previewButton.addEventListener("click", async () => {
       return;
     }
     if (result.account_id !== selected) throw new Error("Unexpected preview account.");
+    latestPreview = result;
+    reviewMoves.hidden = !result.decisions.some((decision) => decision.proposal_id);
     const { examined, proposed, skipped } = result.counts;
     const summary = examined
       ? `${examined} examined · ${proposed} proposed · ${skipped} skipped.`
@@ -164,6 +184,15 @@ previewButton.addEventListener("click", async () => {
       ]) {
         row.insertCell().textContent = value;
       }
+      const approvalCell = row.insertCell();
+      if (decision.proposal_id) {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = decision.proposal_id;
+        checkbox.setAttribute("aria-label", `Select UID ${decision.uid} from ${decision.source_folder} to ${decision.destination}`);
+        checkbox.addEventListener("change", updateReviewButton);
+        approvalCell.append(checkbox);
+      }
     }
     previewResults.hidden = result.decisions.length === 0;
   } catch {
@@ -173,6 +202,147 @@ previewButton.addEventListener("click", async () => {
       pendingPreview = null;
       previewButton.disabled = false;
     }
+  }
+});
+
+function operationStorageKey(id) {
+  return `ish-move-operation:${id}`;
+}
+
+function resetApproval() {
+  latestPreview = null;
+  confirmation = null;
+  if (confirmMoves.open) confirmMoves.close();
+  reviewMoves.hidden = true;
+  reviewMoves.disabled = true;
+}
+
+function updateReviewButton() {
+  reviewMoves.disabled = !latestPreview || !previewRows.querySelector("input:checked");
+}
+
+function describeMove(item) {
+  return `${item.source_folder} UID ${item.uid} → ${item.destination}`;
+}
+
+reviewMoves.addEventListener("click", () => {
+  if (!latestPreview || !selection) return;
+  const ids = Array.from(previewRows.querySelectorAll("input:checked"), (box) => box.value);
+  const items = latestPreview.decisions.filter((item) => ids.includes(item.proposal_id));
+  if (!items.length) return;
+  confirmation = { selection, previewId: latestPreview.preview_id, ids };
+  confirmCount.textContent = `Move ${items.length} selected message(s) in ${displayName.textContent}?`;
+  confirmList.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("li");
+    row.textContent = describeMove(item);
+    confirmList.append(row);
+  }
+  confirmMoves.showModal();
+});
+
+cancelMoves.addEventListener("click", () => confirmMoves.close());
+
+function renderOperation(result) {
+  const label = {
+    applied: "Moved", stale: "Stale", unsupported: "Unsupported",
+    outcome_unknown: "Outcome unknown", not_attempted: "Not attempted",
+    pending: "Pending", sending: "Waiting for acknowledgment",
+  };
+  moveStatus.textContent = result.status === "running"
+    ? "Move operation is still in progress."
+    : "Move operation finished. Check each outcome below.";
+  if (result.items.some((item) => item.status === "outcome_unknown")) {
+    moveStatus.textContent += " Verify unknown outcomes in your mailbox before taking further action.";
+  }
+  moveResults.replaceChildren();
+  for (const item of result.items) {
+    const row = document.createElement("li");
+    const reason = item.reason ? ` (${item.reason.replaceAll("_", " ")})` : "";
+    row.textContent = `${describeMove(item)} — ${label[item.status]}${reason}`;
+    moveResults.append(row);
+  }
+}
+
+async function submitMoves() {
+  const request = confirmation;
+  if (!request || request.selection !== selection) return;
+  confirmation = null;
+  confirmMoves.close();
+  const id = request.selection.id;
+  const storageKey = operationStorageKey(id);
+  const previous = sessionStorage.getItem(storageKey);
+  const key = crypto.randomUUID();
+  sessionStorage.setItem(storageKey, key);
+  for (const box of previewRows.querySelectorAll("input")) box.disabled = true;
+  resetApproval();
+  previewButton.disabled = true;
+  recoverMoves.hidden = false;
+  recoverMoves.disabled = true;
+  moveStatus.textContent = "Applying selected moves…";
+  moveResults.replaceChildren();
+  try {
+    const response = await fetch(
+      `/v1/accounts/${encodeURIComponent(id)}/previews/${encodeURIComponent(request.previewId)}/apply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true, proposal_ids: request.ids, idempotency_key: key }),
+      },
+    );
+    const result = await response.json();
+    if (!response.ok && response.status < 500 && sessionStorage.getItem(storageKey) === key) {
+      if (previous) sessionStorage.setItem(storageKey, previous);
+      else sessionStorage.removeItem(storageKey);
+    }
+    if (selection !== request.selection) return;
+    if (response.status === 401) {
+      showSignIn("Your session expired. Sign in again.");
+      return;
+    }
+    if (response.ok) renderOperation(result);
+    else moveStatus.textContent = result.error || "Could not apply the moves. Check move status.";
+  } catch {
+    if (selection === request.selection) {
+      moveStatus.textContent = "The response was interrupted. Check move status before trying again.";
+    }
+  } finally {
+    if (selection === request.selection) {
+      recoverMoves.disabled = false;
+      recoverMoves.hidden = !sessionStorage.getItem(storageKey);
+      previewButton.disabled = false;
+    }
+  }
+}
+
+applyMoves.addEventListener("click", submitMoves);
+
+recoverMoves.addEventListener("click", async () => {
+  const requested = selection;
+  if (!requested) return;
+  const key = sessionStorage.getItem(operationStorageKey(requested.id));
+  if (!key) return;
+  recoverMoves.disabled = true;
+  try {
+    const response = await fetch(
+      `/v1/accounts/${encodeURIComponent(requested.id)}/operations/${encodeURIComponent(key)}`,
+    );
+    if (selection !== requested) return;
+    if (response.status === 401) {
+      showSignIn("Your session expired. Sign in again.");
+      return;
+    }
+    if (response.status === 404) {
+      moveStatus.textContent = "The server has no record of that operation.";
+      moveResults.replaceChildren();
+      return;
+    }
+    if (!response.ok) throw new Error("Status unavailable.");
+    const result = await response.json();
+    if (selection === requested) renderOperation(result);
+  } catch {
+    if (selection === requested) moveStatus.textContent = "Could not check move status.";
+  } finally {
+    if (selection === requested) recoverMoves.disabled = false;
   }
 });
 

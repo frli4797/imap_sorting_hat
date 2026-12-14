@@ -8,6 +8,8 @@ from pathlib import Path
 from flask import Flask, request
 
 from .account_registry import SESSION_SECONDS, AccountRegistry
+from .move_runner import run_apply
+from .move_store import KEY_PATTERN, MAX_SELECTION, MoveRequestError, MoveStore
 from .preview_runner import ERRORS, PreviewError, run_preview
 
 COOKIE_NAME = "ish_account_session"
@@ -16,10 +18,12 @@ COOKIE_NAME = "ish_account_session"
 def create_app(
     registry_path: str | Path | None = None, *, secure_cookie: bool = True,
     preview_runner: Callable[[Path], dict] = run_preview,
+    apply_runner: Callable[[AccountRegistry, str], None] = run_apply,
 ) -> Flask:
     """Build the account-only WSGI app without constructing sorter services."""
     registry = AccountRegistry(registry_path or os.environ["ISH_ACCOUNT_REGISTRY"])
     registry.check_schema()
+    moves = MoveStore(registry)
     app = Flask(__name__, static_folder="account_web", static_url_path="/assets")
     app.config["TRUSTED_HOSTS"] = [
         host.strip()
@@ -120,6 +124,64 @@ def create_app(
         except PreviewError as exc:
             status, message = ERRORS[exc.code]
             return {"error": message, "code": exc.code}, status
-        return {"account_id": account_id, **result}
+        return moves.publish(owner, account_id, {**result, "account_id": account_id})
+
+    @app.errorhandler(MoveRequestError)
+    def move_request_error(exc):
+        """Return approval errors without disclosing registry or account details."""
+        return {"error": str(exc), "code": exc.code}, exc.status
+
+    @app.get("/v1/accounts/<account_id>/previews/<preview_id>")
+    def preview_proposals(account_id, preview_id):
+        """Return the saved proposal details for explicit confirmation."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        return moves.get_preview(owner, account_id, preview_id)
+
+    @app.get("/v1/accounts/<account_id>/operations/<key>")
+    def operation_status(account_id, key):
+        """Retrieve an authorized operation by its idempotency key."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        return moves.get_operation(owner, account_id, key)
+
+    @app.post("/v1/accounts/<account_id>/previews/<preview_id>/apply")
+    def apply_preview(account_id, preview_id):
+        """Accept only ID-based, explicitly confirmed, same-origin approvals."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        if registry.get_account(owner, account_id) is None:
+            raise MoveRequestError(404, "not_found", "Preview or operation not found.")
+        origin = request.headers.get("Origin")
+        scheme = "https" if secure_cookie else request.scheme
+        if ("Authorization" not in request.headers or origin is not None) and origin != f"{scheme}://{request.host}":
+            raise MoveRequestError(403, "origin_required", "Approval requires the account picker's origin.")
+        if request.mimetype != "application/json":
+            raise MoveRequestError(415, "json_required", "Content-Type must be application/json.")
+        request.max_content_length = 8192
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"confirm", "proposal_ids", "idempotency_key"}:
+            raise MoveRequestError(400, "invalid_approval", "Send selected proposal IDs, a key, and explicit confirmation.")
+        selection, key = payload["proposal_ids"], payload["idempotency_key"]
+        if (
+            payload["confirm"] is not True or not isinstance(key, str) or not KEY_PATTERN.fullmatch(key)
+            or not isinstance(selection, list) or not 1 <= len(selection) <= MAX_SELECTION
+            or any(not isinstance(item, str) or len(item) != 36 for item in selection)
+            or len(set(selection)) != len(selection)
+        ):
+            raise MoveRequestError(400, "invalid_approval", "Send selected proposal IDs, a key, and explicit confirmation.")
+        operation, created = moves.start(owner, account_id, preview_id, selection, key)
+        if created:
+            try:
+                apply_runner(registry, operation)
+            except Exception:
+                # The child may have stopped after sending. Finalization checks durable claims.
+                pass
+            moves.finish(operation)
+        result = moves.get_operation(owner, account_id, key)
+        return result, 202 if result["status"] == "running" else 200
 
     return app

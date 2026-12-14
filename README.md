@@ -296,6 +296,66 @@ or changed UIDVALIDITY, and embedding errors return 502. A 20-second worker
 deadline covers settings reads, IMAP and embedding I/O, and model fitting.
 On timeout the API stops the worker and returns 504.
 
+### Approve selected moves
+
+A preview now returns a `preview_id`, an `expires_at` Unix timestamp, and an
+opaque `proposal_id` on each proposed move. Previews expire after ten minutes.
+In the picker, select the moves, choose **Review selected moves**, and check the
+source, UID and destination before choosing **Confirm and move**. Cancelling
+leaves the mailbox unchanged. Use **Check move status** to recover the result
+after an interrupted response or page reload.
+
+The CLI queries the saved proposal details and prints them before prompting
+you to type `yes`. It prints the operation ID before submitting the approval
+so you can recover the result if the response is interrupted.
+
+```sh
+ish accounts preview <account-id>
+ish accounts apply <account-id> <preview-id> <proposal-id> [<proposal-id> ...]
+ish accounts operation <account-id> <operation-id>
+```
+
+The account API supports:
+
+- `GET /v1/accounts/{id}/previews/{preview_id}` returns proposal metadata for
+  confirmation, including the verified source and destination UIDVALIDITY.
+- `POST /v1/accounts/{id}/previews/{preview_id}/apply` takes JSON
+  `{"confirm":true,"proposal_ids":["<proposal-id>"],"idempotency_key":"<key>"}`.
+  Only proposal IDs select messages. Browser session requests must originate
+  from the account picker. The API validates the whole selection before
+  attempting any move.
+- `GET /v1/accounts/{id}/operations/{key}` returns the operation and its
+  ordered item results. The operation ID is the original idempotency key.
+  A replay with the same selection returns the saved operation, even after
+  preview expiry. Reusing the key for a different selection returns 409.
+  An already-running operation returns 202 on replay. A completed operation
+  returns 200 with per-item outcomes.
+
+Application uses native UID MOVE on one message at a time. It checks the
+authenticated mailbox binding, current source and destination eligibility,
+both UIDVALIDITY values, and the message's current flags before issuing the
+command. It reports `applied` only with matching COPYUID evidence and includes
+the destination UID. A missing MOVE capability leaves messages untouched.
+Other possible results are `stale`, `unsupported`, `outcome_unknown` and
+`not_attempted`. The server stops the batch on the first failure and retains
+earlier successes.
+
+A durable send claim prevents another approval from resending the same UID
+in the same mailbox generation. If a timeout, disconnect or crash leaves
+the result uncertain, verify the mailbox manually. The API retains the
+unknown outcome and has no automatic retry or rollback. IMAP does not offer a
+conditional MOVE that atomically tests flags or the destination generation.
+The application rechecks just before sending, but other clients can still
+change the mailbox between the read and the command. Mailbox binding uses the
+authenticated hostname and username, so distinct server aliases are outside
+that identity comparison.
+
+Existing private account registries upgrade in place on startup. The
+registry stores ownership, mailbox identity, proposal metadata and operation
+results. It leaves sorter caches, simulation data, trained models, and legacy
+configuration files untouched. Run approval only against accounts that
+support native UID MOVE and provide COPYUID evidence.
+
 ### Test the picker in Chromium
 
 Run the browser regression from the repository root in an environment with the
@@ -305,7 +365,7 @@ HTTP.
 ```sh
 python -m pip install pytest==9.0.1 playwright==1.66.0
 python -m playwright install chromium
-ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py tests/test_sorting_preview.py -k "chromium or picker_previews"
+ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py tests/test_sorting_preview.py tests/test_move_approval.py -k "chromium or picker"
 ```
 
 Set `ISH_TEST_BROWSER_EXECUTABLE` to an installed Chrome or Chromium executable

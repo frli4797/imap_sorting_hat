@@ -61,7 +61,7 @@ jobs:
           ISH_TEST_BROWSER: "1"
         run: python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" tests
 
-      - name: Report and require both picker regressions
+      - name: Report and require picker regressions
         if: ${{ !cancelled() && steps.offline_tests.outcome != 'skipped' }}
         run: |
           python - "$RUNNER_TEMP/pytest.xml" <<'PY'
@@ -69,14 +69,15 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          required = {
-              "tests.test_account_api": "test_account_picker_in_chromium",
-              "tests.test_sorting_preview": "test_picker_previews_selected_account_and_discards_late_response",
-          }
+          required = (
+              ("tests.test_account_api", "test_account_picker_in_chromium"),
+              ("tests.test_sorting_preview", "test_picker_previews_selected_account_and_discards_late_response"),
+              ("tests.test_move_approval", "test_picker_confirms_cancels_and_recovers_approved_move"),
+          )
           report = Path(sys.argv[1])
           cases = ET.parse(report).findall(".//testcase") if report.is_file() else []
           success = True
-          for module, name in required.items():
+          for module, name in required:
               matches = [
                   case for case in cases
                   if case.get("classname") == module and case.get("name") == name
