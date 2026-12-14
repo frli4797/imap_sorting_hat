@@ -8,7 +8,7 @@
 body { margin: 0; }
 
 main {
-  max-width: 34rem;
+  max-width: 48rem;
   margin: clamp(2rem, 12vh, 7rem) auto 2rem;
   padding: clamp(1.25rem, 5vw, 2.5rem);
   border: 1px solid #bdcbc3;
@@ -46,7 +46,7 @@ dd { margin: 0 0 0.75rem; overflow-wrap: anywhere; }
 #account-id { font-family: ui-monospace, monospace; }
 #status:empty { display: none; }
 
-@media (max-width: 36rem) {
+@media (max-width: 50rem) {
   main { margin-inline: 1rem; }
 }
 
@@ -54,3 +54,12 @@ dd { margin: 0 0 0.75rem; overflow-wrap: anywhere; }
   :root { color: #e6eee9; background: #17231e; }
   main { background: #23322c; border-color: #50665d; }
 }
+
+#preview { border-block: 1px solid #bdcbc3; padding-block: 1rem; }
+#preview h2 { margin: 0; font-size: 1.25rem; }
+#preview button { margin-top: 0; }
+#preview-status:empty { display: none; }
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 0.5rem; border-bottom: 1px solid #bdcbc3; text-align: left; }
+th { white-space: nowrap; }

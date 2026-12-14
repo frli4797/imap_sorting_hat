@@ -8,8 +8,36 @@ const details = document.querySelector("#details");
 const displayName = document.querySelector("#display-name");
 const accountId = document.querySelector("#account-id");
 const signOut = document.querySelector("#sign-out");
+const preview = document.querySelector("#preview");
+const previewButton = document.querySelector("#preview-button");
+const previewStatus = document.querySelector("#preview-status");
+const previewResults = document.querySelector("#preview-results");
+const previewRows = previewResults.querySelector("tbody");
+let selection = null;
+let pendingPreview = null;
+
+const reasons = {
+  confident: "Confident",
+  low_confidence: "Low confidence",
+  ambiguous: "Top choices too close",
+  disallowed_destination: "Destination unavailable",
+  same_folder: "Same source and destination",
+  message_unavailable: "Message unavailable",
+};
+
+function clearPreview() {
+  pendingPreview?.abort();
+  pendingPreview = null;
+  preview.hidden = true;
+  previewButton.disabled = false;
+  previewStatus.textContent = "";
+  previewResults.hidden = true;
+  previewRows.replaceChildren();
+}
 
 function showSignIn(message = "") {
+  selection = null;
+  clearPreview();
   account.replaceChildren();
   accountSection.hidden = true;
   details.hidden = true;
@@ -28,6 +56,8 @@ async function loadAccounts() {
   }
   if (!response.ok) throw new Error("Could not load accounts.");
   const accounts = await response.json();
+  selection = null;
+  clearPreview();
   signIn.hidden = true;
   accountSection.hidden = false;
   details.hidden = true;
@@ -65,26 +95,83 @@ signIn.addEventListener("submit", async (event) => {
 
 account.addEventListener("change", async () => {
   const selected = account.value;
+  const requested = { id: selected };
+  selection = requested;
+  clearPreview();
   details.hidden = true;
   statusLine.textContent = "";
   if (!selected) return;
 
   try {
     const response = await fetch(`/v1/accounts/${encodeURIComponent(selected)}`);
-    if (account.value !== selected || accountSection.hidden) return;
+    if (selection !== requested) return;
     if (response.status === 401) {
       showSignIn("Your session expired. Sign in again.");
       return;
     }
     if (!response.ok) throw new Error("Could not load this account.");
     const summary = await response.json();
-    if (account.value !== selected || accountSection.hidden) return;
+    if (selection !== requested) return;
     displayName.textContent = summary.display_name;
     accountId.textContent = summary.id;
     details.hidden = false;
+    preview.hidden = false;
   } catch {
-    if (account.value === selected && !accountSection.hidden) {
-      statusLine.textContent = "Could not load this account.";
+    if (selection === requested) statusLine.textContent = "Could not load this account.";
+  }
+});
+
+previewButton.addEventListener("click", async () => {
+  if (!selection?.id) return;
+  const selected = selection.id;
+  const controller = new AbortController();
+  pendingPreview = controller;
+  previewButton.disabled = true;
+  previewStatus.textContent = "Running read-only preview…";
+  previewResults.hidden = true;
+  previewRows.replaceChildren();
+  try {
+    const response = await fetch(`/v1/accounts/${encodeURIComponent(selected)}/sorting-preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal: controller.signal,
+    });
+    if (pendingPreview !== controller) return;
+    if (response.status === 401) {
+      showSignIn("Your session expired. Sign in again.");
+      return;
+    }
+    const result = await response.json();
+    if (pendingPreview !== controller) return;
+    if (!response.ok) {
+      previewStatus.textContent = result.error || "Could not run the sorting preview.";
+      return;
+    }
+    if (result.account_id !== selected) throw new Error("Unexpected preview account.");
+    const { examined, proposed, skipped } = result.counts;
+    const summary = examined
+      ? `${examined} examined · ${proposed} proposed · ${skipped} skipped.`
+      : "No unread messages found in the preview.";
+    previewStatus.textContent = summary + (result.limit_reached ? " A preview limit was reached." : "");
+    for (const decision of result.decisions) {
+      const row = previewRows.insertRow();
+      const confidence = decision.confidence === null ? "Unavailable" : `${Math.round(decision.confidence * 100)}%`;
+      for (const value of [
+        decision.source_folder, decision.uidvalidity, decision.uid,
+        decision.destination ? `Move to ${decision.destination}` : "Skip",
+        confidence, reasons[decision.reason] || decision.reason,
+      ]) {
+        row.insertCell().textContent = value;
+      }
+    }
+    previewResults.hidden = result.decisions.length === 0;
+  } catch {
+    if (pendingPreview === controller) previewStatus.textContent = "Could not run the sorting preview.";
+  } finally {
+    if (pendingPreview === controller) {
+      pendingPreview = null;
+      previewButton.disabled = false;
     }
   }
 });

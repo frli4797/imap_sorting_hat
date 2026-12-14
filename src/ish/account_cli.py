@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from .account_registry import AccountRegistry
+from .preview_runner import DEADLINE_SECONDS, ERRORS
 
 
 def _query(action: str, account_id: str | None = None) -> int:
@@ -30,17 +31,23 @@ def _query(action: str, account_id: str | None = None) -> int:
         ):
             raise ValueError
         path = "/v1/accounts"
-        if action == "show":
+        if action in ("show", "preview"):
             if account_id in (".", "..") or "/" in account_id or "\\" in account_id:
                 print("Account not found.", file=sys.stderr)
                 return 1
             path += "/" + quote(account_id, safe="")
         with requests.Session() as client:
             client.trust_env = False
-            response = client.get(
-                url.rstrip("/") + path, headers={"Authorization": f"Bearer {token}"},
-                allow_redirects=False, timeout=10,
-            )
+            headers = {"Authorization": f"Bearer {token}"}
+            if action == "preview":
+                response = client.post(
+                    url.rstrip("/") + path + "/sorting-preview", headers=headers, json={},
+                    allow_redirects=False, timeout=DEADLINE_SECONDS + 10,
+                )
+            else:
+                response = client.get(
+                    url.rstrip("/") + path, headers=headers, allow_redirects=False, timeout=10,
+                )
     except (ValueError, requests.RequestException):
         print("Could not reach the account API. Check ISH_ACCOUNT_API_URL.", file=sys.stderr)
         return 1
@@ -57,7 +64,16 @@ def _query(action: str, account_id: str | None = None) -> int:
             return 1
         return 0
     else:
-        print(f"Account API returned HTTP {response.status_code}.", file=sys.stderr)
+        message = None
+        if action == "preview":
+            try:
+                payload = response.json()
+                code = payload.get("code") if isinstance(payload, dict) else None
+                if isinstance(code, str) and code in ERRORS:
+                    message = ERRORS[code][1]
+            except ValueError:
+                pass
+        print(message or f"Account API returned HTTP {response.status_code}.", file=sys.stderr)
     return 1
 
 
@@ -68,6 +84,8 @@ def main(argv: list[str]) -> int:
     commands.add_parser("list", help="List your accounts from the API")
     show = commands.add_parser("show", help="Show one account from the API")
     show.add_argument("id")
+    preview = commands.add_parser("preview", help="Preview sorting for one account (may request embeddings)")
+    preview.add_argument("id")
 
     bootstrap = commands.add_parser("bootstrap", help="Register a legacy settings file")
     bootstrap.add_argument("--owner", required=True)
@@ -86,8 +104,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.action == "list":
         return _query("list")
-    if args.action == "show":
-        return _query("show", args.id)
+    if args.action in ("show", "preview"):
+        return _query(args.action, args.id)
 
     try:
         registry = AccountRegistry(args.registry)

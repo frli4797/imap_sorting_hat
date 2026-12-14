@@ -248,6 +248,48 @@ Responses include only `id` and `display_name` for each account.
 the comma-separated hostnames allowed to reach the app. The WSGI factory uses
 HTTPS-only session cookies by default.
 
+### Preview sorting for an account
+
+Select an account in the picker and click **Preview sorting**, or run
+`ish accounts preview <account-id>`. Both call
+`POST /v1/accounts/{id}/sorting-preview` with `Content-Type: application/json`
+and an empty object. Authorization uses the same bearer credential or browser
+session as account discovery. Invalid credentials get 401. Unknown and foreign
+accounts get the same 404 before any account settings or mailbox are opened.
+
+A preview may send portions of source and training messages to the embedding
+provider configured in the registered YAML. It discovers the current folder
+hierarchy, excludes destinations from source scans, and inspects unread
+messages. It reads folders in IMAP read-only mode and uses partial
+`BODY.PEEK` fetches. The classifier and message data exist only in the worker's
+memory for that request. The worker leaves production and simulation caches,
+models, and legacy files untouched. Training on a small sample can produce
+different confidence scores from a full sorter run.
+
+The response contains `account_id`, `counts` (`examined`, `proposed`, `skipped`,
+and `training`), `limit_reached`, and `decisions`. Each decision contains
+`source_folder`, `uidvalidity`, `uid`, `destination`, `confidence`, and
+`reason`. A skipped decision has a null destination. A message that disappears
+or could not be decoded has reason `message_unavailable` and null confidence.
+The response contains no message text or credentials.
+
+The preview inspects up to 12 source folders and 40 unread messages total. It
+requires 2–8 selectable leaf destinations and at least two usable training
+messages in each when there is readable source mail. It samples up to eight
+messages per destination. Searches cover the most recent 1,000 possible UIDs
+per opened folder. A discovery response with more than 1,000 folders fails
+rather than using an incomplete hierarchy. Fetches request up to 4 KiB of
+selected headers and 64 KiB of the raw message. Each embedding uses up to 6,000
+characters. If a folder, UID window, or message cap truncates a successful
+pass, `limit_reached` is true.
+
+A successful empty pass returns 200 with an empty decision list. Failures
+return a stable `code` and a short `error` message. Invalid account settings
+and insufficient training data return 422. Discovery, mailbox reads, missing
+or changed UIDVALIDITY, and embedding errors return 502. A 20-second worker
+deadline covers settings reads, IMAP and embedding I/O, and model fitting.
+On timeout the API stops the worker and returns 504.
+
 ### Test the picker in Chromium
 
 Run the browser regression from the repository root in an environment with the
@@ -257,7 +299,7 @@ HTTP.
 ```sh
 python -m pip install pytest==9.0.1 playwright==1.66.0
 python -m playwright install chromium
-ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py -k chromium
+ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py tests/test_sorting_preview.py -k "chromium or picker_previews"
 ```
 
 Set `ISH_TEST_BROWSER_EXECUTABLE` to an installed Chrome or Chromium executable

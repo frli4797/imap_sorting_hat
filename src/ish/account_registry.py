@@ -233,3 +233,13 @@ class AccountRegistry:
                 (owner, account_id),
             ).fetchone()
         return AccountSummary(*row) if row else None
+
+
+    def get_preview_config(self, owner: str, account_id: str) -> Path | None:
+        """Retrieve the settings reference only for the authenticated account owner."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT config_path FROM accounts WHERE owner_id = ? AND id = ?",
+                (owner, account_id),
+            ).fetchone()
+        return Path(row[0]) if row else None

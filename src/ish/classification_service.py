@@ -10,7 +10,6 @@ from sklearn.ensemble import RandomForestClassifier
 
 from . import metrics
 from .embedding_store import EMBEDDING_INPUT_PROFILE
-from .folders import mailbox_name_key
 from .imap import ImapHandler
 from .message import Message
 from .model_store import has_destination_classes, unpack_model_bundle
@@ -18,6 +17,8 @@ from .settings import (
     DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD,
     DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD,
 )
+
+from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
 
 Action = Enum("Action", ["YES", "NO", "QUIT"])
@@ -106,7 +107,7 @@ class ClassificationService:
                     continue
 
                 proba = classifier.predict_proba([embedding])[0]
-                ranks = sorted(zip(proba, classifier.classes_), reverse=True)
+                ranks = rank_predictions(proba, classifier.classes_)
                 dest_folder = str(ranks[0][1])
                 should_move, skip_reason, top_probability, runner_up_probability, confidence_gap = (
                     self._decision_from_ranks(ranks)
@@ -125,7 +126,7 @@ class ClassificationService:
                     self._increment_skipped()
                     continue
 
-                if dest_folder not in self._move_targets:
+                if destination_rejection(source_folder, dest_folder, self._move_targets):
                     self._logger.warning("Skipping prediction for disallowed destination %s", dest_folder)
                     self._increment_skipped()
                     continue
@@ -158,11 +159,12 @@ class ClassificationService:
         imap_conn = self._imap_conn_provider()
         moved = 0
         for dest_folder, message_list in messages.items():
-            if dest_folder not in self._move_targets:
+            rejection = destination_rejection(folder, dest_folder, self._move_targets)
+            if rejection == "disallowed_destination":
                 self._logger.warning("Refusing move to disallowed destination %s", dest_folder)
                 self._increment_skipped(len(message_list))
                 continue
-            if mailbox_name_key(folder) == mailbox_name_key(dest_folder):
+            if rejection == "same_folder":
                 self._logger.warning("Refusing move within the same folder %s", folder)
                 self._increment_skipped(len(message_list))
                 continue
@@ -224,11 +226,11 @@ class ClassificationService:
         metrics.increment_skipped(amount)
 
     def _decision_from_ranks(self, ranks) -> tuple[bool, str, float, float, float]:
-        top_probability, _ = ranks[0]
-        runner_up_probability = ranks[1][0] if len(ranks) > 1 else 0.0
-        confidence_gap = top_probability - runner_up_probability
+        reason, top_probability, runner_up_probability, confidence_gap = confidence_decision(
+            ranks, self._probability_threshold, self._runner_up_gap_threshold
+        )
 
-        if top_probability <= self._probability_threshold:
+        if reason == "low_confidence":
             return (
                 False,
                 (
@@ -240,7 +242,7 @@ class ClassificationService:
                 confidence_gap,
             )
 
-        if confidence_gap < self._runner_up_gap_threshold:
+        if reason == "ambiguous":
             return (
                 False,
                 (
