@@ -30,28 +30,55 @@ To configure **ish** there needs to be a directory in which **ish** will put e-m
 
 ### Example setting.yaml
 
+See [`config/settings.example.yaml`](config/settings.example.yaml) for a
+copyable example. The same shape is shown below:
+
 ```yaml
-host: imap.mail.me.com
-username: mymail@mydomain.tld
-password: this-is-a-mock-password
+host: imap.example.com
+username: user@example.com
+password: app-specific-password
+data_directory: ""
+dry_run: false
 source_folders:
 - INBOX
 destination_folders:
-- News
+- Newsletter
+- Admin
+- Jobs
+- Money
 - Notifications
-- School
-- Travel
+- Orders
+- Personal
+- name: Travel
+  include_subfolders: true
+- Skytte
 ignore_folders:
-- Archive
 - Deleted Messages
 - Drafts
 - Sent Messages
+- iCloud Archive
 - Junk
-openai_api_key: ll-ddjg-RI51oFV-0Du9Xo4ERraVFd0UvcwFPP0wUkTB2tC
+- "@SaneBlackHole"
+openai_api_key: sk-your-api-key
 openai_model: text-embedding-3-small
 classification_probability_threshold: 0.55
 classification_runner_up_gap_threshold: 0.15
 ```
+
+Folder settings accept either plain folder names or mapping entries with
+`include_subfolders`. Plain names point at that exact IMAP folder. Mapping
+entries with `include_subfolders: true` also include selectable descendants.
+For source folders, **ish** scans the selectable parent and descendants. For
+destination folders, **ish** trains and moves to selectable leaf folders only.
+Messages directly in a selectable destination parent folder are ignored for
+training so the classifier does not move mail into organizational parent folders.
+At the start of every pass, including each daemon poll, **ish** lists the
+mailboxes. A failed or empty listing suspends moves for that pass. The daemon
+retries on the next poll. New or removed source folders update the scan list.
+If the resolved destinations change, classification resumes only after a model
+matches the current embedding profile and all current leaf destinations.
+Training requires at least two destinations and two usable messages in each.
+Older models without matching destination metadata are retrained.
 
 `classification_probability_threshold` sets the minimum confidence required before a message is eligible to move.
 `classification_runner_up_gap_threshold` sets the minimum gap between the best and second-best class before a move is considered unambiguous.

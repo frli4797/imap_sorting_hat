@@ -34,6 +34,7 @@ from itertools import batched  # Python 3.12+
 from . import metrics
 from .classification_service import ClassificationService
 from .embedding_store import EmbeddingStore, embedding_profile_for_model
+from .folders import ResolvedFolders, resolve_folders
 from .imap import ImapHandler
 from .message import Message  # added
 from .settings import Settings
@@ -312,9 +313,11 @@ class ISH:
             self.classifier = classifier
         return classifier
 
-    def train_on_destination_folders(self) -> bool:
+    def train_on_destination_folders(self, folders: Optional[List[str]] = None) -> bool:
         """Ensure we can train on the configured destination folders."""
-        folders = self.__settings.destination_folders
+        if folders is None:
+            resolved = self._resolve_configured_folders()
+            folders = resolved.training_folders if resolved else []
         if not folders:
             self.logger.error(
                 "No destination folders configured. Cannot train classifier."
@@ -361,29 +364,54 @@ class ISH:
 
         if not self.connect():
             return 1
-        
-        if not self._classification_service.has_compatible_classifier():
-            self.logger.info(
-                "No compatible classifier at %s. Going to learning folders.",
-                self.model_file,
-            )
-            if not self.train_on_destination_folders():
-                return 1
-            next_training = time() + TRAINING_INTERVAL_SEC
 
         while not self._exit_event.is_set():
-            if self.train and time() >= next_training:
-                next_training = time() + TRAINING_INTERVAL_SEC
-                if not self.train_on_destination_folders():
-                    self.logger.error("Training requested but failed.")
-            self.classify_messages(settings.source_folders)
-            metrics.record_db_size(self._db_file)
-            
+            resolved = self._resolve_configured_folders()
+            targets = resolved.move_targets if resolved else []
+            self._classification_service.set_move_targets(targets)
+            ready = False
+            if targets:
+                ready = self._classification_service.has_compatible_classifier()
+                if not ready or (self.train and time() >= next_training):
+                    trained = self.train_on_destination_folders(resolved.training_folders)
+                    next_training = time() + TRAINING_INTERVAL_SEC
+                    # A scheduled training failure may keep an already compatible model.
+                    ready = trained or ready
+            if ready:
+                self.classify_messages(resolved.scan_folders)
+                metrics.record_db_size(self._db_file)
+            elif resolved is not None and not targets:
+                self.logger.error("No selectable destination folders were discovered.")
+
             if not self.daemon:
-                break
+                return 0 if ready else 1
             self._exit_event.wait(POLL_TIME_SEC)
 
         return 0
+
+    def _resolve_configured_folders(self) -> Optional[ResolvedFolders]:
+        """Discover the current scan folders and allowed destinations for one pass."""
+        settings = self.__settings
+        try:
+            available_folders = self.__imap_conn.list_folder_metadata()
+        except Exception as exc:
+            self.logger.error("Folder discovery failed; skipping pass: %s", exc)
+            return None
+
+        if not available_folders:
+            self.logger.error("IMAP returned no folder metadata; skipping pass.")
+            return None
+
+        resolved = resolve_folders(
+            source_folders=settings.source_folders,
+            destination_folders=settings.destination_folders,
+            ignore_folders=settings.ignore_folders,
+            available_folders=available_folders,
+            logger=self.logger,
+        )
+        self.logger.debug("Resolved source folders: %s", resolved.scan_folders)
+        self.logger.debug("Resolved destination folders: %s", resolved.training_folders)
+        return resolved
 
     def close(self):
         # Fix inverted checks: only close if objects exist

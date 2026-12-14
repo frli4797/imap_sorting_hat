@@ -29,6 +29,7 @@ import bs4
 import imapclient
 from imapclient.exceptions import IMAPClientError, LoginError
 
+from .folders import ImapFolder, folder_from_list_response
 from .settings import Settings
 from .message import Message  # added
 
@@ -93,6 +94,8 @@ def mesg_to_text(mesg: email.message.Message) -> str:
 
 
 class ImapHandler:
+    """Access an IMAP mailbox, optionally without allowing mailbox changes."""
+
     def __init__(self, settings: Settings, readonly=False) -> None:
         self.__settings = settings
         self.__imap_conn = None
@@ -187,7 +190,26 @@ class ImapHandler:
             return self.__list_folders()
 
     def __list_folders(self) -> list[str]:
-        return [t[2] for t in self.__imap_conn.list_folders()]
+        """Return mailbox names only for callers that expect the legacy API."""
+        return [folder.name for folder in self.__list_folder_metadata()]
+
+    def list_folder_metadata(self) -> list[ImapFolder]:
+        """Return normalized folder metadata, reconnecting once on IMAP errors."""
+        try:
+            return self.__list_folder_metadata()
+        except IMAPClientError as e:
+            self.logger.warning(
+                "Got exception on listing folder metadata, will reconnect %s", e
+            )
+            self.__reconnect()
+            return self.__list_folder_metadata()
+
+    def __list_folder_metadata(self) -> list[ImapFolder]:
+        """Fetch and normalize raw IMAP LIST responses from the active connection."""
+        return [
+            folder_from_list_response(response)
+            for response in self.__imap_conn.list_folders()
+        ]
 
     def fetch(self, uids: list) -> dict:
         """Will fetch a set of email based on the list of uids. Any list extending

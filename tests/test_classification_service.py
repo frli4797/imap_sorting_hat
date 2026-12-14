@@ -7,7 +7,7 @@ import numpy as np
 import ish.app as ish_mod
 from ish.app import ISH
 from ish.classification_service import ClassificationService
-from ish.embedding_store import embedding_profile_for_model
+from ish.embedding_store import EMBEDDING_INPUT_PROFILE, embedding_profile_for_model
 from ish.message import Message
 from ish.model_store import make_model_bundle
 
@@ -36,6 +36,7 @@ def test_classify_messages_moves_high_probability_and_skips_low(monkeypatch):
         subject="Test",
     )
 
+    ish_instance._classification_service.set_move_targets(DummyClassifier.classes_)
     ish_instance.classifier = DummyClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={42: np.array([0.1, 0.2, 0.3])})
     ish_instance.get_msgs = mock.MagicMock(return_value={42: test_msg})
@@ -59,6 +60,7 @@ def test_classify_messages_skips_when_probability_low(monkeypatch):
         def predict_proba(self, X):
             return [[0.52, 0.48]]
 
+    ish_instance._classification_service.set_move_targets(LowProbClassifier.classes_)
     ish_instance.classifier = LowProbClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={99: np.array([0.1])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -87,6 +89,7 @@ def test_classify_messages_skips_when_runner_up_is_too_close(monkeypatch):
         def predict_proba(self, X):
             return [[0.56, 0.44]]
 
+    ish_instance._classification_service.set_move_targets(AmbiguousClassifier.classes_)
     ish_instance.classifier = AmbiguousClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={101: np.array([0.2])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -113,6 +116,7 @@ def test_classify_messages_logs_specific_reason_when_runner_up_is_too_close(monk
         def predict_proba(self, X):
             return [[0.56, 0.44]]
 
+    ish_instance._classification_service.set_move_targets(AmbiguousClassifier.classes_)
     ish_instance.classifier = AmbiguousClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={104: np.array([0.2])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -141,6 +145,7 @@ def test_classify_messages_moves_when_gap_meets_threshold(monkeypatch):
         def predict_proba(self, X):
             return [[0.58, 0.42]]
 
+    ish_instance._classification_service.set_move_targets(ClearEnoughClassifier.classes_)
     ish_instance.classifier = ClearEnoughClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={102: np.array([0.2])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -167,6 +172,7 @@ def test_classify_messages_skips_when_probability_equals_threshold(monkeypatch):
         def predict_proba(self, X):
             return [[0.55, 0.45]]
 
+    ish_instance._classification_service.set_move_targets(ThresholdEdgeClassifier.classes_)
     ish_instance.classifier = ThresholdEdgeClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={103: np.array([0.2])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -193,6 +199,7 @@ def test_classify_messages_logs_specific_reason_when_probability_too_low(monkeyp
         def predict_proba(self, X):
             return [[0.55, 0.45]]
 
+    ish_instance._classification_service.set_move_targets(ThresholdEdgeClassifier.classes_)
     ish_instance.classifier = ThresholdEdgeClassifier()
     ish_instance.get_embeddings = mock.MagicMock(return_value={105: np.array([0.2])})
     ish_instance.get_msgs = mock.MagicMock(
@@ -228,6 +235,7 @@ def test_classification_sorts_source_uids_newest_first():
         dry_run=True,
         exit_event=Event(),
     )
+    service.set_move_targets(DummyClassifier.classes_)
     service.classifier = DummyClassifier()
 
     service.classify_messages(["INBOX"])
@@ -254,5 +262,64 @@ def test_classification_rejects_model_with_mismatched_embedding_profile(tmp_path
         embedding_profile=embedding_profile_for_model("text-embedding-new"),
     )
 
+    service.set_move_targets(["A", "B"])
     assert service.classify_messages(["INBOX"]) == (0, 0)
     fake_imap.search.assert_not_called()
+
+
+def test_classification_rejects_model_trained_for_old_destinations(tmp_path):
+    model_file = tmp_path / "model.pkl"
+    joblib.dump(make_model_bundle(object(), EMBEDDING_INPUT_PROFILE, ["Old"]), model_file)
+    fake_imap = mock.MagicMock()
+    service = ClassificationService(
+        imap_conn_provider=lambda: fake_imap,
+        get_embeddings=mock.MagicMock(return_value={}),
+        get_messages=mock.MagicMock(return_value={}),
+        model_file=str(model_file),
+        max_source_messages=10,
+        interactive=False,
+        dry_run=False,
+        exit_event=Event(),
+    )
+    service.set_move_targets(["New"])
+    assert service.classify_messages(["INBOX"]) == (0, 0)
+    fake_imap.search.assert_not_called()
+
+
+def test_move_messages_rejects_destination_outside_current_targets():
+    fake_imap = mock.MagicMock()
+    service = ClassificationService(
+        imap_conn_provider=lambda: fake_imap,
+        get_embeddings=lambda folder, uids: {},
+        get_messages=lambda folder, uids: {},
+        model_file="unused.pkl",
+        max_source_messages=10,
+        interactive=False,
+        dry_run=False,
+        exit_event=Event(),
+    )
+    service.set_move_targets(["Allowed"])
+    assert service.move_messages("INBOX", {"Old": [{"uid": 1}]}) == 0
+    fake_imap.move.assert_not_called()
+
+
+def test_direct_move_without_policy_sends_no_imap_command():
+    app = ISH()
+    client = mock.Mock()
+    app._ISH__imap_conn = client
+    assert app.move_messages("INBOX", {"Arbitrary": [{"uid": 1}]}) == 0
+    assert client.mock_calls == []
+
+
+def test_rejects_bundle_whose_actual_classes_disagree_with_current_metadata(tmp_path):
+    from types import SimpleNamespace
+    path = tmp_path / "model.pkl"
+    joblib.dump(make_model_bundle(SimpleNamespace(classes_=["A", "B"]),
+                                  EMBEDDING_INPUT_PROFILE, ["A", "B", "C"]), path)
+    service = ClassificationService(
+        imap_conn_provider=mock.Mock(), get_embeddings=mock.Mock(), get_messages=mock.Mock(),
+        model_file=str(path), max_source_messages=10, interactive=False, dry_run=True,
+        exit_event=Event(),
+    )
+    service.set_move_targets(["A", "B", "C"])
+    assert not service.has_compatible_classifier()

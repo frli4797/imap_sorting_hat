@@ -12,7 +12,7 @@ from . import metrics
 from .embedding_store import EMBEDDING_INPUT_PROFILE
 from .imap import ImapHandler
 from .message import Message
-from .model_store import unpack_model_bundle
+from .model_store import has_destination_classes, unpack_model_bundle
 from .settings import (
     DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD,
     DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD,
@@ -54,6 +54,7 @@ class ClassificationService:
         self._logger = logger or logging.getLogger("ish").getChild(self.__class__.__name__)
 
         self._classifier: Optional[RandomForestClassifier] = None
+        self._move_targets: set[str] = set()
         self.moved = 0
         self.skipped = 0
 
@@ -64,6 +65,13 @@ class ClassificationService:
     @classifier.setter
     def classifier(self, classifier: Optional[RandomForestClassifier]) -> None:
         self._classifier = classifier
+
+    def set_move_targets(self, folders: List[str]) -> None:
+        """Set the allowed destinations and discard any incompatible loaded model."""
+        targets = set(folders)
+        if targets != self._move_targets:
+            self._classifier = None
+        self._move_targets = targets
 
     def classify_messages(self, source_folders: List[str]) -> tuple[int, int]:
         """Classify and optionally move messages for provided folders."""
@@ -116,6 +124,11 @@ class ClassificationService:
                     self._increment_skipped()
                     continue
 
+                if dest_folder not in self._move_targets:
+                    self._logger.warning("Skipping prediction for disallowed destination %s", dest_folder)
+                    self._increment_skipped()
+                    continue
+
                 self._log_move(uid, "Going to move", ranks, message_entry)
                 if self._interactive:
                     action = self._select_move(dest_folder)
@@ -144,6 +157,10 @@ class ClassificationService:
         imap_conn = self._imap_conn_provider()
         moved = 0
         for dest_folder, message_list in messages.items():
+            if dest_folder not in self._move_targets:
+                self._logger.warning("Refusing move to disallowed destination %s", dest_folder)
+                self._increment_skipped(len(message_list))
+                continue
             uids = [message["uid"] for message in message_list]
             if self._dry_run:
                 if uids:
@@ -169,8 +186,12 @@ class ClassificationService:
         return moved
 
     def _ensure_classifier(self) -> Optional[RandomForestClassifier]:
+        if not self._move_targets:
+            return None
         if self._classifier is not None:
-            return self._classifier
+            if has_destination_classes(self._classifier, self._move_targets):
+                return self._classifier
+            self._classifier = None
 
         if not os.path.isfile(self._model_file):
             self._logger.error("Classifier file %s not found; cannot classify.", self._model_file)
@@ -182,7 +203,7 @@ class ClassificationService:
             self._logger.error("Failed to load classifier from %s: %s", self._model_file, exc)
             return None
 
-        classifier, error = unpack_model_bundle(payload, self._embedding_profile)
+        classifier, error = unpack_model_bundle(payload, self._embedding_profile, self._move_targets)
         if error:
             self._logger.error("Failed to load classifier from %s: %s", self._model_file, error)
             return None

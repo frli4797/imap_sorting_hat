@@ -74,7 +74,7 @@ def test_training_ignores_cached_embeddings_for_uids_not_in_folder_search():
 
 def test_training_saves_classifier_with_embedding_profile_metadata(monkeypatch):
     profile = embedding_profile_for_model("text-embedding-3-small")
-    classifier = object()
+    classifier = mock.Mock(classes_=np.array(["A", "B"]))
     dump_mock = mock.MagicMock()
     monkeypatch.setattr(joblib, "dump", dump_mock)
 
@@ -107,4 +107,35 @@ def test_training_saves_classifier_with_embedding_profile_metadata(monkeypatch):
     payload, model_file = dump_mock.call_args.args
 
     assert model_file == "model.pkl"
-    assert payload == make_model_bundle(classifier, profile)
+    assert payload == make_model_bundle(classifier, profile, ["A", "B"])
+
+
+def test_training_rejects_destination_with_only_one_message():
+    manager = TrainingManager(
+        imap_conn_provider=lambda: mock.MagicMock(),
+        get_embeddings=lambda folder, uids: {},
+        get_cache_embeddings=lambda folder: {},
+        model_file="unused.pkl",
+        max_learn_messages=100,
+        exit_event=Event(),
+        embedding_profile=EMBEDDING_INPUT_PROFILE,
+    )
+    assert not manager._has_sufficient_training_data(
+        ["A", "B"], ["A", "A", "B"],
+    )
+
+
+def test_incomplete_fit_preserves_previous_model(tmp_path, monkeypatch):
+    path = tmp_path / "model.pkl"
+    path.write_bytes(b"previous model")
+    imap = mock.Mock()
+    imap.search.return_value = [1, 2]
+    manager = TrainingManager(
+        imap_conn_provider=lambda: imap,
+        get_embeddings=lambda folder, uids: {uid: np.array([uid]) for uid in uids},
+        get_cache_embeddings=lambda folder: {}, model_file=str(path), max_learn_messages=10,
+        exit_event=Event(), embedding_profile=EMBEDDING_INPUT_PROFILE,
+    )
+    monkeypatch.setattr(manager, "_train_classifier", lambda X, y: mock.Mock(classes_=["A"]))
+    assert manager.learn_folders(["A", "B"]) is None
+    assert path.read_bytes() == b"previous model"
