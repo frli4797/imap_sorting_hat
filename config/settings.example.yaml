@@ -1,0 +1,35 @@
+# Copy this file to ~/.ish/settings.yaml or pass its containing directory with
+# python -m ish.app --config-path /path/to/config-dir
+host: imap.example.com
+username: user@example.com
+password: app-specific-password
+data_directory: ""
+dry_run: false
+
+source_folders:
+  - INBOX
+
+destination_folders:
+  - Newsletter
+  - Admin
+  - Jobs
+  - Money
+  - Notifications
+  - Orders
+  - Personal
+  - name: Travel
+    include_subfolders: true
+  - Skytte
+
+ignore_folders:
+  - Deleted Messages
+  - Drafts
+  - Sent Messages
+  - iCloud Archive
+  - Junk
+  - "@SaneBlackHole"
+
+openai_api_key: sk-your-api-key
+openai_model: text-embedding-3-small
+classification_probability_threshold: 0.55
+classification_runner_up_gap_threshold: 0.15

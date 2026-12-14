@@ -9,6 +9,7 @@ import pytest
 import ish.app as ish_mod
 from ish.app import ISH
 from ish.embedding_store import embedding_profile_for_model
+from ish.folders import ImapFolder
 from ish.model_store import make_model_bundle
 
 
@@ -43,6 +44,7 @@ def test_move_messages_dry_run_does_not_call_imap_move():
         "B": [{"uid": 3}],
     }
 
+    ish._classification_service.set_move_targets(["A", "B"])
     moved = ish.move_messages("INBOX", messages)
 
     mock_conn.move.assert_not_called()
@@ -58,6 +60,7 @@ def test_move_messages_calls_imap_move_when_not_dry_run():
         "X": [{"uid": 10}, {"uid": 11}],
     }
 
+    ish._classification_service.set_move_targets(["X"])
     moved = ish.move_messages("SRC", messages)
 
     mock_conn.move.assert_called_once_with(
@@ -146,6 +149,9 @@ def test_run_calls_learn_when_no_model_file(tmp_path, monkeypatch):
     monkeypatch.setattr(ish_mod, "Settings", lambda debug=False: fake_settings)
 
     ish = ISH(dry_run=True, train=True)
+    monkeypatch.setattr(ish._ISH__imap_conn, "list_folder_metadata", lambda: [
+        ImapFolder("INBOX", "/", ()), ImapFolder("Important", "/", ()),
+    ])
     monkeypatch.setattr(os.path, "isfile", lambda path: False)
     monkeypatch.setattr(ish, "connect", lambda: True)
     monkeypatch.setattr(ish, "classify_messages", lambda _: None)
@@ -176,6 +182,9 @@ def test_run_retrains_when_existing_model_has_mismatched_embedding_profile(tmp_p
     monkeypatch.setattr(ish_mod, "Settings", lambda debug=False: fake_settings)
 
     ish = ISH(dry_run=True)
+    monkeypatch.setattr(ish._ISH__imap_conn, "list_folder_metadata", lambda: [
+        ImapFolder("INBOX", "/", ()), ImapFolder("Important", "/", ()),
+    ])
     joblib.dump(
         make_model_bundle(object(), embedding_profile_for_model("text-embedding-old")),
         ish.model_file,
@@ -186,4 +195,102 @@ def test_run_retrains_when_existing_model_has_mismatched_embedding_profile(tmp_p
     monkeypatch.setattr(ish, "classify_messages", lambda source_folders: None)
 
     assert ish.run() == 0
-    train_mock.assert_called_once_with()
+    train_mock.assert_called_once_with(["Important"])
+
+
+def test_train_on_destination_folders_uses_selectable_leaf_subfolders(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    fake_settings = SimpleNamespace(
+        data_directory=str(data_dir),
+        dry_run=False,
+        source_folders=["INBOX"],
+        destination_folders=[{"name": "Work", "include_subfolders": True}],
+        ignore_folders=[],
+        openai_api_key="key",
+        openai_model="text-embedding-ada-002",
+        classification_probability_threshold=0.55,
+        classification_runner_up_gap_threshold=0.15,
+    )
+    fake_settings.update_data_settings = lambda: None
+    monkeypatch.setattr(ish_mod, "Settings", lambda debug=False: fake_settings)
+
+    imap_conn = mock.MagicMock()
+    imap_conn.list_folder_metadata.return_value = [
+        ImapFolder("Work", "/", ()),
+        ImapFolder("Work/Clients", "/", ()),
+        ImapFolder("Work/Invoices", "/", ()),
+    ]
+    monkeypatch.setattr(ish_mod, "ImapHandler", lambda *args, **kwargs: imap_conn)
+
+    ish = ISH(dry_run=True)
+    learn_mock = mock.MagicMock(return_value="trained")
+    monkeypatch.setattr(ish, "learn_folders", learn_mock)
+
+    assert ish.train_on_destination_folders() is True
+    learn_mock.assert_called_once_with(["Work/Clients", "Work/Invoices"])
+
+
+def test_run_classifies_resolved_source_folder_tree(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    fake_settings = SimpleNamespace(
+        data_directory=str(data_dir),
+        dry_run=False,
+        source_folders=[{"name": "INBOX", "include_subfolders": True}],
+        destination_folders=[{"name": "Work", "include_subfolders": True}],
+        ignore_folders=[{"name": "INBOX/Ignored", "include_subfolders": True}],
+        openai_api_key="key",
+        openai_model="text-embedding-ada-002",
+        classification_probability_threshold=0.55,
+        classification_runner_up_gap_threshold=0.15,
+    )
+    fake_settings.update_data_settings = lambda: None
+    monkeypatch.setattr(ish_mod, "Settings", lambda debug=False: fake_settings)
+
+    imap_conn = mock.MagicMock()
+    imap_conn.list_folder_metadata.return_value = [
+        ImapFolder("INBOX", "/", ()),
+        ImapFolder("INBOX/Receipts", "/", ()),
+        ImapFolder("INBOX/Ignored", "/", ()),
+        ImapFolder("INBOX/Ignored/Child", "/", ()),
+        ImapFolder("Work", "/", ()),
+        ImapFolder("Work/Clients", "/", ()),
+    ]
+    monkeypatch.setattr(ish_mod, "ImapHandler", lambda *args, **kwargs: imap_conn)
+
+    ish = ISH(dry_run=True)
+    monkeypatch.setattr(ish, "connect", lambda: True)
+    monkeypatch.setattr(ish._classification_service, "has_compatible_classifier", lambda: True)
+    classify_mock = mock.MagicMock()
+    monkeypatch.setattr(ish, "classify_messages", classify_mock)
+
+    assert ish.run() == 0
+    classify_mock.assert_called_once_with(["INBOX", "INBOX/Receipts"])
+
+
+def test_run_stops_if_hierarchy_cannot_be_resolved(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    fake_settings = SimpleNamespace(
+        data_directory=str(data_dir),
+        dry_run=False,
+        source_folders=[{"name": "INBOX", "include_subfolders": True}],
+        destination_folders=["Allowed"],
+        ignore_folders=[],
+        openai_api_key="key",
+        openai_model="text-embedding-ada-002",
+        classification_probability_threshold=0.55,
+        classification_runner_up_gap_threshold=0.15,
+    )
+    fake_settings.update_data_settings = lambda: None
+    monkeypatch.setattr(ish_mod, "Settings", lambda debug=False: fake_settings)
+    imap_conn = mock.MagicMock()
+    imap_conn.list_folder_metadata.side_effect = RuntimeError("LIST failed")
+    monkeypatch.setattr(ish_mod, "ImapHandler", lambda *args, **kwargs: imap_conn)
+    ish = ISH(dry_run=True)
+    monkeypatch.setattr(ish, "connect", lambda: True)
+    classify_mock = mock.MagicMock()
+    monkeypatch.setattr(ish, "classify_messages", classify_mock)
+    assert ish.run() == 1
+    classify_mock.assert_not_called()

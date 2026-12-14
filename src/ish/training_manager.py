@@ -13,7 +13,7 @@ from sklearn.model_selection import train_test_split
 
 from . import metrics
 from .imap import ImapHandler
-from .model_store import make_model_bundle
+from .model_store import has_destination_classes, make_model_bundle
 
 
 class TrainingManager:
@@ -50,7 +50,7 @@ class TrainingManager:
             return None
         embed_array, folder_array = training_data
 
-        if not self._has_sufficient_training_data(embed_array, folder_array):
+        if not self._has_sufficient_training_data(folders, folder_array):
             return None
 
         fetch_end = perf_counter()
@@ -61,6 +61,9 @@ class TrainingManager:
         X_train, X_test, y_train, y_test = self._split_training_data(X, y)
 
         clf = self._train_classifier(X_train, y_train)
+        if not has_destination_classes(clf, folders):
+            self._logger.error("Fitted classes differ from destination folders; skipping model save.")
+            return None
         accuracy = self._evaluate_classifier(clf, X_test, y_test, folders)
         self._log_training_summary(len(embed_array), accuracy, clf)
 
@@ -68,7 +71,7 @@ class TrainingManager:
         duration = eval_end - fetch_end
         metrics.record_training_stats(len(embed_array), accuracy, duration)
 
-        joblib.dump(make_model_bundle(clf, self._embedding_profile), self._model_file)
+        joblib.dump(make_model_bundle(clf, self._embedding_profile, folders), self._model_file)
         self._logger.info("Saved classifier.")
         return clf
 
@@ -100,21 +103,16 @@ class TrainingManager:
         return embed_array, folder_array
 
     def _has_sufficient_training_data(
-        self, embed_array: List[np.ndarray], folder_array: List[str]
+        self, folders: List[str], folder_array: List[str]
     ) -> bool:
-        """Check if there is enough data to train the classifier."""
-        if len(embed_array) < 2:
-            self._logger.warning(
-                "Need at least two messages to train; gathered %i. Skipping training.",
-                len(embed_array),
-            )
+        """Require two distinct destinations and two usable samples in each."""
+        if len(set(folders)) < 2:
+            self._logger.warning("Need at least two destination folders to train.")
             return False
-
-        if len(set(folder_array)) < 2:
-            self._logger.warning(
-                "Need samples from at least two folders to train; gathered folders: %s. Skipping training.",
-                sorted(set(folder_array)),
-            )
+        counts = Counter(folder_array)
+        sparse = {folder: counts[folder] for folder in folders if counts[folder] < 2}
+        if sparse:
+            self._logger.warning("Need at least two messages per destination; insufficient samples: %s", sparse)
             return False
 
         return True
@@ -129,16 +127,6 @@ class TrainingManager:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         label_counts = Counter(y)
         label_count = len(label_counts)
-        can_stratify = (
-            len(y) >= label_count * 2
-            and all(count >= 2 for count in label_counts.values())
-        )
-        if not can_stratify:
-            self._logger.warning(
-                "Training data is too sparse to stratify safely; using an unstratified validation split."
-            )
-            return train_test_split(X, y, random_state=0)
-
         test_size = max(0.25, label_count / len(y))
         test_size = min(test_size, 0.5)
         return train_test_split(X, y, random_state=0, stratify=y, test_size=test_size)

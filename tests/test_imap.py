@@ -131,6 +131,21 @@ def test_list_folders_reconnects_on_imap_client_error():
     ]
     result = handler.list_folders()
     assert conn.list_folders.call_count == 2
+    assert result == ["INBOX", "Archive"]
+
+
+def test_list_folder_metadata_returns_hierarchy_metadata():
+    handler, conn = make_handler_with_mock_conn()
+    conn.list_folders.return_value = [
+        ((), b"/", b"Work"),
+        ((b"\\Noselect",), b"/", b"Work/Clients"),
+    ]
+
+    folders = handler.list_folder_metadata()
+
+    assert [folder.name for folder in folders] == ["Work", "Work/Clients"]
+    assert folders[0].delimiter == "/"
+    assert folders[1].flags == ("noselect",)
 
 
 def test_search_reconnects_on_imap_client_error():

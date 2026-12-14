@@ -9,7 +9,8 @@ It also documents a small amount of intended future direction so implementation 
 1. `Settings` loads configuration from `ISH_CONFIG_PATH` or `~/.ish/settings.yaml`.
 2. `ISH` initializes logging, metrics, IMAP/OpenAI clients, and the SQLite cache in the configured data directory.
 3. `ISH` wires together the service-layer collaborators used for message fetch, embedding lookup, training, and classification.
-4. `ISH.run()` connects to IMAP and OpenAI, then ensures a classifier exists.
+4. `ISH.run()` connects to IMAP and OpenAI. Each poll resolves folders from a fresh IMAP listing and supplies the same destinations to training, model validation, and move authorization. Discovery failure clears permission to move until the next successful poll.
+   A model is reusable only when its saved destination metadata and fitted classes both match the resolved move targets and the embedding profile matches. A change to source folders alone reuses a compatible model.
 5. Training uses destination folders as labels:
    - fetch folder UIDs
    - reuse cached message text and embeddings when possible
