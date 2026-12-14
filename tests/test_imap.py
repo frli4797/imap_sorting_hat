@@ -227,15 +227,70 @@ def test_capability_failures_retry_and_report_safely(monkeypatch, caplog, recove
         handler.close()
 
 
-def test_failed_folder_reconnect_does_not_reuse_the_closed_connection(monkeypatch, caplog):
-    handler, conn = make_handler_with_mock_conn()
-    conn.list_folders.side_effect = imap_mod.IMAPClientError("private-list-error")
-    monkeypatch.setattr(
-        imap_mod.imapclient, "IMAPClient", mock.Mock(side_effect=OSError("private-login-error")),
-    )
-    with pytest.raises(imap_mod.IMAPClientError, match="IMAP reconnection failed"):
-        handler.list_folder_metadata()
-    conn.list_folders.assert_called_once()
-    conn.shutdown.assert_called_once()
-    assert handler.get_connection() is None
-    assert "private-" not in caplog.text
+def test_failed_folder_reconnect_recovers_on_a_later_poll(monkeypatch, caplog):
+    """Stop using the failed session and fetch the hierarchy from a new one."""
+    initial = mock.Mock(**{"capabilities.return_value": [b"MOVE"]})
+    replacement = mock.Mock(**{
+        "capabilities.return_value": [b"MOVE"],
+        "list_folders.return_value": [((), b"/", "INBOX"), ((), b"/", "Archive/New")],
+    })
+    initial.list_folders.side_effect = imap_mod.IMAPClientError("private-list-error")
+    factory = mock.Mock(side_effect=[initial, OSError("private-login-error"), replacement])
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    try:
+        assert handler.connect_imap()
+        with pytest.raises(imap_mod.IMAPClientError, match="IMAP reconnection failed"):
+            handler.list_folder_metadata()
+        assert handler.get_connection() is None
+        assert not handler.has_move
+        assert factory.call_count == 2
+
+        assert [folder.name for folder in handler.list_folder_metadata()] == ["INBOX", "Archive/New"]
+        assert factory.call_count == 3
+        assert handler.get_connection() is replacement
+        initial.list_folders.assert_called_once()
+        replacement.list_folders.assert_called_once()
+        initial.shutdown.assert_called_once()
+        assert "private-" not in caplog.text
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize(("method", "args"), [
+    ("fetch", ([1],)), ("search", ("INBOX",)), ("move", ("INBOX", [1], "Archive")),
+])
+def test_mail_operations_fail_safely_without_an_active_session(monkeypatch, method, args):
+    factory = mock.Mock()
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    monkeypatch.setattr(imap_mod.time, "sleep", mock.Mock())
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    with pytest.raises(imap_mod.IMAPClientError, match="No active IMAP connection"):
+        getattr(handler, method)(*args)
+    factory.assert_not_called()
+
+
+
+def test_failed_replacement_list_is_discarded_before_next_poll(monkeypatch, caplog):
+    """If the replacement also fails LIST, the next poll must open a new session."""
+    failed = [mock.Mock(**{"capabilities.return_value": [b"MOVE"],
+                           "list_folders.side_effect": OSError("private-list-error")})
+              for _ in range(2)]
+    healthy = mock.Mock(**{"capabilities.return_value": [b"MOVE"],
+                           "list_folders.return_value": [((), b"/", "Archive/New")]})
+    factory = mock.Mock(side_effect=[*failed, healthy])
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    try:
+        assert handler.connect_imap()
+        with pytest.raises(imap_mod.IMAPClientError, match="Could not list IMAP folder metadata"):
+            handler.list_folder_metadata()
+        assert handler.get_connection() is None and not handler.has_move
+        assert [folder.name for folder in handler.list_folder_metadata()] == ["Archive/New"]
+        assert factory.call_count == 3
+        for connection in failed:
+            connection.list_folders.assert_called_once()
+            connection.shutdown.assert_called_once()
+        assert "private-list-error" not in caplog.text
+    finally:
+        handler.close()

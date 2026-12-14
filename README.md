@@ -78,8 +78,9 @@ The special `INBOX` name matches regardless of case.
 Messages directly in a selectable destination parent folder are ignored for
 training so the classifier does not move mail into organizational parent folders.
 At the start of every pass, including each daemon poll, **ish** lists the
-mailboxes. A failed or empty listing suspends moves for that pass. The daemon
-retries on the next poll. New or removed source folders update the scan list.
+mailboxes. A failed or empty listing suspends moves for that pass. On the next
+poll, the daemon reconnects if needed and refreshes the hierarchy before it
+resumes classification. New or removed source folders update the scan list.
 If the resolved destinations change, classification resumes only after a model
 matches the current embedding profile and all current leaf destinations.
 Training requires at least two destinations and two usable messages in each.
