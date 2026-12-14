@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from time import monotonic
 
-from .account_configuration import AccountConfigurationService, ConfigurationError
+from .account_configuration import AccountConfigurationService, ConfigurationError, PROPOSED_FIELDS
 from .account_mailbox import account_connection, discover_folders
 from .account_registry import AccountRegistry
 from .preview_runner import ERRORS, PreviewError
@@ -15,10 +15,31 @@ from .preview_runner import ERRORS, PreviewError
 PROBE_SECONDS = 12
 
 
+def probe_revision(payload):
+    """Require a settings snapshot for every caller-supplied password."""
+    revision = payload.get("revision")
+    if ("password" in payload or "revision" in payload) and (
+        not isinstance(revision, str) or len(revision) != 64
+    ):
+        raise ConfigurationError(400, "revision_required", "Supply the current configuration revision.")
+    if set(payload) - (PROPOSED_FIELDS | {"revision"}):
+        raise ConfigurationError(422, "configuration_invalid", "Choose valid IMAP settings to test.")
+    return revision
+
+
 def probe_account(registry, owner, account, action, settings):
     """Authenticate and optionally LIST; open no mail contents or embedding services."""
     deadline = monotonic() + PROBE_SECONDS
-    config, _ = AccountConfigurationService(registry).network_config(owner, account, settings)
+    revision = probe_revision(settings)
+    changes = {key: value for key, value in settings.items() if key != "revision"}
+    try:
+        config, _ = AccountConfigurationService(registry).network_config(
+            owner, account, changes, expected_revision=revision,
+        )
+    except ConfigurationError as exc:
+        if exc.code == "configuration_changed":
+            raise ConfigurationError(409, exc.code, "The account settings changed. Reload IMAP settings and try again.") from None
+        raise
     try:
         with account_connection(config, deadline) as imap:
             if action == "test":

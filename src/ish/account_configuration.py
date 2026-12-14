@@ -14,7 +14,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .account_mailbox import read_legacy
+from .account_mailbox import mailbox_binding, read_legacy
 from .folders import configured_folder_from_entry
 from .preview_runner import PreviewError
 from .settings import configured_dry_run
@@ -37,28 +37,49 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
+    if version == 3:
         return
-    if version != 1:
+    if version not in (1, 2):
         raise ValueError("This account registry uses an unsupported schema version.")
-    db.execute("""CREATE TABLE account_imap_configuration (
-        account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
-        version INTEGER NOT NULL,
-        settings TEXT,
-        sealed_credential BLOB
+    if version == 1:
+        db.execute("""CREATE TABLE account_imap_configuration (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
+            version INTEGER NOT NULL,
+            settings TEXT,
+            sealed_credential BLOB
+        )""")
+        db.execute("""CREATE TABLE legacy_imap_bindings (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
+            host TEXT NOT NULL,
+            username TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE imap_revision_key (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            secret BLOB NOT NULL
+        )""")
+        db.execute("INSERT INTO imap_revision_key VALUES (1, ?)", (os.urandom(32),))
+        db.execute("ALTER TABLE sorting_previews ADD COLUMN configuration_revision TEXT")
+    db.execute("""CREATE TABLE sorting_binding_aliases (
+        historical_binding TEXT PRIMARY KEY NOT NULL,
+        canonical_binding TEXT NOT NULL
     )""")
-    db.execute("""CREATE TABLE legacy_imap_bindings (
-        account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
-        host TEXT NOT NULL,
-        username TEXT NOT NULL
-    )""")
-    db.execute("""CREATE TABLE imap_revision_key (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        secret BLOB NOT NULL
-    )""")
-    db.execute("INSERT INTO imap_revision_key VALUES (1, ?)", (os.urandom(32),))
-    db.execute("ALTER TABLE sorting_previews ADD COLUMN configuration_revision TEXT")
-    db.execute("PRAGMA user_version = 2")
+    db.execute("CREATE INDEX sorting_binding_aliases_by_canonical ON sorting_binding_aliases(canonical_binding)")
+    db.execute("CREATE INDEX sorting_dispatches_by_operation ON sorting_dispatches(operation_id)")
+    for account, path in db.execute("SELECT id, config_path FROM accounts").fetchall():
+        try:
+            legacy, _ = read_legacy(Path(path))
+            values = _settings(_legacy_values(legacy))
+        except (PreviewError, ConfigurationError):
+            # Keep the registration and history. Later requests cannot trust a
+            # credential when its identity was unavailable during the upgrade.
+            continue
+        identity = values["host"], values["username"]
+        if version == 1:
+            db.execute("INSERT INTO legacy_imap_bindings VALUES (?, ?, ?)", (account, *identity))
+        if _bound_legacy_identity(db, account) == identity:
+            db.execute("INSERT OR IGNORE INTO sorting_binding_aliases VALUES (?, ?)",
+                       (mailbox_binding(legacy), mailbox_binding(values)))
+    db.execute("PRAGMA user_version = 3")
 
 
 def _invalid(message="Enter valid IMAP settings."):
@@ -91,15 +112,10 @@ def normalize_host(value):
         return value
 
 
-def remember_legacy_identity(db, account, identity):
-    """Record metadata once and refuse a later implicit legacy identity change."""
-    db.execute("INSERT INTO legacy_imap_bindings VALUES (?, ?, ?) ON CONFLICT(account_id) DO NOTHING",
-               (account, *identity))
-    bound = db.execute(
+def _bound_legacy_identity(db, account):
+    return db.execute(
         "SELECT host, username FROM legacy_imap_bindings WHERE account_id = ?", (account,),
     ).fetchone()
-    if bound != identity:
-        raise _credential_required()
 
 
 def _allowed_host(host):
@@ -208,6 +224,7 @@ class EffectiveConfiguration:
     legacy: dict = field(repr=False)
     sealed_credential: bytes | None = field(repr=False)
     managed: bool
+    legacy_credential_bound: bool
 
     @property
     def identity(self):
@@ -219,7 +236,8 @@ class EffectiveConfiguration:
 
     def public(self):
         """Return the sole sanitized IMAP settings representation."""
-        configured = self.sealed_credential is not None if self.managed else bool(self.legacy.get("password"))
+        configured = (self.sealed_credential is not None if self.managed else
+                      self.legacy_credential_bound and bool(self.legacy.get("password")))
         return {
             **self.values, "revision": self.revision, "mode": "managed" if self.managed else "legacy",
             "credential_configured": configured, "effective_dry_run": self.effective_dry_run,
@@ -261,7 +279,9 @@ class AccountConfigurationService:
         scope = json.dumps([account, version, "ISH_DRY_RUN" in os.environ]).encode()
         revision = hmac.new(secret, scope + b"\0" + raw, hashlib.sha256).hexdigest()
         values = _settings(json.loads(settings) if settings is not None else _legacy_values(legacy))
-        return EffectiveConfiguration(revision, values, legacy, sealed, settings is not None)
+        managed = settings is not None
+        bound = not managed and _bound_legacy_identity(db, account) == (values["host"], values["username"])
+        return EffectiveConfiguration(revision, values, legacy, sealed, managed, bound)
 
     def resolve(self, owner, account, db=None):
         """Resolve the current snapshot without decrypting credentials."""
@@ -302,7 +322,8 @@ class AccountConfigurationService:
                 legacy = _settings(_legacy_values(existing.legacy))
                 if (legacy["host"], legacy["username"]) != existing.identity:
                     raise ConfigurationError(409, "legacy_identity_changed", "Restore the legacy identity before rolling back.")
-                remember_legacy_identity(db, account, existing.identity)
+                if _bound_legacy_identity(db, account) != existing.identity:
+                    raise _credential_required()
                 settings = sealed = None
             else:
                 if not changes or not set(changes) <= PROPOSED_FIELDS:
@@ -353,9 +374,8 @@ class AccountConfigurationService:
         elif existing.managed:
             password = self.credentials.open(account, identity, existing.sealed_credential)
         else:
-            with self.registry._connect() as db:
-                self._registered(db, owner, account)
-                remember_legacy_identity(db, account, identity)
+            if not existing.legacy_credential_bound:
+                raise _credential_required()
             password = _clean_text(existing.legacy.get("password"), 4096, "password")
         # Only the preview pipeline uses these original non-IMAP settings.
         config = existing.legacy | values | {"password": password}

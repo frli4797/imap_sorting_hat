@@ -27,7 +27,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (1, 2):
+    if version in (1, 2, 3):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -202,7 +202,7 @@ class MoveStore:
                 raise MoveRequestError(409, "operation_busy", "A move operation is already in progress.")
             for proposal_id in selection:
                 folder, validity, uid = selected[proposal_id]
-                if self._dispatched(db, binding, folder, validity, uid):
+                if self._dispatched(db, account, binding, folder, validity, uid):
                     raise MoveRequestError(409, "already_dispatched", "A selected message already has a move attempt.")
 
             operation = str(uuid4())
@@ -217,12 +217,26 @@ class MoveStore:
         return operation, True
 
     @staticmethod
-    def _dispatched(db, binding, folder, validity, uid):
-        """Find attempts across previews of the same authenticated mailbox."""
+    def _dispatched(db, account, binding, folder, validity, uid):
+        """Check canonical, historical and unresolved v1 claims before dispatch."""
+        source_key = mailbox_name_key(folder)
         return db.execute(
             """SELECT 1 FROM sorting_dispatches
-               WHERE binding = ? AND source_key = ? AND uidvalidity = ? AND uid = ?""",
-            (binding, mailbox_name_key(folder), validity, uid),
+               WHERE binding IN (
+                   SELECT ? UNION ALL
+                   SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding = ?
+               ) AND source_key = ? AND uidvalidity = ? AND uid = ?
+               UNION ALL
+               SELECT 1 FROM sorting_operations o
+               JOIN sorting_previews p ON p.id = o.preview_id
+               JOIN sorting_dispatches d ON d.operation_id = o.id
+               WHERE o.account_id = ? AND p.configuration_revision IS NULL
+                 AND d.source_key = ? AND d.uidvalidity = ? AND d.uid = ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding = d.binding
+                 )
+               LIMIT 1""",
+            (binding, binding, source_key, validity, uid, account, source_key, validity, uid),
         ).fetchone()
 
     @staticmethod
@@ -288,20 +302,23 @@ class MoveStore:
         with self.registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                """SELECT o.binding, o.lease_until, p.expires_at
+                """SELECT o.account_id, o.binding, o.lease_until, p.expires_at
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
                    JOIN sorting_items i ON i.operation_id = o.id
                    WHERE o.id = ? AND o.status = 'running' AND i.proposal_id = ? AND i.status = 'pending'""",
                 (operation, item["proposal_id"]),
             ).fetchone()
-            if row is None or min(row[1:]) <= int(time.time()):
+            if row is None or min(row[2:]) <= int(time.time()):
                 return False
             if check_revision is not None:
                 check_revision(db)
+            account, binding = row[:2]
+            if self._dispatched(db, account, binding, item["source_folder"], item["uidvalidity"], item["uid"]):
+                return False
             try:
                 db.execute(
                     "INSERT INTO sorting_dispatches VALUES (?, ?, ?, ?, ?)",
-                    (row[0], mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
+                    (binding, mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
                 )
             except sqlite3.IntegrityError:
                 return False

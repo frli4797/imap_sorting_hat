@@ -7,9 +7,9 @@ from pathlib import Path
 
 from flask import Flask, request
 
-from .account_configuration import AccountConfigurationService, ConfigurationError, PROPOSED_FIELDS
+from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import SESSION_SECONDS, AccountRegistry
-from .imap_configuration_probe import run_probe
+from .imap_configuration_probe import probe_revision, run_probe
 from .move_runner import run_apply
 from .move_store import KEY_PATTERN, MAX_SELECTION, MoveRequestError, MoveStore
 from .preview_runner import ERRORS, PreviewError, run_preview
@@ -171,8 +171,7 @@ def create_app(
             return unauthorized()
         configurations.authorize(owner, account_id)
         settings = configuration_payload()
-        if not set(settings) <= PROPOSED_FIELDS:
-            raise ConfigurationError(422, "configuration_invalid", "Choose valid IMAP settings to test.")
+        probe_revision(settings)
         return imap_probe_runner(registry, owner, account_id, action, settings)
 
     @app.errorhandler(ConfigurationError)

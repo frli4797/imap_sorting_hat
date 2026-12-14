@@ -277,14 +277,17 @@ Keep the key separate from registry backups. The API stores only encrypted
 managed passwords, bound to the account, host, and login. A lost key requires
 re-entering the affected managed passwords. Saved passwords are never returned
 by the API. Legacy passwords remain in their operator-managed YAML. The API pins the
-legacy host and login at registration, or at first legacy connection for
-older registrations. An external identity edit requires a fresh password
-for a test or a managed save before the API can connect to that identity.
+legacy host and login at registration or when upgrading a v1 registry with
+a valid registered YAML file. An external identity edit or an unverified
+legacy identity requires a fresh password for a test or a managed save
+before the API can connect.
 
 Select an account and choose **Edit IMAP settings** in the picker. You can
 test a proposed login and discover its folders before saving. Configuration
 changes only when you choose **Save IMAP settings**. Cancelling or switching
-accounts discards unsaved edits and clears the password input. Folder discovery
+accounts discards unsaved edits and clears the password input. Editing the
+host or username also clears the typed password, test result, and discovered
+folders, even if you return to the original identity. Folder discovery
 shows selectable names and resolves the proposed destination roots to leaf
 move targets. Testing and discovery issue no mailbox mutation or message fetch
 and request no embeddings.
@@ -301,6 +304,8 @@ ish accounts imap configure <account-id> --password \
 Use `--host` and `--username` to propose a different identity. Use
 `--password` to prompt in a terminal with hidden input. The first save
 requires a new password, including when keeping the legacy host and login.
+The CLI reads the settings revision before prompting. If the account changes
+while you type, reload the settings and enter the password again.
 Changing either identity field also requires a fresh password for a save,
 test, or discovery request. The service won't send the saved password to
 a changed identity. Use `--ignore-folders` for ignored selections. Managed
@@ -317,26 +322,36 @@ The IMAP HTTP endpoints are scoped to the registered account owner:
   or objects with `name` and `include_subfolders` for folder selections.
   A stale revision or active account move returns 409. A PATCH with
   `{"revision":"<current>","use_legacy":true}` explicitly restores legacy mode
-  only when the managed and legacy host/login match.
+  only when the managed host/login matches a verified legacy binding.
 - `POST /v1/accounts/{id}/imap/test` and `POST /v1/accounts/{id}/imap/folders`
   accept an empty object for the current settings or proposed IMAP fields
-  for a read-only check. They apply the same destination policy as preview
-  and approval. Session-authenticated writes and probes require the picker
+  for a read-only check. Include the current `revision` from GET when you
+  supply a `password`. Missing or malformed revisions for password-bearing
+  requests return 400, and stale revisions return 409 before login. The
+  endpoints apply the same destination policy as preview and approval. Session-authenticated writes and probes require the picker
   origin.
 
 #### Migration and rollback
 
 The registry upgrades in place and preserves owners, account IDs, previews,
-operation history, and durable send claims. Existing registrations stay in
-legacy mode until explicitly saved with a fresh password. The registered
+operation history, and durable send claims. Equivalent IMAP host spellings
+share known historical claims. If the upgrade cannot recover a v1 binding,
+it blocks a new dispatch for that account and matching source folder,
+UIDVALIDITY, and UID. Existing registrations stay in legacy mode until
+explicitly saved with a fresh password. If legacy YAML is missing, invalid,
+or unsafe during the upgrade, restore a valid registered file and save a
+fresh managed password. An operator can also repeat account bootstrap after
+verifying the legacy identity and credential to establish a missing binding.
+This does not replace an existing binding. The registered
 YAML is still required for the account's existing embedding settings and
 thresholds. Editing or migrating IMAP settings leaves that YAML, caches,
 models, and simulation data untouched.
 
 Use **Return to legacy settings** or
 `ish accounts imap configure <account-id> --use-legacy` to restore same-identity
-YAML fallback. If the identities differ, first save the legacy host and login
-as a managed change with a fresh password, then explicitly roll back.
+YAML fallback for a verified legacy binding. If the identities differ, first
+save the verified legacy host and login as a managed change with a fresh
+password, then explicitly roll back.
 A failed or conflicting save leaves the previous configuration intact.
 Every accepted revision change invalidates earlier move proposals. Existing
 operation IDs and dispatch claims remain available. Do not restore an older

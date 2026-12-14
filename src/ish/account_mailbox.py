@@ -53,7 +53,7 @@ def read_legacy(path: Path) -> tuple[dict, bytes]:
         for key in ("source_folders", "destination_folders", "ignore_folders"):
             if not isinstance(config.get(key, []), list):
                 raise ValueError
-    except (OSError, ValueError, yaml.YAMLError):
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
         raise PreviewError("configuration_invalid") from None
     return config, raw
 

@@ -363,6 +363,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
         db.execute("DROP TABLE account_imap_configuration")
         db.execute("DROP TABLE imap_revision_key")
         db.execute("DROP TABLE legacy_imap_bindings")
+        db.execute("DROP TABLE sorting_binding_aliases")
         db.execute("PRAGMA user_version = 0")
 
     create_app(registry.path)
@@ -370,7 +371,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
     assert registry.list_accounts("alice") == [account]
     assert registry.owner_for_token(token) == registry.owner_for_session(session) == "alice"
     with sqlite3.connect(registry.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 

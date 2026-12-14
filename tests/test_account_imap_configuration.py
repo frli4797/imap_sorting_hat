@@ -1,5 +1,6 @@
 """Offline safety fixtures for owner-scoped IMAP configuration."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -130,17 +131,17 @@ def test_proposed_identity_requires_fresh_password_and_operator_allowlist(imap_s
         revision = request(client, "GET", account, token).json["revision"]
         for action in ("/test", "/folders"):
             disallowed = request(client, "POST", account, token, {
-                "host": "unapproved.example.test", "password": "fresh-secret",
+                "revision": revision, "host": "unapproved.example.test", "password": "fresh-secret",
             }, action)
             assert disallowed.status_code == 422 and disallowed.json["code"] == "host_not_allowed"
             assert request(client, "POST", account, token, {"host": "other.example.test"}, action).status_code == 422
             assert request(client, "POST", account, token, {"username": "different"}, action).status_code == 422
         assert request(client, "PATCH", account, token, {
-            "revision": revision, "host": "unapproved.example.test", "password": "fresh-secret",
+            "revision": revision, "revision": revision, "host": "unapproved.example.test", "password": "fresh-secret",
         }).status_code == 422
         connection.assert_not_called()
         result = request(client, "POST", account, token, {
-            "host": "other.example.test", "username": "new-login", "password": "new-secret",
+            "revision": revision, "host": "other.example.test", "username": "new-login", "password": "new-secret",
             "destination_folders": [{"name": "Archive", "include_subfolders": True}],
         }, "/folders")
         assert result.status_code == 200
@@ -347,6 +348,219 @@ def test_cookie_configuration_requires_same_origin(imap_settings):
         assert client.patch(path, json=patch, headers={"Origin": "http://localhost"}).status_code == 200
 
 
+def downgrade_to_v1(registry):
+    """Keep the original v1 tables, as if opened from the move approval release."""
+    with registry._connect() as db:
+        db.execute("ALTER TABLE sorting_previews DROP COLUMN configuration_revision")
+        db.execute("DROP TABLE account_imap_configuration")
+        db.execute("DROP TABLE imap_revision_key")
+        db.execute("DROP TABLE legacy_imap_bindings")
+        db.execute("DROP TABLE IF EXISTS sorting_binding_aliases")
+        db.execute("DROP INDEX IF EXISTS sorting_dispatches_by_operation")
+        db.execute("PRAGMA user_version = 1")
+
+
+@pytest.mark.parametrize("action", ["test", "folders"])
+def test_password_probe_requires_revision_at_http_and_worker(imap_settings, action):
+    from ish.account_configuration import ConfigurationError
+    from ish.imap_configuration_probe import probe_account
+
+    app, registry, accounts, tokens, _, _, _, connection, runner = imap_settings
+    account, token = accounts[0].id, tokens["alice"]
+    with app.test_client() as client:
+        current = request(client, "GET", account, token).json
+        missing = request(client, "POST", account, token, {"password": "typed-for-a"}, f"/{action}")
+        assert missing.status_code == 400 and missing.json["code"] == "revision_required"
+        runner.assert_not_called()
+        changed = request(client, "PATCH", account, token, {
+            "revision": current["revision"], "host": "other.example.test", "password": "fresh-for-b",
+        })
+        assert changed.status_code == 200
+        stale = {"password": "typed-for-a", "revision": current["revision"]}
+        response = request(client, "POST", account, token, stale, f"/{action}")
+        assert response.status_code == 409 and response.json["code"] == "configuration_changed"
+        for payload, expected in (({"password": "typed-for-a"}, 400), (stale, 409)):
+            with pytest.raises(ConfigurationError) as failure:
+                probe_account(registry, "alice", account, action, payload)
+            assert failure.value.status == expected
+        connection.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["test", "folders"])
+def test_cli_probe_binds_revision_before_prompt(imap_settings, configuration_url, monkeypatch, capsys, action):
+    import requests
+    from ish import account_cli
+
+    _, _, accounts, tokens, _, _, _, connection, _ = imap_settings
+    account, token = accounts[0].id, tokens["alice"]
+    monkeypatch.setenv("ISH_ACCOUNT_API_URL", configuration_url)
+    monkeypatch.setenv("ISH_ACCOUNT_TOKEN", token)
+    url = f"{configuration_url}/v1/accounts/{account}/imap"
+
+    def prompt(_):
+        with requests.Session() as other:
+            other.headers["Authorization"] = f"Bearer {token}"
+            other.trust_env = False
+            revision = other.get(url).json()["revision"]
+            result = other.patch(url, json={
+                "revision": revision, "host": "other.example.test",
+                "username": "different", "password": "fresh-for-b",
+            })
+            assert result.status_code == 200
+        return "typed-for-a"
+
+    monkeypatch.setattr(account_cli.getpass, "getpass", prompt)
+    assert account_cli.main(["imap", action, account, "--password"]) == 1
+    captured = capsys.readouterr()
+    assert "changed" in captured.err.lower()
+    assert "typed-for-a" not in repr(captured)
+    connection.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["host", "username"])
+def test_v1_migration_pins_identity_before_first_login(imap_settings, drift):
+    from ish.imap_configuration_probe import probe_account
+
+    _, registry, accounts, tokens, files, _, _, connection, _ = imap_settings
+    downgrade_to_v1(registry)
+    app = create_app(registry.path, secure_cookie=False, imap_probe_runner=probe_account)
+    account, token = accounts[0].id, tokens["alice"]
+    with app.test_client() as client:
+        current = request(client, "GET", account, token).json
+        assert current["host"] == "source.example.test"
+        settings = yaml.safe_load(files[0].read_text())
+        settings[drift] = "other.example.test" if drift == "host" else "new-login"
+        files[0].write_text(yaml.safe_dump(settings))
+        for action in ("/test", "/folders"):
+            response = request(client, "POST", account, token, {}, action)
+            assert response.status_code == 422 and response.json["code"] == "credential_required"
+        connection.assert_not_called()
+
+
+@pytest.mark.parametrize("unavailable", ["missing", "malformed", "deep-yaml", "symlink", "hardlink"])
+def test_v1_migration_leaves_unavailable_legacy_settings_untrusted(imap_settings, unavailable):
+    from ish.imap_configuration_probe import probe_account
+
+    _, registry, accounts, tokens, files, _, fake_imap, connection, _ = imap_settings
+    path = files[0]
+    contents = path.read_bytes()
+    path.unlink()
+    alias = path.with_suffix(".alias")
+    alias.write_bytes(contents)
+    if unavailable == "malformed":
+        path.write_text("[ malformed")
+    elif unavailable == "deep-yaml":
+        path.write_text("[" * 1500 + "0" + "]" * 1500)
+    elif unavailable == "symlink":
+        path.symlink_to(alias)
+    elif unavailable == "hardlink":
+        os.link(alias, path)
+    downgrade_to_v1(registry)
+    app = create_app(registry.path, secure_cookie=False, imap_probe_runner=probe_account)
+    path.unlink(missing_ok=True)
+    path.write_bytes(contents)
+    account, token = accounts[0].id, tokens["alice"]
+    with app.test_client() as client:
+        current = request(client, "GET", account, token).json
+        rejected = request(client, "POST", account, token, {}, "/test")
+        assert rejected.status_code == 422 and rejected.json["code"] == "credential_required"
+        connection.assert_not_called()
+        recovered = request(client, "PATCH", account, token, {
+            "revision": current["revision"], "password": "fresh-for-recovery",
+        })
+        assert recovered.status_code == 200
+        assert request(client, "POST", account, token, {}, "/test").status_code == 200
+        fake_imap.login.assert_called_once_with("legacy-0", "fresh-for-recovery")
+
+
+def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
+    from ish.imap_configuration_probe import probe_account
+
+    _, registry, accounts, tokens, files, _, _, connection, _ = imap_settings
+    account, token = accounts[0].id, tokens["alice"]
+    with registry._connect() as db:
+        db.execute("DELETE FROM legacy_imap_bindings WHERE account_id = ?", (account,))
+        db.execute("DROP TABLE sorting_binding_aliases")
+        db.execute("DROP INDEX sorting_dispatches_by_operation")
+        db.execute("PRAGMA user_version = 2")
+    files[0].write_text(files[0].read_text().replace("source.example.test", "other.example.test"))
+    app = create_app(registry.path, secure_cookie=False, imap_probe_runner=probe_account)
+    with app.test_client() as client:
+        assert not request(client, "GET", account, token).json["credential_configured"]
+        denied = request(client, "POST", account, token, {}, "/test")
+        assert denied.status_code == 422 and denied.json["code"] == "credential_required"
+    connection.assert_not_called()
+
+
+@pytest.mark.parametrize("spelling_changed", [False, True])
+def test_v1_expanded_ipv6_uncertain_move_cannot_redispatch(
+    approval_fixture, imap_settings, monkeypatch, spelling_changed,
+):
+    from ish import move_apply, sorting_preview
+
+    fixture = approval_fixture
+    path = fixture.root / "alice" / "settings.yaml"
+    expanded, canonical = "2001:0db8:0:0:0:0:0:1", "2001:db8::1"
+    path.write_text(path.read_text().replace("alice.example.test", expanded))
+    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", expanded)
+    fake_imap = fixture.clients["alice.example.test"]
+    fixture.imap_factory.side_effect = lambda host, **kwargs: fake_imap
+    monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", fixture.imap_factory)
+    with fixture.registry._connect() as db:
+        db.execute("UPDATE legacy_imap_bindings SET host = ? WHERE account_id = ?",
+                   (canonical, fixture.accounts[0].id))
+    attempts = []
+
+    def lost_before_confirmation(uids, destination):
+        attempts.append(tuple(uids))
+        raise ConnectionResetError("MOVE outcome uncertain, source still visible")
+
+    fake_imap.move.side_effect = lost_before_confirmation
+
+    def v1_binding(settings):
+        # Exact pre-#34 algorithm. It used the original spelling, including IPv6 padding.
+        identity = [expanded.rstrip(".").lower(), settings["username"]]
+        return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+    with monkeypatch.context() as old:
+        old.setattr(sorting_preview, "mailbox_binding", v1_binding)
+        old.setattr(move_apply, "mailbox_binding", v1_binding)
+        with fixture.app.test_client() as client:
+            response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+            assert response.status_code == 200, response.json
+            old_preview = response.json
+            selected = [proposals(old_preview)[1]]
+            result = approve(client, fixture, old_preview, selected).json
+            assert result["items"][0]["status"] == "outcome_unknown"
+    assert attempts == [(1,)]
+    with fixture.registry._connect() as db:
+        history = db.execute("SELECT * FROM sorting_operations").fetchall()
+        dispatch = db.execute("SELECT * FROM sorting_dispatches").fetchall()
+        assert dispatch[0][0] == v1_binding({"username": "alice"})
+    downgrade_to_v1(fixture.registry)
+    if spelling_changed:
+        path.write_text(path.read_text().replace(expanded, canonical))
+    fixture.app = create_app(fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner,
+                             apply_runner=fixture.apply)
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+
+    with fixture.app.test_client() as client:
+        assert approve(client, fixture, old_preview, selected).json == result
+        for changes in (None, {"password": "new-credential"}, {"use_legacy": True}):
+            if changes:
+                current = request(client, "GET", account, token).json
+                updated = request(client, "PATCH", account, token, {"revision": current["revision"], **changes})
+                assert updated.status_code == 200
+            fresh = preview(client, fixture)
+            denied = approve(client, fixture, fresh, [proposals(fresh)[1]], str(uuid4()))
+            assert denied.status_code == 409 and denied.json["code"] == "already_dispatched"
+        assert approve(client, fixture, old_preview, selected).json == result
+    assert attempts == [(1,)]
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
+        assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == dispatch
+
+
 def test_v1_registry_upgrade_keeps_operation_history_and_claims(approval_fixture):
     fixture = approval_fixture
     with fixture.app.test_client() as client:
@@ -358,14 +572,10 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(approval_fixture
     with fixture.registry._connect() as db:
         history = db.execute("SELECT * FROM sorting_operations").fetchall()
         claims = db.execute("SELECT * FROM sorting_dispatches").fetchall()
-        db.execute("ALTER TABLE sorting_previews DROP COLUMN configuration_revision")
-        db.execute("DROP TABLE account_imap_configuration")
-        db.execute("DROP TABLE imap_revision_key")
-        db.execute("DROP TABLE legacy_imap_bindings")
-        db.execute("PRAGMA user_version = 1")
+    downgrade_to_v1(fixture.registry)
     app = create_app(fixture.registry.path, secure_cookie=False)
     with fixture.registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == claims
         assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0
@@ -466,6 +676,42 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             expect(page.locator("#imap-targets")).to_contain_text("Archive/Receipts")
             assert fake_imap.login.call_args.args == ("new-browser-login", "browser-write-only")
 
+            for field, new_value, old_value in (
+                (host, "source.example.test", "other.example.test"),
+                (username, "another-browser-login", "new-browser-login"),
+            ):
+                count = fake_imap.login.call_count
+                field.fill(new_value)
+                expect(password).to_have_value("")
+                expect(status).to_have_text("")
+                expect(page.locator("#imap-discovery")).to_be_hidden()
+                for action in ("Test IMAP login", "Discover folders", "Save IMAP settings"):
+                    page.get_by_role("button", name=action).click()
+                    expect(status).to_contain_text("new password")
+                assert fake_imap.login.call_count == count
+                password.fill("discard-on-edit-back")
+                field.fill(old_value)
+                expect(password).to_have_value("")
+                page.get_by_role("button", name="Test IMAP login").click()
+                expect(status).to_contain_text("new password")
+                assert fake_imap.login.call_count == count
+                password.fill("fresh-after-edit")
+                page.get_by_role("button", name="Test IMAP login").click()
+                expect(status).to_have_text("IMAP login succeeded.")
+                page.get_by_role("button", name="Discover folders").click()
+                expect(page.locator("#imap-discovery")).to_be_visible()
+                assert fake_imap.login.call_args.args == ("new-browser-login", "fresh-after-edit")
+
+
+            password.fill("discard-on-original-identity")
+            host.fill("source.example.test")
+            username.fill("legacy-0")
+            expect(password).to_have_value("")
+            expect(page.locator("#imap-discovery")).to_be_hidden()
+            page.get_by_role("button", name="Test IMAP login").click()
+            expect(status).to_have_text("IMAP login succeeded.")
+            assert fake_imap.login.call_args.args == ("legacy-0", "legacy-secret-0")
+
             page.get_by_role("button", name="Cancel IMAP edits").click()
             expect(password).to_be_hidden()
             edit.click()
@@ -517,7 +763,9 @@ def test_external_legacy_identity_change_cannot_reuse_bound_password(imap_settin
         rejected = request(client, "POST", account, token, {}, "/test")
         assert rejected.status_code == 422 and rejected.json["code"] == "credential_required"
         connection.assert_not_called()
-        assert request(client, "POST", account, token, {"password": "fresh-only"}, "/test").status_code == 200
+        revision = request(client, "GET", account, token).json["revision"]
+        fresh = {"revision": revision, "password": "fresh-only"}
+        assert request(client, "POST", account, token, fresh, "/test").status_code == 200
         assert connection.call_args.args == ("other.example.test",)
         fake_imap.login.assert_called_once_with("legacy-0", "fresh-only")
 
@@ -564,14 +812,16 @@ def test_probe_deadline_uses_stdin_for_proposed_password(imap_settings, monkeypa
 
     _, registry, accounts, _, _, _, _, _, _ = imap_settings
 
+    payload = {"password": "test-only-secret", "revision": "a" * 64}
+
     def blocked(command, **options):
         assert "test-only-secret" not in repr(command)
-        assert json.loads(options["input"])[-1] == {"password": "test-only-secret"}
+        assert json.loads(options["input"])[-1] == payload
         assert options["timeout"] == PROBE_SECONDS
         raise subprocess.TimeoutExpired(command, PROBE_SECONDS)
 
     monkeypatch.setattr("ish.imap_configuration_probe.subprocess.run", blocked)
     with pytest.raises(ConfigurationError, match="exceeded its deadline") as failure:
-        run_probe(registry, "alice", accounts[0].id, "test", {"password": "test-only-secret"})
+        run_probe(registry, "alice", accounts[0].id, "test", payload)
     assert failure.value.status == 504
     assert "test-only-secret" not in str(failure.value)

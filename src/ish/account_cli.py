@@ -130,6 +130,8 @@ def _imap_command(path, args):
         if args.use_legacy:
             changes["use_legacy"] = True
     if args.password:
+        if args.imap_action != "configure":
+            changes["revision"] = _request(path)["revision"]
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)

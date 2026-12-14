@@ -17,23 +17,49 @@ function createImapSettings({ onSessionExpired, onSave }) {
   let account = null;
   let active = null;
   let snapshot = null;
+  let editedIdentity = null;
 
   function setBusy(busy) {
     for (const control of form.querySelectorAll("input, button")) control.disabled = busy;
     edit.disabled = busy;
   }
 
+  function clearDiscovery() {
+    discoveries.hidden = true;
+    listed.replaceChildren();
+    targets.textContent = "";
+  }
+
+  function identityEdited() {
+    const identity = JSON.stringify([host.value, username.value]);
+    if (identity === editedIdentity) return;
+    editedIdentity = identity;
+    if (active) {
+      active.abort();
+      active = null;
+      setBusy(false);
+    }
+    password.value = "";
+    status.textContent = "";
+    clearDiscovery();
+  }
+
+  for (const field of [host, username]) {
+    field.addEventListener("input", identityEdited);
+    field.addEventListener("change", identityEdited);
+  }
+
   function cancel() {
     active?.abort();
     active = null;
     snapshot = null;
+    editedIdentity = null;
     password.value = "";
     mode.textContent = "";
     status.textContent = "";
     form.hidden = true;
     panel.hidden = true;
-    discoveries.hidden = true;
-    listed.replaceChildren();
+    clearDiscovery();
     setBusy(false);
   }
 
@@ -79,7 +105,9 @@ function createImapSettings({ onSessionExpired, onSave }) {
     snapshot = settings;
     host.value = settings.host;
     username.value = settings.username;
+    editedIdentity = JSON.stringify([host.value, username.value]);
     password.value = "";
+    clearDiscovery();
     dryRun.checked = settings.mode === "legacy" || settings.dry_run;
     const modeMessage = settings.mode === "legacy"
       ? "This account uses legacy YAML. Saving starts managed dry-run mode unless you turn it off."
@@ -94,7 +122,9 @@ function createImapSettings({ onSessionExpired, onSave }) {
   }
 
   function values() {
-    const result = { host: host.value, username: username.value, dry_run: dryRun.checked };
+    const result = {
+      host: host.value, username: username.value, dry_run: dryRun.checked, revision: snapshot.revision,
+    };
     if (password.value) result.password = password.value;
     for (const group of groups) {
       result[group.dataset.folderGroup] = Array.from(group.querySelectorAll(".folder-entry"), (row) => {
@@ -103,6 +133,17 @@ function createImapSettings({ onSessionExpired, onSave }) {
       });
     }
     return result;
+  }
+
+  function checkedValues() {
+    identityEdited();
+    if (!snapshot || !form.reportValidity()) return null;
+    if ((host.value !== snapshot.host || username.value !== snapshot.username) && !password.value) {
+      status.textContent = "Enter a new password for this IMAP login.";
+      password.focus();
+      return null;
+    }
+    return values();
   }
 
   async function request(path, method, payload, onSuccess) {
@@ -124,7 +165,13 @@ function createImapSettings({ onSessionExpired, onSave }) {
       const result = await response.json();
       if (active !== controller) return;
       if (response.ok) onSuccess(result);
-      else status.textContent = result.error || "IMAP request failed.";
+      else {
+        if (result.code === "configuration_changed" || result.code === "revision_conflict") {
+          password.value = "";
+          clearDiscovery();
+        }
+        status.textContent = result.error || "IMAP request failed.";
+      }
     } catch {
       if (active === controller) status.textContent = "Could not reach the account API.";
     } finally {
@@ -149,12 +196,14 @@ function createImapSettings({ onSessionExpired, onSave }) {
     edit.focus();
   });
   document.querySelector("#test-imap").addEventListener("click", () => {
-    if (form.reportValidity()) request("/test", "POST", values(), () => {
+    const payload = checkedValues();
+    if (payload) request("/test", "POST", payload, () => {
       status.textContent = "IMAP login succeeded.";
     });
   });
   document.querySelector("#discover-imap").addEventListener("click", () => {
-    if (form.reportValidity()) request("/folders", "POST", values(), (result) => {
+    const payload = checkedValues();
+    if (payload) request("/folders", "POST", payload, (result) => {
       listed.replaceChildren();
       for (const folder of result.folders) {
         const item = document.createElement("li");
@@ -171,7 +220,8 @@ function createImapSettings({ onSessionExpired, onSave }) {
   });
   form.addEventListener("submit", (event) => event.preventDefault());
   document.querySelector("#save-imap").addEventListener("click", () => {
-    if (snapshot && form.reportValidity()) request("", "PATCH", { revision: snapshot.revision, ...values() }, (settings) => {
+    const payload = checkedValues();
+    if (payload) request("", "PATCH", payload, (settings) => {
       render(settings);
       status.textContent = "IMAP settings saved.";
       onSave();
