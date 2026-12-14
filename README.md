@@ -18,8 +18,9 @@ This is copied (but not forked) from @kenseehart/[imap_sorting_hat](https://gith
 
 ## Configuring
 
-Already running ish? See the [Docker and Compose migration guide](docs/migration.md)
-for existing volumes, the account API and rollback.
+Already running ish? Follow the [three-step Docker sorter upgrade](docs/sorter-upgrade/README.md)
+to keep automatic sorting, or the [Docker and Compose migration guide](docs/migration.md)
+for the account API, existing volumes and rollback.
 
 To configure **ish** there needs to be a directory in which **ish** will put e-mail text and cached embeddings, used to train the model. It will also store the model as a pickle. Per default all these things will be contained within a directory, `${HOME}/.ish`
 

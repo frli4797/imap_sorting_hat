@@ -1,0 +1,16 @@
+# One read-only IMAP pass. The live overlay enables automatic moves.
+services:
+  sorter:
+    image: frli4797/ish:0.2.1@sha256:41e42fb211446c02e60f59f9116ea4c7c71920c80882fd9fb87d0440888aa8a0
+    command: ["python", "-m", "ish.app", "--dry-run", "--learn-folders"]
+    restart: "no"
+    stop_grace_period: 2m
+    environment:
+      ISH_CONFIG_PATH: /opt/ish/config
+      ISH_METRICS_PORT: ""
+    volumes:
+      - type: bind
+        source: ./config
+        target: /opt/ish/config
+        bind:
+          create_host_path: false
