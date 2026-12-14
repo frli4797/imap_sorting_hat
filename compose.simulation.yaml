@@ -1,0 +1,35 @@
+x-simulation: &simulation-defaults
+  build:
+    context: .
+  environment:
+    ISH_CONFIG_PATH: /etc/ish-simulation
+    ISH_METRICS_PORT: ""
+
+x-simulation-settings: &simulation-settings
+  type: bind
+  source: ${ISH_SIMULATION_SETTINGS:-./.ish-simulation/settings.yaml}
+  target: /etc/ish-simulation/settings.yaml
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  simulation:
+    <<: *simulation-defaults
+    command: ["python", "-m", "ish.app", "--dry-run", "--daemon"]
+    restart: unless-stopped
+    volumes:
+      - *simulation-settings
+      - "simulation-data:${ISH_SIMULATION_DATA_DIR:-/var/lib/ish}"
+
+  simulation-check:
+    <<: *simulation-defaults
+    profiles: ["check"]
+    command: ["python", "-m", "ish.app", "--dry-run"]
+    volumes:
+      - *simulation-settings
+      - "simulation-check-data:${ISH_SIMULATION_DATA_DIR:-/var/lib/ish}"
+
+volumes:
+  simulation-data:
+  simulation-check-data:

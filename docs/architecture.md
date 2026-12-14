@@ -70,6 +70,7 @@ By default the app works under `~/.ish` unless `ISH_CONFIG_PATH` overrides it.
 - `settings.yaml`: IMAP, folder, data-dir, and OpenAI configuration
 - `data/cache.sqlite`: messages, folder mappings, and embeddings
 - `data/model.pkl`: trained classifier
+- `data/simulation/`: separate cache and classifier used by dry runs
 
 ## SQLite Model
 
@@ -93,6 +94,10 @@ Be careful around these boundaries:
 - filesystem writes to `cache.sqlite` and `model.pkl`
 - optional metrics server startup through env vars
 
+Dry runs use read-only folder selection and `BODY.PEEK` fetches. Classification
+logs proposed moves, and the IMAP handler rejects direct move requests on a
+read-only connection. Embedding requests and local indexing still run.
+
 For local development and agent work, unit tests with mocks are preferred over live runs.
 
 ## Testing Shape
@@ -103,6 +108,8 @@ The current tests are mostly unit tests with mocked collaborators:
 - `tests/test_imap.py`: parsing, reconnection paths, and move fallback logic
 - `tests/test_settings.py`: config and data-directory behavior
 - `tests/test_metrics.py`: logging and metrics helpers
+- `tests/test_local_mailbox_workflow.py`: offline live and dry-run sorting with
+  the in-memory IMAP client and YAML mailbox fixtures
 
 CI runs `pytest tests` on Python `3.13`.
 

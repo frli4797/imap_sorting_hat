@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from ish.settings import Settings
 
 
@@ -56,3 +58,11 @@ def test_classification_threshold_env_overrides(tmp_path, monkeypatch):
 
     assert s.classification_probability_threshold == 0.8
     assert s.classification_runner_up_gap_threshold == 0.22
+
+
+def test_dry_run_requires_a_yaml_boolean(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISH_CONFIG_PATH", str(tmp_path))
+    (tmp_path / "settings.yaml").write_text('dry_run: "true"\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="dry_run must be a YAML boolean"):
+        _ = Settings().dry_run

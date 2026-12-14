@@ -1,0 +1,15 @@
+folders:
+  INBOX:
+    - uid: 1
+      subject: Already read
+      from: friend@example.com
+      to: me@example.com
+      flags:
+        - Seen
+      body: This one should not be classified.
+    - uid: 2
+      subject: Receipt
+      from: shop@example.com
+      to: me@example.com
+      body: Thanks for your order.
+  Archive/Receipts: []

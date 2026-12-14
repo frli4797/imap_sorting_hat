@@ -41,6 +41,14 @@ class Settings(dict):
         return self["data_directory"]
 
     @property
+    def dry_run(self) -> bool:
+        """Return the configured mailbox simulation flag."""
+        value = self["dry_run"]
+        if not isinstance(value, bool):
+            raise ValueError("dry_run must be a YAML boolean (true or false)")
+        return value
+
+    @property
     def source_folders(self) -> list:
         return self["source_folders"]
 
@@ -115,6 +123,7 @@ class Settings(dict):
         self["username"] = ""
         self["password"] = ""
         self["data_directory"] = ""
+        self["dry_run"] = False
         self["openai_api_key"] = ""
         self["openai_model"] = "text-embedding-ada-002"
         self["classification_probability_threshold"] = DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD

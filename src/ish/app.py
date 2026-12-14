@@ -79,19 +79,26 @@ class ISH:
 
         if ISH.debug:
             self.logger.setLevel(logging.DEBUG)
-        self.__settings = Settings(ISH.debug)
-        self.__settings.update_data_settings()
         self.__client: Optional[OpenAI] = None
-        self.__imap_conn: ImapHandler = ImapHandler(self.__settings)
+        self.__imap_conn: Optional[ImapHandler] = None
+        self.__settings = Settings(ISH.debug)
+        configured_dry_run = self.__settings.dry_run
+        self.__settings.update_data_settings()
 
         self._interactive = interactive
         self._train = train
         self._daemon = daemon
-        self._dry_run = dry_run
+        self._dry_run = dry_run or configured_dry_run
+        self.__imap_conn = ImapHandler(self.__settings, readonly=self._dry_run)
 
-        # sqlite cache placed in data directory
-        self._db_file = join(self.__settings.data_directory, "cache.sqlite")
-        self._maybe_migrate_legacy_cache()
+        self._data_directory = self.__settings.data_directory
+        if self._dry_run:
+            self._data_directory = join(self._data_directory, "simulation")
+            os.makedirs(self._data_directory, exist_ok=True)
+
+        self._db_file = join(self._data_directory, "cache.sqlite")
+        if not self._dry_run:
+            self._maybe_migrate_legacy_cache()
         self._cache = SQLiteCache(self._db_file)
         metrics.record_db_size(self._db_file)
         self._embedding_profile = embedding_profile_for_model(self.__settings.openai_model)
@@ -105,7 +112,7 @@ class ISH:
             message_repository=self._message_repository,
             embedder=lambda texts: self.__get_embeddings(texts),
             max_chars=EMBED_MAX_CHARS,
-            data_directory=self.__settings.data_directory,
+            data_directory=self._data_directory,
             embedding_profile=self._embedding_profile,
         )
         self._training_manager = TrainingManager(
@@ -154,7 +161,8 @@ class ISH:
 
     @property
     def model_file(self) -> str:
-        return join(self.__settings.data_directory, "model.pkl")
+        """Return the classifier path for this instance's data directory."""
+        return join(self._data_directory, "model.pkl")
 
     @property
     def train(self) -> bool:
@@ -333,7 +341,13 @@ class ISH:
         return self._classification_service.move_messages(folder, messages)
 
     def run(self) -> int:
+        """Connect, train as needed, and classify using the selected mailbox mode."""
         settings = self.__settings
+        if self.dry_run:
+            self.logger.info(
+                "Dry run enabled. Using read-only IMAP and data at %s",
+                self._data_directory,
+            )
         # schedule training immediately when requested, otherwise wait one interval
         next_training = (
             time() if self.train else time() + TRAINING_INTERVAL_SEC
@@ -465,7 +479,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dry-run",
         "-n",
-        help="Don't actually move emails",
+        help="Preview moves using read-only IMAP and a separate cache and model",
         action="store_true",
         default=env_to_bool("ISH_DRY_RUN"),
     )

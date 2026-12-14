@@ -1,5 +1,6 @@
 /.venv
 .ish/*
+/.ish-simulation/
 
 # -------------------------
 # Python
@@ -67,8 +68,6 @@ Thumbs.db
 # -------------------------
 # Docker
 # -------------------------
-# Docker build cache
-**/.dockerignore
 docker-compose.override.yml
 docker-compose.local.yml
 
@@ -82,5 +81,4 @@ docker-compose.local.yml
 # -------------------------
 .env
 .env.*
-
 

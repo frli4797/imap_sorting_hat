@@ -1,0 +1,16 @@
+# Use the credentials and folders of a dedicated test mailbox.
+host: imap.example.com
+username: ish-test@example.com
+password: test-mailbox-app-password
+data_directory: /var/lib/ish
+dry_run: true
+
+source_folders:
+  - INBOX
+destination_folders:
+  - Test Receipts
+  - Test Later
+ignore_folders: []
+
+openai_api_key: sk-staging-api-key
+openai_model: text-embedding-3-small
