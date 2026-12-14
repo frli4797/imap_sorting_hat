@@ -10,6 +10,7 @@ DEADLINE_SECONDS = 20
 ERRORS = {
     "configuration_invalid": (422, "Account settings could not be used for preview."),
     "discovery_failed": (502, "Current mailbox folders could not be discovered."),
+    "sources_unavailable": (422, "No configured source folders are available to scan."),
     "uidvalidity_unavailable": (502, "Mailbox UIDVALIDITY is missing or changed during the preview."),
     "mailbox_read_failed": (502, "The preview could not read the mailbox."),
     "training_unavailable": (422, "Current destinations could not provide enough training data."),

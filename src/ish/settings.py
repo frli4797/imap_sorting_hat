@@ -1,5 +1,6 @@
 import logging
 import os
+from collections.abc import Mapping
 
 from os.path import exists, isdir
 
@@ -8,6 +9,28 @@ import yaml
 DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD = 0.55
 DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD = 0.15
 
+
+_CLASSIFICATION_THRESHOLDS = {
+    "classification_probability_threshold": DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD,
+    "classification_runner_up_gap_threshold": DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD,
+}
+
+
+def resolve_classification_thresholds(
+    config: Mapping[str, object], environ: Mapping[str, str],
+) -> tuple[dict[str, object], list[str]]:
+    """Apply numeric environment overrides without mutating config or loading settings."""
+    values = {key: config.get(key, default) for key, default in _CLASSIFICATION_THRESHOLDS.items()}
+    invalid_overrides = []
+    for key in values:
+        env_key = f"ISH_{key.upper()}"
+        override = environ.get(env_key)
+        if override not in (None, ""):
+            try:
+                values[key] = float(override)
+            except ValueError:
+                invalid_overrides.append(env_key)
+    return values, invalid_overrides
 
 class Settings(dict):
     """Settings for the application"""
@@ -126,9 +149,6 @@ class Settings(dict):
         self["dry_run"] = False
         self["openai_api_key"] = ""
         self["openai_model"] = "text-embedding-ada-002"
-        self["classification_probability_threshold"] = DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD
-        self["classification_runner_up_gap_threshold"] = DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD
-
         self.config_directory = os.environ.get("ISH_CONFIG_PATH")
         if self.config_directory is None or self.config_directory == "":
             self.config_directory = os.path.join(self.get_user_directory(), ".ish")
@@ -141,23 +161,11 @@ class Settings(dict):
         self.logger.debug("Settings\n%s", self)
 
     def _apply_env_overrides(self):
-        self._apply_float_env_override(
-            "ISH_CLASSIFICATION_PROBABILITY_THRESHOLD",
-            "classification_probability_threshold",
-        )
-        self._apply_float_env_override(
-            "ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD",
-            "classification_runner_up_gap_threshold",
-        )
-
-    def _apply_float_env_override(self, env_key: str, setting_key: str) -> None:
-        raw_value = os.environ.get(env_key)
-        if raw_value in (None, ""):
-            return
-        try:
-            self[setting_key] = float(raw_value)
-        except ValueError:
-            self.logger.warning("Ignoring invalid float for %s: %s", env_key, raw_value)
+        """Apply shared threshold defaults and overrides to the existing settings mapping."""
+        values, invalid_overrides = resolve_classification_thresholds(self, os.environ)
+        self.update(values)
+        for env_key in invalid_overrides:
+            self.logger.warning("Ignoring invalid float for %s", env_key)
 
     # New helper methods referenced by ish.py (no-op / sane defaults)
     def update_data_settings(self):

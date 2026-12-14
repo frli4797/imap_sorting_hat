@@ -9,11 +9,11 @@ import numpy as np
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report
-from sklearn.model_selection import train_test_split
 
 from . import metrics
 from .imap import ImapHandler
 from .model_store import has_destination_classes, make_model_bundle
+from .model_training import fit_classifier, split_training_data
 
 
 class TrainingManager:
@@ -125,32 +125,19 @@ class TrainingManager:
     def _split_training_data(
         self, X: np.ndarray, y: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        label_counts = Counter(y)
-        label_count = len(label_counts)
-        test_size = max(0.25, label_count / len(y))
-        test_size = min(test_size, 0.5)
-        return train_test_split(X, y, random_state=0, stratify=y, test_size=test_size)
+        """Use the shared stratified split before fitting and evaluation."""
+        return split_training_data(X, y)
 
     def _train_classifier(
         self, X_train: np.ndarray, y_train: np.ndarray
     ) -> RandomForestClassifier | CalibratedClassifierCV:
-        base_clf = RandomForestClassifier(
-            n_estimators=100,
-            random_state=0,
-            class_weight="balanced",
-        )
-        label_counts = Counter(y_train)
-        calibration_folds = min(3, min(label_counts.values()))
-        if calibration_folds >= 2:
-            clf = CalibratedClassifierCV(base_clf, cv=calibration_folds)
-            clf.fit(X_train, y_train)
-            return clf
-
-        self._logger.warning(
-            "Training data is too sparse to calibrate probabilities; using raw RandomForest probabilities."
-        )
-        base_clf.fit(X_train, y_train)
-        return base_clf
+        """Fit in memory and report when the sorter uses raw probabilities."""
+        classifier = fit_classifier(X_train, y_train)
+        if isinstance(classifier, RandomForestClassifier):
+            self._logger.warning(
+                "Training data is too sparse to calibrate probabilities; using raw RandomForest probabilities."
+            )
+        return classifier
 
     def _evaluate_classifier(
         self,

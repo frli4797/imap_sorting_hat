@@ -154,8 +154,10 @@ Neither path constructs the sorter, mailbox, embedding, cache, or model services
 The account API checks ownership in the registry before handing the registered
 settings path to a separate bounded worker. The worker refreshes folder
 metadata, checks UIDVALIDITY on each selected folder, and shares ranking,
-confidence and destination rules with the sorter. It uses only read-only IMAP
-operations and trains a small in-memory classifier per pass. The API process
+confidence thresholds, destination checks, training splits, and calibration
+with the sorter. It uses only read-only IMAP operations and trains a small
+in-memory classifier per pass. A pass with no resolved source is an error.
+The API process
 can stop the worker even if it is blocked in IMAP or embedding I/O. No cache,
 model bundle, daemon, or move service is opened by this path. The HTTP result
 carries mailbox identity and decision metadata for display only.

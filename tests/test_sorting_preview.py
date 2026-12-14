@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import yaml
 from werkzeug.serving import make_server
@@ -80,6 +81,8 @@ def message(subject, flags=()):
 def preview_fixture(tmp_path, monkeypatch):
     from ish import sorting_preview
 
+    monkeypatch.delenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", raising=False)
+    monkeypatch.delenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", raising=False)
     root = tmp_path / "legacy"
     root.mkdir()
     registry = AccountRegistry(tmp_path / "registry.sqlite")
@@ -99,7 +102,8 @@ def preview_fixture(tmp_path, monkeypatch):
             "openai_api_key": "embedding-secret", "data_directory": str(data),
             "source_folders": [{"name": "INBOX", "include_subfolders": True}],
             "destination_folders": [{"name": "INBOX/Work", "include_subfolders": True}],
-            "classification_probability_threshold": 0.85,
+            "classification_probability_threshold": 0.65,
+            "classification_runner_up_gap_threshold": 0.15,
         }))
         entries.append(registry.bootstrap(name, "Work", config))
         tokens.append(registry.issue_token(name))
@@ -160,7 +164,7 @@ def test_preview_preserves_mailbox_and_legacy_data_with_overlapping_uids(preview
                 assert decision["uidvalidity"] == (31, 82)[index]
             assert decisions[1]["destination"] == ("INBOX/Work/A", "INBOX/Work/B")[index]
             assert decisions[1]["reason"] == "confident"
-            assert decisions[1]["confidence"] > 0.85
+            assert decisions[1]["confidence"] > 0.65
             assert decisions[2]["destination"] is None
             assert decisions[2]["reason"] in ("low_confidence", "ambiguous")
             for secret in ("private mail body", "private@example.test", "mail-secret", "embedding-secret"):
@@ -220,6 +224,112 @@ def test_preview_refreshes_hierarchy_without_reusing_stale_destinations(preview_
         assert {item["uid"]: item["destination"] for item in second.json["decisions"]}[1] == leaf
         assert mailbox.folders == snapshot
     assert fixture.clients["alice.example.test"].list_folders.call_args_list == [call(), call()]
+
+
+def test_renamed_source_and_scanned_empty_folder_are_distinct(preview_fixture):
+    fixture = preview_fixture
+    mailbox = fixture.mailboxes[0]
+    for item in mailbox.folders["INBOX"].values():
+        item.flags.add(b"\\Seen")
+    with fixture.app.test_client() as client:
+        def preview():
+            return request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+
+        empty = preview()
+        assert empty.status_code == 200 and empty.json["decisions"] == []
+        assert mailbox.selections == [("INBOX", True)]
+        mailbox.folders["Renamed"] = mailbox.folders.pop("INBOX")
+
+        unresolved = preview()
+        assert unresolved.status_code == 422 and unresolved.json["code"] == "sources_unavailable"
+        assert mailbox.selections == [("INBOX", True)]
+    fixture.embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize(("environment", "expected"), [
+    ({}, {1: "confident", 2: "confident"}),
+    ({"ISH_CLASSIFICATION_PROBABILITY_THRESHOLD": "1.0"}, {1: "low_confidence", 2: "low_confidence"}),
+    ({"ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD": "0.6"}, {1: "confident", 2: "ambiguous"}),
+])
+def test_preview_applies_threshold_overrides_over_yaml(preview_fixture, monkeypatch, environment, expected):
+    from ish import sorting_preview
+
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    classifier = Mock(
+        classes_=["INBOX/Work/A", "INBOX/Work/B"],
+        # The preview reads newest UID first.
+        **{"predict_proba.return_value": [[0.75, 0.25], [0.96, 0.04]]},
+    )
+    monkeypatch.setattr(sorting_preview, "fit_classifier", Mock(return_value=classifier))
+    with preview_fixture.app.test_client() as client:
+        response = request_preview(client, preview_fixture.accounts[0].id, preview_fixture.tokens[0])
+    assert response.status_code == 200
+    decisions = {item["uid"]: item for item in response.json["decisions"]}
+    assert decisions[1]["confidence"] == 0.96
+    assert {uid: item["reason"] for uid, item in decisions.items()} == expected
+    assert {uid for uid, item in decisions.items() if item["destination"]} == {
+        uid for uid, reason in expected.items() if reason == "confident"
+    }
+
+
+@pytest.mark.parametrize("per_destination", [2, 4], ids=["sparse", "calibrated"])
+def test_sorter_and_preview_fit_and_predict_identically(preview_fixture, monkeypatch, tmp_path, per_destination):
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.ensemble import RandomForestClassifier
+
+    from ish import sorting_preview
+    from ish.embedding_store import EMBEDDING_INPUT_PROFILE
+    from ish.training_manager import TrainingManager
+
+    fixture = preview_fixture
+    mailbox = fixture.mailboxes[0]
+    destinations = ["INBOX/Work/A", "INBOX/Work/B"]
+    sorter_rows = {}
+    for folder, subject, vector in zip(destinations, ["Invoice", "Memo"], [[0., 0.], [1., 1.]]):
+        mailbox.folders[folder] = {uid: message(subject) for uid in range(1, per_destination + 1)}
+        sorter_rows[folder] = {
+            uid: np.array(vector) for uid in range(per_destination, 0, -1)
+        }
+
+    imap = SimpleNamespace(search=lambda folder, _: list(sorter_rows[folder]))
+    model_file = tmp_path / "sorter-model.pkl"
+    sorter = TrainingManager(
+        imap_conn_provider=lambda: imap,
+        get_embeddings=lambda folder, uids: {uid: sorter_rows[folder][uid] for uid in uids},
+        get_cache_embeddings=lambda folder: {},
+        model_file=str(model_file),
+        max_learn_messages=per_destination,
+        exit_event=Event(),
+        embedding_profile=EMBEDDING_INPUT_PROFILE,
+    )
+    sorter_fit = Mock(wraps=sorter._train_classifier)
+    monkeypatch.setattr(sorter, "_train_classifier", sorter_fit)
+    actual_fit = sorting_preview.fit_classifier
+    preview_models = []
+
+    def record_preview_fit(X_train, y_train):
+        model = actual_fit(X_train, y_train)
+        preview_models.append(model)
+        return model
+
+    preview_fit = Mock(side_effect=record_preview_fit)
+    monkeypatch.setattr(sorting_preview, "fit_classifier", preview_fit)
+    with fixture.app.test_client() as client:
+        result = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+    assert result.status_code == 200 and result.json["counts"]["training"] == 2 * per_destination
+    assert not model_file.exists()
+
+    sorter_model = sorter.learn_folders(destinations)
+    assert model_file.is_file()
+    expected = RandomForestClassifier if per_destination == 2 else CalibratedClassifierCV
+    assert type(sorter_model) is type(preview_models[0]) is expected
+    for preview_rows, sorter_input in zip(preview_fit.call_args.args, sorter_fit.call_args.args):
+        np.testing.assert_array_equal(preview_rows, sorter_input)
+    probes = [[0., 0.], [0., 1.], [1., 1.]]
+    np.testing.assert_allclose(preview_models[0].predict_proba(probes), sorter_model.predict_proba(probes))
+    decisions = {item["uid"]: item for item in result.json["decisions"]}
+    assert decisions[1]["confidence"] == pytest.approx(max(sorter_model.predict_proba([probes[0]])[0]))
 
 
 def test_empty_preview_and_upstream_failures_are_distinct(preview_fixture):
@@ -357,6 +467,16 @@ def test_cli_preview_over_http(preview_fixture, preview_url):
     assert data["counts"]["proposed"] == data["counts"]["skipped"] == 1
     assert fixture.mailboxes[0].folders == snapshot
 
+    for item in fixture.mailboxes[0].folders["INBOX"].values():
+        item.flags.add(b"\\Seen")
+    empty = run(fixture.accounts[0].id)
+    assert empty.returncode == 0 and json.loads(empty.stdout)["decisions"] == []
+    folders = fixture.mailboxes[0].folders
+    folders["Renamed"] = folders.pop("INBOX")
+    unresolved = run(fixture.accounts[0].id)
+    assert unresolved.returncode == 1
+    assert unresolved.stderr == "No configured source folders are available to scan.\n"
+
     fixture.clients["alice.example.test"].list_folders.return_value = []
     failed = run(fixture.accounts[0].id)
     assert failed.returncode == 1
@@ -423,6 +543,22 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             assert f"{preview_url}/v1/accounts/{first.id}/sorting-preview" in cancelled
             expect(page.get_by_role("cell", name="Move to INBOX/Work/B")).to_be_visible()
             expect(page.get_by_role("cell", name="Move to INBOX/Work/A")).to_have_count(0)
+
+            folders = fixture.mailboxes[1].folders
+            original_flags = {uid: item.flags.copy() for uid, item in folders["INBOX"].items()}
+            try:
+                for item in folders["INBOX"].values():
+                    item.flags.add(b"\\Seen")
+                preview.click()
+                expect(status).to_have_text("No unread messages found in the preview.")
+                folders["Renamed"] = folders.pop("INBOX")
+                preview.click()
+                expect(status).to_have_text("No configured source folders are available to scan.")
+            finally:
+                if "Renamed" in folders:
+                    folders["INBOX"] = folders.pop("Renamed")
+                for uid, flags in original_flags.items():
+                    folders["INBOX"][uid].flags = flags
             browser.close()
     finally:
         release.set()

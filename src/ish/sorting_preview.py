@@ -14,15 +14,12 @@ import imapclient
 import numpy as np
 import yaml
 from openai import OpenAI
-from sklearn.ensemble import RandomForestClassifier
 
 from .folders import folder_from_list_response, resolve_folders
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, PreviewError
-from .settings import (
-    DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD,
-    DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD,
-)
+from .model_training import fit_classifier, split_training_data
+from .settings import resolve_classification_thresholds
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
 MAX_LISTED_FOLDERS = 1000
@@ -75,17 +72,6 @@ def _read_config(path: Path) -> dict:
     except (OSError, ValueError, yaml.YAMLError):
         raise PreviewError("configuration_invalid") from None
     return config
-
-
-def _threshold(config: dict, key: str, default: float) -> float:
-    """Use a valid account-specific threshold or its sorter default."""
-    try:
-        value = float(config.get(key, default))
-        if 0 <= value <= 1:
-            return value
-    except (TypeError, ValueError):
-        pass
-    raise PreviewError("configuration_invalid")
 
 
 def _discover(imap, config: dict, deadline: float):
@@ -187,13 +173,18 @@ def _embed(client, model: str, texts: list[str], deadline: float) -> list:
 
 def _preview(imap, config: dict, deadline: float) -> dict:
     """Inspect unread mail, train an ephemeral model, and emit proposals only."""
-    probability = _threshold(
-        config, "classification_probability_threshold", DEFAULT_CLASSIFICATION_PROBABILITY_THRESHOLD,
-    )
-    gap = _threshold(
-        config, "classification_runner_up_gap_threshold", DEFAULT_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD,
-    )
+    thresholds, _ = resolve_classification_thresholds(config, os.environ)
+    try:
+        probability = float(thresholds["classification_probability_threshold"])
+        gap = float(thresholds["classification_runner_up_gap_threshold"])
+    except (TypeError, ValueError):
+        raise PreviewError("configuration_invalid") from None
+    if not (0 <= probability <= 1 and 0 <= gap <= 1):
+        raise PreviewError("configuration_invalid")
+
     folders = _discover(imap, config, deadline)
+    if not folders.scan_folders:
+        raise PreviewError("sources_unavailable")
     sources = []
     limited = len(folders.scan_folders) > MAX_SOURCE_FOLDERS
     for folder in folders.scan_folders[:MAX_SOURCE_FOLDERS]:
@@ -244,8 +235,8 @@ def _preview(imap, config: dict, deadline: float) -> dict:
 
         _time_remaining(deadline)
         try:
-            classifier = RandomForestClassifier(n_estimators=100, random_state=0, class_weight="balanced")
-            classifier.fit(training_vectors, labels)
+            X_train, _, y_train, _ = split_training_data(np.asarray(training_vectors), np.asarray(labels))
+            classifier = fit_classifier(X_train, y_train)
             predictions = iter(classifier.predict_proba(source_vectors))
         except (ValueError, TypeError):
             raise PreviewError("training_unavailable") from None

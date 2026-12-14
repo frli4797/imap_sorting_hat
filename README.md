@@ -263,8 +263,12 @@ hierarchy, excludes destinations from source scans, and inspects unread
 messages. It reads folders in IMAP read-only mode and uses partial
 `BODY.PEEK` fetches. The classifier and message data exist only in the worker's
 memory for that request. The worker leaves production and simulation caches,
-models, and legacy files untouched. Training on a small sample can produce
-different confidence scores from a full sorter run.
+models, and legacy files untouched. Preview and the sorter use the same
+training split and probability calibration rules. A preview's smaller
+training sample can still produce different confidence scores. Both read
+`ISH_CLASSIFICATION_PROBABILITY_THRESHOLD` and
+`ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD` from their process environment,
+where valid numeric overrides take precedence over YAML settings.
 
 The response contains `account_id`, `counts` (`examined`, `proposed`, `skipped`,
 and `training`), `limit_reached`, and `decisions`. Each decision contains
@@ -283,9 +287,11 @@ selected headers and 64 KiB of the raw message. Each embedding uses up to 6,000
 characters. If a folder, UID window, or message cap truncates a successful
 pass, `limit_reached` is true.
 
-A successful empty pass returns 200 with an empty decision list. Failures
-return a stable `code` and a short `error` message. Invalid account settings
-and insufficient training data return 422. Discovery, mailbox reads, missing
+A successful scan with no unread mail returns 200 with an empty decision list.
+When no eligible configured source resolves, such as after a folder rename,
+the API returns 422 with `sources_unavailable`. Both clients display that
+failure. Errors include a stable `code` and a short `error` message. Invalid
+account settings and insufficient training data also return 422. Discovery, mailbox reads, missing
 or changed UIDVALIDITY, and embedding errors return 502. A 20-second worker
 deadline covers settings reads, IMAP and embedding I/O, and model fitting.
 On timeout the API stops the worker and returns 504.
