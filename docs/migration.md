@@ -1,6 +1,10 @@
 # Migrate ish with Docker or Docker Compose
 
-Keep the existing sorter container and its data volume. Add a separate
+**Keeping automatic sorting?** The [three-step sorter upgrade](sorter-upgrade/README.md)
+covers a standalone Docker daemon with a bind mount. It requires no API,
+registry or mailbox import.
+
+To add account management, keep the existing sorter and its data volume. Add a separate
 `api` container for the web UI, account CLI and manual move approvals.
 **No mail, cache or model import is needed.** The API trains previews in
 memory. The daemon continues to read its own YAML even after you edit
@@ -8,7 +12,7 @@ settings in the web UI.
 
 | Your installation | Where to start |
 | --- | --- |
-| Daemon only, keeping automatic sorting | Keep the existing command, `ISH_CONFIG_PATH` and volume mounts. No registry is required. |
+| Daemon only | Use the [sorter upgrade](sorter-upgrade/README.md) for a fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) and retain your existing paths and command. |
 | Adding the API for the first time | Follow steps 1–5. Keep the API in dry-run while the daemon moves mail. |
 | Upgrading an existing API | Back up first. Reuse the registry, key, tokens and exact container paths. Skip first-time registration. |
 
@@ -30,7 +34,7 @@ unsuitable for this migration.
 
 Older releases could write the full sorter YAML settings to debug logs.
 Restrict access to affected container logs, exports and log collectors.
-Treat any credentials in those logs as exposed. After upgrading, revoke or
+Treat any credentials in those logs as exposed. Before restarting, revoke or
 rotate the exposed IMAP password or app password, OpenAI key, and any other
 secrets present in the settings. Update the daemon YAML and any managed API
 credential that uses the rotated password. Follow your retention and

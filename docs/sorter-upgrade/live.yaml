@@ -1,0 +1,9 @@
+# Combine with compose.yaml only after reviewing a successful dry run.
+services:
+  sorter:
+    command: ["python", "-m", "ish.app", "--daemon", "--learn-folders"]
+    restart: unless-stopped
+    environment:
+      ISH_METRICS_PORT: "9100"
+    ports:
+      - "127.0.0.1:9100:9100"
