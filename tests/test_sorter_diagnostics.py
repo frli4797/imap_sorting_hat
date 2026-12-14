@@ -1,6 +1,9 @@
 """Offline checks that sorter diagnostics keep credentials private."""
 
 import logging
+import os
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -75,3 +78,28 @@ def test_verbose_sorter_logs_safe_diagnostics(sorter_config, debug_flag, failure
     assert expected in output.err
     assert all(secret not in output.out + output.err + caplog.text for secret in SECRETS)
     assert not imap.move.called and not provider.return_value.embeddings.create.called
+
+
+@pytest.mark.parametrize("debug_flag", ["environment", "flag"])
+@pytest.mark.parametrize(("setting", "expected"), [
+    ("password: !!int invalid-integer-secret", "Settings YAML could not be read"),
+    ("password: !!float invalid-float-secret", "Settings YAML could not be read"),
+    ("password: !!bool invalid-bool-secret", "Settings YAML could not be read"),
+    ("classification_probability_threshold: invalid-probability-secret", "classification_probability_threshold"),
+    ("classification_runner_up_gap_threshold: invalid-gap-secret", "classification_runner_up_gap_threshold"),
+])
+def test_sorter_subprocess_rejects_bad_settings_without_printing_values(tmp_path, debug_flag, setting, expected):
+    """Check stderr from the standalone CLI, including Python traceback output."""
+    # No host or OpenAI key is configured, even if a future regression accepts the bad value.
+    (tmp_path / "settings.yaml").write_text(setting + "\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ISH_")}
+    env.update(ISH_CONFIG_PATH=str(tmp_path), ISH_METRICS_PORT="")
+    command = [sys.executable, "-m", "ish.app", "--dry-run"]
+    if debug_flag == "environment":
+        env["ISH_DEBUG"] = "1"
+    else:
+        command.append("--verbose")
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert "invalid-" not in result.stdout + result.stderr and "Traceback" not in result.stderr
+    assert expected in result.stderr

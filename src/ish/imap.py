@@ -3,6 +3,7 @@ import logging
 import re
 import string
 import time
+from contextlib import suppress
 from email.header import decode_header
 from imaplib import IMAP4
 
@@ -116,41 +117,59 @@ class ImapHandler:
     def get_connection(self):
         return self.__imap_conn
 
+    def connect_imap(self) -> bool:
+        """Connect and report final capability failures without provider text."""
+        if not self.__settings.imap_host or not self.__settings.username:
+            return False
+        if self.__imap_conn is not None:
+            with suppress(Exception):
+                self.__imap_conn.shutdown()
+        self.__imap_conn = None
+        self.__capabilities = None
+        try:
+            return self._connect_imap_attempt()
+        except Exception:
+            self.logger.error("Could not read IMAP capabilities.")
+            return False
+
     @backoff.on_exception(
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
         logger=None,
         on_backoff=lambda details: base_logger.warning(
-            "Backing off %0.1f seconds on %i logging in to IMAP",
+            "Backing off %.1f seconds after IMAP capability attempt %i",
             details["wait"],
             details["tries"],
         ),
     )
-    def connect_imap(self) -> bool:
-        if not self.__settings.imap_host or not self.__settings.username:
-            return False
-
+    def _connect_imap_attempt(self) -> bool:
+        """Retry transient capability errors on a fresh authenticated connection."""
+        connection = None
         try:
-            self.__imap_conn = imapclient.IMAPClient(
-                self.__settings.imap_host, ssl=True
-            )
-            self.__imap_conn.login(self.__settings.username, self.__settings.password)
-            self.__capabilities = [x.decode() for x in self.__imap_conn.capabilities()]
-        except Exception:
-            self.logger.error("IMAP login failed.")
-            return False
-        self.logger.debug("IMAP connection ready with %d capabilities.", len(self.__capabilities))
-
-        return True
+            try:
+                connection = imapclient.IMAPClient(self.__settings.imap_host, ssl=True)
+                connection.login(self.__settings.username, self.__settings.password)
+            except Exception:
+                self.logger.error("IMAP login failed.")
+                return False
+            self.__capabilities = [value.decode() for value in connection.capabilities()]
+            self.__imap_conn = connection
+            self.logger.debug("IMAP connection ready with %d capabilities.", len(self.__capabilities))
+            return True
+        finally:
+            if connection is not None and self.__imap_conn is not connection:
+                with suppress(Exception):
+                    connection.shutdown()
 
     def __del__(self):
         self.close()
 
     def __reconnect(self):
-        if self.__imap_conn is not None:
-            self.logger.warning("Error communicating with IMAP server. Reconnecting.")
-            self.connect_imap()
+        """Stop the operation when a replacement connection cannot be established."""
+        self.logger.warning("Error communicating with IMAP server. Reconnecting.")
+        if not self.connect_imap():
+            raise IMAPClientError("IMAP reconnection failed.")
 
     def close(self):
         if self.__imap_conn is not None:

@@ -114,11 +114,18 @@ class Settings(dict):
 
     @property
     def classification_probability_threshold(self) -> float:
-        return float(self["classification_probability_threshold"])
+        return self._classification_threshold("classification_probability_threshold")
 
     @property
     def classification_runner_up_gap_threshold(self) -> float:
-        return float(self["classification_runner_up_gap_threshold"])
+        return self._classification_threshold("classification_runner_up_gap_threshold")
+
+    def _classification_threshold(self, key: str) -> float:
+        """Convert a known threshold without exposing the supplied value on failure."""
+        try:
+            return float(self[key])
+        except (ValueError, TypeError, OverflowError):
+            raise SettingsReadError(f"{key} must be a number.") from None
 
     def __set_directories(self):
         if self["data_directory"] == "":
@@ -135,7 +142,9 @@ class Settings(dict):
         try:
             with open(self.settings_file, encoding="utf-8") as f:
                 data = yaml.load(f, Loader=yaml.FullLoader)
-        except (OSError, UnicodeError, RecursionError, yaml.YAMLError):
+        except Exception:
+            # YAML constructors can also raise ordinary Python conversion errors
+            # that contain the scalar text.
             raise SettingsReadError("Settings YAML could not be read. Check the configured file.") from None
         if not isinstance(data, dict):
             raise SettingsReadError("Settings YAML must contain a mapping.")
