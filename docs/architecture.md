@@ -124,6 +124,8 @@ CI runs `pytest tests` on Python `3.13`.
 
 ## Planned Direction
 
+See the [architecture decision record](architecture-decisions.md) for the mailbox guarantees and the agreed scope of the first account API.
+
 These are roadmap-level goals, not current architecture guarantees:
 
 - add a REST API around core operations
