@@ -12,11 +12,14 @@ import numpy as np
 from openai import OpenAI
 
 from .account_mailbox import (
-    account_connection, discover_folders, mailbox_binding, read_config, time_remaining, uid_field,
+    account_connection, discover_folders, mailbox_binding, time_remaining, uid_field,
 )
+from .account_configuration import AccountConfigurationService, ConfigurationError
+from .account_registry import AccountRegistry
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 from .model_training import fit_classifier, split_training_data
+from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
@@ -206,19 +209,24 @@ def _preview(imap, config: dict, deadline: float) -> dict:
     }
 
 
-def preview_from_config(path: Path) -> dict:
-    """Run a bounded read-only preview without constructing daemon or cache services."""
+def preview_account(registry, owner: str, account: str) -> dict:
+    """Preview an authorized account at its verified effective revision."""
     deadline = monotonic() + DEADLINE_SECONDS
-    config = read_config(path)
+    try:
+        config, revision = AccountConfigurationService(registry).network_config(owner, account)
+    except ConfigurationError as exc:
+        raise PreviewError(exc.code) from None
+    MoveStore(registry).learn_mailbox_binding(config)
     with account_connection(config, deadline) as imap:
-        return _preview(imap, config, deadline)
+        return {**_preview(imap, config, deadline), "_configuration_revision": revision}
 
 
 def main() -> None:
     """Provide one bounded preview result to the API process on stdout."""
     logging.disable(logging.CRITICAL)
     try:
-        result = preview_from_config(Path(sys.stdin.read()))
+        registry_path, owner, account = json.load(sys.stdin)
+        result = preview_account(AccountRegistry(Path(registry_path)), owner, account)
         envelope = {"result": result}
     except PreviewError as exc:
         envelope = {"error": exc.code}

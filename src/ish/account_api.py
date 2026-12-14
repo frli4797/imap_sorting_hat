@@ -7,7 +7,9 @@ from pathlib import Path
 
 from flask import Flask, request
 
+from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import SESSION_SECONDS, AccountRegistry
+from .imap_configuration_probe import probe_revision, run_probe
 from .move_runner import run_apply
 from .move_store import KEY_PATTERN, MAX_SELECTION, MoveRequestError, MoveStore
 from .preview_runner import ERRORS, PreviewError, run_preview
@@ -17,13 +19,15 @@ COOKIE_NAME = "ish_account_session"
 
 def create_app(
     registry_path: str | Path | None = None, *, secure_cookie: bool = True,
-    preview_runner: Callable[[Path], dict] = run_preview,
+    preview_runner: Callable[[AccountRegistry, str, str], dict] = run_preview,
+    imap_probe_runner=run_probe,
     apply_runner: Callable[[AccountRegistry, str], None] = run_apply,
 ) -> Flask:
     """Build the account-only WSGI app without constructing sorter services."""
     registry = AccountRegistry(registry_path or os.environ["ISH_ACCOUNT_REGISTRY"])
     registry.check_schema()
     moves = MoveStore(registry)
+    configurations = AccountConfigurationService(registry)
     app = Flask(__name__, static_folder="account_web", static_url_path="/assets")
     app.config["TRUSTED_HOSTS"] = [
         host.strip()
@@ -114,18 +118,63 @@ def create_app(
         owner = authenticated_owner()
         if owner is None:
             return unauthorized()
-        config_path = registry.get_preview_config(owner, account_id)
-        if config_path is None:
+        if registry.get_account(owner, account_id) is None:
             return {"error": "Account not found"}, 404
         if not request.is_json:
             return {"error": "Content-Type must be application/json"}, 415
         try:
-            result = preview_runner(config_path)
+            result = preview_runner(registry, owner, account_id)
         except PreviewError as exc:
             status, message = ERRORS[exc.code]
             return {"error": message, "code": exc.code}, status
         return moves.publish(owner, account_id, {**result, "account_id": account_id})
 
+    def enforce_origin(error):
+        """Require same-origin cookie requests and avoid trusting forwarded headers."""
+        origin = request.headers.get("Origin")
+        scheme = "https" if secure_cookie else request.scheme
+        if ("Authorization" not in request.headers or origin is not None) and origin != f"{scheme}://{request.host}":
+            raise error(403, "origin_required", "Account changes require the account picker's origin.")
+
+    def configuration_payload():
+        """Only accept bounded JSON configuration payloads."""
+        enforce_origin(ConfigurationError)
+        if request.mimetype != "application/json":
+            raise ConfigurationError(415, "json_required", "Content-Type must be application/json.")
+        request.max_content_length = 65536
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise ConfigurationError(400, "invalid_configuration", "Send an IMAP settings object.")
+        return payload
+
+    @app.route("/v1/accounts/<account_id>/imap", methods=["GET", "PATCH"])
+    def imap_configuration(account_id):
+        """Show sanitized effective settings or save an explicit revisioned update."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        configurations.authorize(owner, account_id)
+        if request.method == "GET":
+            return configurations.resolve(owner, account_id).public()
+        changes = configuration_payload()
+        revision = changes.pop("revision", None)
+        if not isinstance(revision, str) or len(revision) != 64:
+            raise ConfigurationError(400, "revision_required", "Supply the current configuration revision.")
+        return configurations.update(owner, account_id, revision, changes)
+
+    @app.post("/v1/accounts/<account_id>/imap/test", defaults={"action": "test"})
+    @app.post("/v1/accounts/<account_id>/imap/folders", defaults={"action": "folders"})
+    def imap_probe(account_id, action):
+        """Test or list approved account destinations without saving or modifying mail."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        configurations.authorize(owner, account_id)
+        settings = configuration_payload()
+        probe_revision(settings)
+        return imap_probe_runner(registry, owner, account_id, action, settings)
+
+    @app.errorhandler(ConfigurationError)
     @app.errorhandler(MoveRequestError)
     def move_request_error(exc):
         """Return approval errors without disclosing registry or account details."""
@@ -155,10 +204,7 @@ def create_app(
             return unauthorized()
         if registry.get_account(owner, account_id) is None:
             raise MoveRequestError(404, "not_found", "Preview or operation not found.")
-        origin = request.headers.get("Origin")
-        scheme = "https" if secure_cookie else request.scheme
-        if ("Authorization" not in request.headers or origin is not None) and origin != f"{scheme}://{request.host}":
-            raise MoveRequestError(403, "origin_required", "Approval requires the account picker's origin.")
+        enforce_origin(MoveRequestError)
         if request.mimetype != "application/json":
             raise MoveRequestError(415, "json_required", "Content-Type must be application/json.")
         request.max_content_length = 8192

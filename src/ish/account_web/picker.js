@@ -27,6 +27,16 @@ let confirmation = null;
 let selection = null;
 let pendingPreview = null;
 
+const imapSettings = createImapSettings({
+  onSessionExpired: () => showSignIn("Your session expired. Sign in again."),
+  onSave: () => {
+    clearPreview();
+    preview.hidden = false;
+    previewStatus.textContent = "Settings changed. Run a new preview.";
+    recoverMoves.hidden = !sessionStorage.getItem(operationStorageKey(selection.id));
+  },
+});
+
 const reasons = {
   confident: "Confident",
   low_confidence: "Low confidence",
@@ -52,6 +62,7 @@ function clearPreview() {
 }
 
 function showSignIn(message = "") {
+  imapSettings.select(null);
   selection = null;
   clearPreview();
   account.replaceChildren();
@@ -113,6 +124,7 @@ account.addEventListener("change", async () => {
   const selected = account.value;
   const requested = { id: selected };
   selection = requested;
+  imapSettings.select(null);
   clearPreview();
   details.hidden = true;
   statusLine.textContent = "";
@@ -131,6 +143,7 @@ account.addEventListener("change", async () => {
     displayName.textContent = summary.display_name;
     accountId.textContent = summary.id;
     details.hidden = false;
+    imapSettings.select(summary.id);
     preview.hidden = false;
     recoverMoves.hidden = !sessionStorage.getItem(operationStorageKey(selected));
   } catch {

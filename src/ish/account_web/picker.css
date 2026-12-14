@@ -69,3 +69,13 @@ th { white-space: nowrap; }
 #confirm-moves { max-width: min(30rem, calc(100vw - 3rem)); }
 #confirm-moves li, #move-results li { overflow-wrap: anywhere; }
 #confirm-list { max-height: 45vh; overflow-y: auto; }
+
+#imap-settings { margin-block: 1rem; padding: 1rem; border: 1px solid #bdcbc3; border-radius: .5rem; }
+#imap-form > label { margin-top: .75rem; }
+#imap-form fieldset { margin-block: .75rem; }
+#imap-form .imap-option { display: flex; align-items: center; gap: .5rem; }
+#imap-form input[type="checkbox"] { width: auto; margin: 0; }
+.folder-entry { padding-block: .5rem; }
+.folder-entry button { margin-top: .25rem; }
+#imap-listed-folders { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+#imap-status:empty { display: none; }

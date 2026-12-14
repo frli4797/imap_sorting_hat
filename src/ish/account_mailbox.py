@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import stat
+import ssl
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from imaplib import IMAP4
 from pathlib import Path
 from time import monotonic
@@ -12,7 +14,7 @@ from time import monotonic
 import imapclient
 import yaml
 
-from .folders import folder_from_list_response, resolve_folders
+from .folders import ImapFolder, ResolvedFolders, folder_from_list_response, resolve_folders
 from .preview_runner import PreviewError
 
 MAX_LISTED_FOLDERS = 1000
@@ -27,7 +29,7 @@ def time_remaining(deadline: float) -> float:
     return remaining
 
 
-def read_config(path: Path) -> dict:
+def read_legacy(path: Path) -> tuple[dict, bytes]:
     """Read the registered settings file without initializing legacy state."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -51,9 +53,16 @@ def read_config(path: Path) -> dict:
         for key in ("source_folders", "destination_folders", "ignore_folders"):
             if not isinstance(config.get(key, []), list):
                 raise ValueError
-    except (OSError, ValueError, yaml.YAMLError):
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
         raise PreviewError("configuration_invalid") from None
-    return config
+    return config, raw
+
+
+@dataclass(frozen=True)
+class AccountFolders(ResolvedFolders):
+    """The resolved hierarchy and the listing that produced it."""
+
+    available_folders: list[ImapFolder]
 
 
 def discover_folders(imap, config: dict, deadline: float):
@@ -67,9 +76,12 @@ def discover_folders(imap, config: dict, deadline: float):
     except Exception:
         raise PreviewError("discovery_failed") from None
     try:
-        return resolve_folders(
+        resolved = resolve_folders(
             config.get("source_folders", []), config.get("destination_folders", []),
             config.get("ignore_folders", []), available,
+        )
+        return AccountFolders(
+            resolved.scan_folders, resolved.training_folders, resolved.move_targets, available,
         )
     except (TypeError, ValueError):
         raise PreviewError("configuration_invalid") from None
@@ -96,7 +108,8 @@ def account_connection(config: dict, deadline: float):
     try:
         try:
             imap = imapclient.IMAPClient(
-                config["host"], ssl=True, use_uid=True, timeout=time_remaining(deadline),
+                config["host"], port=993, ssl=True, ssl_context=ssl.create_default_context(),
+                use_uid=True, timeout=time_remaining(deadline),
             )
             imap.login(config["username"], config.get("password", ""))
         except PreviewError:

@@ -1,11 +1,15 @@
 """Owner-scoped preview metadata, idempotent operations, and durable send claims."""
 
+import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
 import time
+from itertools import product
 from uuid import uuid4
 
+from .account_mailbox import mailbox_binding
 from .folders import mailbox_name_key
 
 PREVIEW_SECONDS = 10 * 60
@@ -27,7 +31,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 1:
+    if version in (1, 2, 3, 4):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -88,6 +92,60 @@ def migrate_move_registry(db):
         db.execute(statement)
 
 
+def _ipv6_spellings(address):
+    """Yield the hexadecimal and dotted-tail spellings accepted for an IPv6 literal."""
+    groups = ipaddress.IPv6Address(address.packed).exploded.split(":")
+    tail = str(ipaddress.IPv4Address(address.packed[-4:]))
+    for parts, suffix in ((groups, []), (groups[:6], [tail])):
+        digits = [part.lstrip("0") or "0" for part in parts]
+        widths = [tuple(part.zfill(width) for width in range(len(part), 5)) for part in digits]
+        for expanded in product(*widths):
+            yield ":".join((*expanded, *suffix))
+        for start, part in enumerate(parts):
+            if part != "0000":
+                continue
+            for end in range(start + 1, len(parts) + 1):
+                if parts[end - 1] != "0000":
+                    break
+                for left in product(*widths[:start]):
+                    for right in product(*widths[end:]):
+                        yield ":".join(left) + "::" + ":".join((*right, *suffix))
+
+
+def learn_ipv6_dispatch_aliases(db, config):
+    """Recover old hashes by matching equivalent address spellings, without guessing ownership."""
+    try:
+        address = ipaddress.IPv6Address(config["host"])
+    except ipaddress.AddressValueError:
+        return
+    canonical = mailbox_binding(config)
+    if db.execute("SELECT 1 FROM sorting_binding_checks WHERE binding = ?", (canonical,)).fetchone():
+        return
+    remaining = {row[0] for row in db.execute(
+        """SELECT DISTINCT d.binding FROM sorting_dispatches d
+           JOIN sorting_operations o ON o.id = d.operation_id
+           JOIN sorting_previews p ON p.id = o.preview_id
+           WHERE p.configuration_revision IS NULL AND NOT EXISTS (
+               SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding = d.binding
+           )"""
+    )}
+    if remaining:
+        scope = "%" + address.scope_id if address.scope_id else ""
+        # Suffix of the old JSON serialization after the opening quote.
+        suffix = json.dumps([scope, config["username"]], ensure_ascii=False)[2:].encode()
+        matches = []
+        for spelling in _ipv6_spellings(address):
+            historical = hashlib.sha256(b'["' + spelling.encode("ascii") + suffix).hexdigest()
+            if historical in remaining:
+                matches.append((historical, canonical))
+                remaining.remove(historical)
+                if not remaining:
+                    break
+        db.executemany("INSERT INTO sorting_binding_aliases VALUES (?, ?)", matches)
+    # Once upgraded the v1 claim set is immutable. Cache even a negative check.
+    db.execute("INSERT INTO sorting_binding_checks VALUES (?)", (canonical,))
+
+
 def _missing():
     """Give unknown and foreign resources the same response."""
     return MoveRequestError(404, "not_found", "Preview or operation not found.")
@@ -99,9 +157,22 @@ class MoveStore:
     def __init__(self, registry):
         self.registry = registry
 
+    def learn_mailbox_binding(self, config):
+        """Check later IPv6 identities against v1 history before any send claim."""
+        if ":" not in config["host"]:
+            return
+        with self.registry._connect() as db:
+            if db.execute(
+                "SELECT 1 FROM sorting_binding_checks WHERE binding = ?", (mailbox_binding(config),),
+            ).fetchone():
+                return
+            db.execute("BEGIN IMMEDIATE")
+            learn_ipv6_dispatch_aliases(db, config)
+
     def publish(self, owner, account, result):
         """Attach expiring preview and opaque proposal IDs to a read-only result."""
         binding = result.pop("_mailbox_binding")
+        revision = result.pop("_configuration_revision")
         generations = result.pop("_destination_generations")
         preview_id = str(uuid4())
         now = int(time.time())
@@ -124,8 +195,11 @@ class MoveStore:
                    )""",
                 (now - EXPIRED_PREVIEW_RETENTION_SECONDS,),
             )
-            db.execute("INSERT INTO sorting_previews VALUES (?, ?, ?, ?, ?)",
-                       (preview_id, account, owner, binding, expiry))
+            db.execute(
+                """INSERT INTO sorting_previews(id, account_id, owner_id, binding, expires_at,
+                                                configuration_revision) VALUES (?, ?, ?, ?, ?, ?)""",
+                (preview_id, account, owner, binding, expiry, revision),
+            )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
@@ -198,7 +272,7 @@ class MoveStore:
                 raise MoveRequestError(409, "operation_busy", "A move operation is already in progress.")
             for proposal_id in selection:
                 folder, validity, uid = selected[proposal_id]
-                if self._dispatched(db, binding, folder, validity, uid):
+                if self._dispatched(db, account, binding, folder, validity, uid):
                     raise MoveRequestError(409, "already_dispatched", "A selected message already has a move attempt.")
 
             operation = str(uuid4())
@@ -213,12 +287,26 @@ class MoveStore:
         return operation, True
 
     @staticmethod
-    def _dispatched(db, binding, folder, validity, uid):
-        """Find attempts across previews of the same authenticated mailbox."""
+    def _dispatched(db, account, binding, folder, validity, uid):
+        """Check canonical, historical and unresolved v1 claims before dispatch."""
+        source_key = mailbox_name_key(folder)
         return db.execute(
             """SELECT 1 FROM sorting_dispatches
-               WHERE binding = ? AND source_key = ? AND uidvalidity = ? AND uid = ?""",
-            (binding, mailbox_name_key(folder), validity, uid),
+               WHERE binding IN (
+                   SELECT ? UNION ALL
+                   SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding = ?
+               ) AND source_key = ? AND uidvalidity = ? AND uid = ?
+               UNION ALL
+               SELECT 1 FROM sorting_operations o
+               JOIN sorting_previews p ON p.id = o.preview_id
+               JOIN sorting_dispatches d ON d.operation_id = o.id
+               WHERE o.account_id = ? AND p.configuration_revision IS NULL
+                 AND d.source_key = ? AND d.uidvalidity = ? AND d.uid = ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding = d.binding
+                 )
+               LIMIT 1""",
+            (binding, binding, source_key, validity, uid, account, source_key, validity, uid),
         ).fetchone()
 
     @staticmethod
@@ -255,7 +343,7 @@ class MoveStore:
         """Read a newly started worker's owner, binding, and ordered item metadata."""
         with self.registry._connect() as db:
             row = db.execute(
-                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at
+                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at, p.configuration_revision
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
                    WHERE o.id = ? AND o.status = 'running'""",
                 (operation,),
@@ -279,23 +367,28 @@ class MoveStore:
             for row in rows
         ]
 
-    def claim(self, operation, item):
+    def claim(self, operation, item, *, check_revision=None):
         """Durably mark one UID as dispatched before issuing the native command."""
         with self.registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                """SELECT o.binding, o.lease_until, p.expires_at
+                """SELECT o.account_id, o.binding, o.lease_until, p.expires_at
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
                    JOIN sorting_items i ON i.operation_id = o.id
                    WHERE o.id = ? AND o.status = 'running' AND i.proposal_id = ? AND i.status = 'pending'""",
                 (operation, item["proposal_id"]),
             ).fetchone()
-            if row is None or min(row[1:]) <= int(time.time()):
+            if row is None or min(row[2:]) <= int(time.time()):
+                return False
+            if check_revision is not None:
+                check_revision(db)
+            account, binding = row[:2]
+            if self._dispatched(db, account, binding, item["source_folder"], item["uidvalidity"], item["uid"]):
                 return False
             try:
                 db.execute(
                     "INSERT INTO sorting_dispatches VALUES (?, ?, ?, ?, ?)",
-                    (row[0], mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
+                    (binding, mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
                 )
             except sqlite3.IntegrityError:
                 return False

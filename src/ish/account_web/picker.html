@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mail accounts · ish</title>
   <link rel="stylesheet" href="/assets/picker.css">
+  <script src="/assets/imap-settings.js" defer></script>
   <script src="/assets/picker.js" defer></script>
 </head>
 <body>
@@ -23,6 +24,48 @@
         <dt>Display name</dt><dd id="display-name"></dd>
         <dt>Account ID</dt><dd id="account-id"></dd>
       </dl>
+      <button id="edit-imap" type="button" hidden>Edit IMAP settings</button>
+      <section id="imap-settings" hidden aria-labelledby="imap-title">
+        <h2 id="imap-title">IMAP settings</h2>
+        <p>The standalone sorter and daemon still read their legacy YAML settings file.</p>
+        <p id="imap-mode"></p>
+        <form id="imap-form" hidden>
+          <label for="imap-host">IMAP host</label>
+          <input id="imap-host" autocomplete="off" required>
+          <label for="imap-username">IMAP username</label>
+          <input id="imap-username" autocomplete="off" required>
+          <label for="imap-password">New IMAP password</label>
+          <input id="imap-password" type="password" autocomplete="new-password">
+          <p>Enter a new password to migrate from YAML, replace the password, or change the host or login.</p>
+          <label class="imap-option"><input id="imap-dry-run" type="checkbox">Dry-run mode</label>
+          <fieldset data-folder-group="source_folders">
+            <legend>Source folders</legend>
+            <div class="folder-entries"></div>
+            <button type="button" class="add-folder">Add source folder</button>
+          </fieldset>
+          <fieldset data-folder-group="destination_folders">
+            <legend>Destination folders</legend>
+            <div class="folder-entries"></div>
+            <button type="button" class="add-folder">Add destination folder</button>
+          </fieldset>
+          <fieldset data-folder-group="ignore_folders">
+            <legend>Ignored folders</legend>
+            <div class="folder-entries"></div>
+            <button type="button" class="add-folder">Add ignored folder</button>
+          </fieldset>
+          <button type="button" id="test-imap">Test IMAP login</button>
+          <button type="button" id="discover-imap">Discover folders</button>
+          <section id="imap-discovery" hidden>
+            <h3>Selectable folders</h3>
+            <ul id="imap-listed-folders"></ul>
+            <p id="imap-targets"></p>
+          </section>
+          <button type="button" id="save-imap">Save IMAP settings</button>
+          <button type="button" id="rollback-imap" hidden>Return to legacy settings</button>
+        </form>
+        <button type="button" id="cancel-imap">Cancel IMAP edits</button>
+        <p id="imap-status" role="status"></p>
+      </section>
       <section id="preview" hidden>
         <h2>Sorting preview</h2>
         <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
