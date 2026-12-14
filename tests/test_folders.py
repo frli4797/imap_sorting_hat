@@ -64,7 +64,7 @@ def test_resolve_folders_keeps_selectable_parent_as_scan_folder_but_not_move_tar
         available_folders=folders,
     )
 
-    assert resolved.scan_folders == ["Projects", "Projects/Alpha"]
+    assert resolved.scan_folders == ["Projects"]
     assert resolved.training_folders == ["Projects/Alpha"]
 
 
@@ -99,11 +99,28 @@ def test_resolve_folders_ignores_non_selectable_containers():
         available_folders=folders,
     )
 
-    assert resolved.scan_folders == ["Archive/2026"]
+    assert resolved.scan_folders == []
     assert resolved.training_folders == ["Archive/2026"]
 
 
 def test_unlisted_and_nonexistent_folders_never_enter_a_pass():
     listed = [ImapFolder("Allowed", "/", ()), ImapFolder("Gone", "/", ("nonexistent",))]
     resolved = resolve_folders(["Missing", "Allowed"], ["Missing", "Gone", "Allowed"], [], listed)
-    assert resolved.scan_folders == resolved.training_folders == resolved.move_targets == ["Allowed"]
+    assert resolved.scan_folders == []
+    assert resolved.training_folders == resolved.move_targets == ["Allowed"]
+
+
+def test_resolve_folders_matches_only_the_special_inbox_name_case_insensitively():
+    listed = [
+        ImapFolder("InBoX", "/", ()),
+        ImapFolder("InBoX/Receipts", "/", ()),
+        ImapFolder("Work", "/", ()),
+    ]
+
+    exact = resolve_folders(["inbox", "work"], [], [], listed)
+    recursive = resolve_folders(
+        [{"name": "inbox", "include_subfolders": True}], [], ["INBOX"], listed
+    )
+
+    assert exact.scan_folders == ["InBoX"]
+    assert recursive.scan_folders == ["InBoX/Receipts"]

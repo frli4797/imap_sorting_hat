@@ -10,6 +10,7 @@ from sklearn.ensemble import RandomForestClassifier
 
 from . import metrics
 from .embedding_store import EMBEDDING_INPUT_PROFILE
+from .folders import mailbox_name_key
 from .imap import ImapHandler
 from .message import Message
 from .model_store import has_destination_classes, unpack_model_bundle
@@ -159,6 +160,10 @@ class ClassificationService:
         for dest_folder, message_list in messages.items():
             if dest_folder not in self._move_targets:
                 self._logger.warning("Refusing move to disallowed destination %s", dest_folder)
+                self._increment_skipped(len(message_list))
+                continue
+            if mailbox_name_key(folder) == mailbox_name_key(dest_folder):
+                self._logger.warning("Refusing move within the same folder %s", folder)
                 self._increment_skipped(len(message_list))
                 continue
             uids = [message["uid"] for message in message_list]

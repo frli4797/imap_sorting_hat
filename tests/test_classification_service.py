@@ -323,3 +323,14 @@ def test_rejects_bundle_whose_actual_classes_disagree_with_current_metadata(tmp_
     )
     service.set_move_targets(["A", "B", "C"])
     assert not service.has_compatible_classifier()
+
+
+def test_move_messages_rejects_same_folder_including_inbox_alias():
+    app = ISH()
+    client = mock.Mock()
+    app._ISH__imap_conn = client
+    app._classification_service.set_move_targets(["INBOX", "Receipts"])
+
+    assert app.move_messages("inbox", {"INBOX": [{"uid": 1}]}) == 0
+    assert app.move_messages("Receipts", {"Receipts": [{"uid": 2}]}) == 0
+    assert client.mock_calls == []

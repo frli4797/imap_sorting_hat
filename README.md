@@ -70,6 +70,8 @@ Folder settings accept either plain folder names or mapping entries with
 entries with `include_subfolders: true` also include selectable descendants.
 For source folders, **ish** scans the selectable parent and descendants. For
 destination folders, **ish** trains and moves to selectable leaf folders only.
+Destination folders are excluded from source scans, including recursive scans.
+The special `INBOX` name matches regardless of case.
 Messages directly in a selectable destination parent folder are ignored for
 training so the classifier does not move mail into organizational parent folders.
 At the start of every pass, including each daemon poll, **ish** lists the

@@ -27,6 +27,9 @@ class ImapFolder:
         """Return whether this folder is nested below the given folder name."""
         if not self.delimiter:
             return False
+        if mailbox_name_key(folder_name) == "INBOX":
+            root, separator, _ = self.name.partition(self.delimiter)
+            return bool(separator) and mailbox_name_key(root) == "INBOX"
         return self.name.startswith(f"{folder_name}{self.delimiter}")
 
 
@@ -45,6 +48,11 @@ class ConfiguredFolder:
 
     name: str
     include_subfolders: bool = False
+
+
+def mailbox_name_key(name: str) -> str:
+    """Compare the special INBOX name case-insensitively and preserve other names."""
+    return "INBOX" if name.upper() == "INBOX" else name
 
 
 def folder_from_list_response(response: tuple) -> ImapFolder:
@@ -67,11 +75,6 @@ def resolve_folders(
     """Resolve configured folder roots into scan folders and leaf move targets."""
     folders = list(available_folders)
     ignored = set(_expand_configured_folders(ignore_folders, folders))
-    scan_folders = [
-        folder
-        for folder in _expand_configured_folders(source_folders, folders)
-        if folder not in ignored
-    ]
     training_folders = [
         folder
         for folder in _expand_configured_folders(
@@ -81,6 +84,12 @@ def resolve_folders(
             logger=logger,
         )
         if folder not in ignored
+    ]
+    excluded_from_scan = ignored.union(training_folders)
+    scan_folders = [
+        folder
+        for folder in _expand_configured_folders(source_folders, folders)
+        if folder not in excluded_from_scan
     ]
     return ResolvedFolders(
         scan_folders=_dedupe(scan_folders),
@@ -97,7 +106,7 @@ def _expand_configured_folders(
     logger: logging.Logger | None = None,
 ) -> list[str]:
     """Expand configured folder names against available folders and constraints."""
-    by_name = {folder.name: folder for folder in available_folders}
+    by_name = {mailbox_name_key(folder.name): folder for folder in available_folders}
     expanded: list[str] = []
 
     for configured_entry in configured_folders:
@@ -115,7 +124,7 @@ def _expand_configured_folders(
                 continue
             expanded.append(folder.name)
 
-        configured_folder = by_name.get(configured.name)
+        configured_folder = by_name.get(mailbox_name_key(configured.name))
         if (
             leaf_only
             and configured_folder is not None
@@ -152,7 +161,7 @@ def _log_parent_move_target_skip(
     logger: logging.Logger | None,
 ) -> None:
     """Log why a selectable parent folder is not used as a move target."""
-    if folder.name != configured.name or logger is None:
+    if mailbox_name_key(folder.name) != mailbox_name_key(configured.name) or logger is None:
         return
     if configured.include_subfolders:
         logger.warning(
@@ -174,8 +183,9 @@ def _matching_folders(
 ) -> list[ImapFolder]:
     """Return exact folder matches plus descendants when requested."""
     matches: list[ImapFolder] = []
+    configured_key = mailbox_name_key(configured)
     for folder in available_folders:
-        if folder.name == configured or (
+        if mailbox_name_key(folder.name) == configured_key or (
             include_descendants and folder.is_descendant_of(configured)
         ):
             matches.append(folder)
