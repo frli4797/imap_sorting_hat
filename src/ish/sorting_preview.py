@@ -17,14 +17,15 @@ from .account_mailbox import (
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import AccountRegistry
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .preview_runner import DEADLINE_SECONDS, PreviewError
+from .preview_runner import DEADLINE_SECONDS, MAX_DESTINATIONS, PreviewError
 from .model_training import fit_classifier, split_training_data
 from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
 MAX_SOURCE_FOLDERS = 12
-MAX_DESTINATIONS = 8
+MAX_TRAINING_MESSAGES = 64
+MIN_TRAINING_PER_DESTINATION = 2
 MAX_SOURCE_MESSAGES = 40
 MAX_TRAINING_PER_DESTINATION = 8
 UID_WINDOW = 1000
@@ -139,17 +140,20 @@ def _preview(imap, config: dict, deadline: float) -> dict:
     readable = [entry for entry in sources if entry[3] is not None]
     if readable:
         destinations = folders.training_folders
-        if not 2 <= len(destinations) <= MAX_DESTINATIONS:
+        if len(destinations) > MAX_DESTINATIONS:
+            raise PreviewError("destination_limit_exceeded")
+        if len(destinations) < 2:
             raise PreviewError("training_unavailable")
+        per_destination = min(MAX_TRAINING_PER_DESTINATION, MAX_TRAINING_MESSAGES // len(destinations))
         training_texts, labels = [], []
         for folder in destinations:
             generation, _, texts, truncated = _read_folder(
-                imap, folder, unread=False, cap=MAX_TRAINING_PER_DESTINATION, deadline=deadline,
+                imap, folder, unread=False, cap=per_destination, deadline=deadline,
             )
             destination_generations[folder] = generation
             limited |= truncated
             usable = [text for text in texts.values() if text is not None]
-            if len(usable) < 2:
+            if len(usable) < MIN_TRAINING_PER_DESTINATION:
                 raise PreviewError("training_unavailable")
             training_texts.extend(usable)
             labels.extend([folder] * len(usable))

@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 DEADLINE_SECONDS = 20
+MAX_DESTINATIONS = 24
 
 ERRORS = {
     "configuration_invalid": (422, "Account settings could not be used for preview."),
@@ -17,6 +18,7 @@ ERRORS = {
     "sources_unavailable": (422, "No configured source folders are available to scan."),
     "uidvalidity_unavailable": (502, "Mailbox UIDVALIDITY is missing or changed during the preview."),
     "mailbox_read_failed": (502, "The preview could not read the mailbox."),
+    "destination_limit_exceeded": (422, f"Sorting preview supports up to {MAX_DESTINATIONS} leaf destinations. Select fewer and try again."),
     "training_unavailable": (422, "Current destinations could not provide enough training data."),
     "embedding_failed": (502, "The preview could not obtain embeddings."),
     "deadline_exceeded": (504, "The sorting preview exceeded its deadline."),

@@ -399,9 +399,13 @@ or could not be decoded has reason `message_unavailable` and null confidence.
 The response contains no message text or credentials.
 
 The preview inspects up to 12 source folders and 40 unread messages total. It
-requires 2–8 selectable leaf destinations and at least two usable training
-messages in each when there is readable source mail. It samples up to eight
-messages per destination. Searches cover the most recent 1,000 possible UIDs
+requires 2–24 selectable leaf destinations and at least two usable training
+messages in each when there is readable source mail. Each destination gets
+the same sample cap, up to eight messages each and 64 total. Increasing the
+destination count can reduce the examples per folder. Every resolved leaf
+participates in training, or the preview fails as a whole. More than 24
+destinations returns 422 with `destination_limit_exceeded`. Searches cover
+the most recent 1,000 possible UIDs
 per opened folder. A discovery response with more than 1,000 folders fails
 rather than using an incomplete hierarchy. Fetches request up to 4 KiB of
 selected headers and 64 KiB of the raw message. Each embedding uses up to 6,000
@@ -416,6 +420,7 @@ account settings and insufficient training data also return 422. Discovery, mail
 or changed UIDVALIDITY, and embedding errors return 502. A 20-second worker
 deadline covers settings reads, IMAP and embedding I/O, and model fitting.
 On timeout the API stops the worker and returns 504.
+These bounds apply to account previews. The standalone sorter keeps its own training behavior.
 
 ### Approve selected moves
 

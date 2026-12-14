@@ -27,7 +27,7 @@ except ImportError:
 import backoff
 import bs4
 import imapclient
-from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientError
 
 from .folders import ImapFolder, folder_from_list_response
 from .settings import Settings
@@ -120,6 +120,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds on %i logging in to IMAP",
             details["wait"],
@@ -135,17 +136,11 @@ class ImapHandler:
                 self.__settings.imap_host, ssl=True
             )
             self.__imap_conn.login(self.__settings.username, self.__settings.password)
-        except LoginError as e:
-            self.logger.error("Could not login to %s", self.__settings.imap_host)
+            self.__capabilities = [x.decode() for x in self.__imap_conn.capabilities()]
+        except Exception:
+            self.logger.error("IMAP login failed.")
             return False
-        except Exception as e:
-            self.logger.error(
-                "Unknow error logging in to imap server %s", self.__settings.imap_host
-            )
-            self.logger.error(e, exc_info=True)
-            return False
-        self.__capabilities = [x.decode() for x in self.__imap_conn.capabilities()]
-        self.logger.debug(self.__capabilities)
+        self.logger.debug("IMAP connection ready with %d capabilities.", len(self.__capabilities))
 
         return True
 
@@ -162,10 +157,10 @@ class ImapHandler:
             self.logger.debug("Cleaning up imap connection")
             try:
                 self.__imap_conn.logout()
-            except IMAP4.error as se:
+            except IMAP4.error:
                 self.logger.debug("Error logging out from imap.")
-            except Exception as e:
-                self.logger.debug("Other error %s", e)
+            except Exception:
+                self.logger.debug("Unexpected error closing the IMAP connection.")
             finally:
                 self.__imap_conn = None
 
@@ -173,6 +168,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds on %i listing folders with IMAP",
             details["wait"],
@@ -182,10 +178,8 @@ class ImapHandler:
     def list_folders(self) -> list[str]:
         try:
             return self.__list_folders()
-        except IMAPClientError as e:
-            self.logger.warning(
-                "Got exception on listing folders, will reconnect %s", e
-            )
+        except IMAPClientError:
+            self.logger.warning("Could not list IMAP folders. Reconnecting.")
             self.__reconnect()
             return self.__list_folders()
 
@@ -197,10 +191,8 @@ class ImapHandler:
         """Return normalized folder metadata, reconnecting once on IMAP errors."""
         try:
             return self.__list_folder_metadata()
-        except IMAPClientError as e:
-            self.logger.warning(
-                "Got exception on listing folder metadata, will reconnect %s", e
-            )
+        except IMAPClientError:
+            self.logger.warning("Could not list IMAP folder metadata. Reconnecting.")
             self.__reconnect()
             return self.__list_folder_metadata()
 
@@ -223,8 +215,8 @@ class ImapHandler:
         """
         try:
             return self.__fetch(uids)
-        except IMAPClientError as e:
-            self.logger.warning("Got exception on fetching, will reconnect %s", e)
+        except IMAPClientError:
+            self.logger.warning("Could not fetch IMAP messages. Reconnecting.")
             self.__reconnect()
             return self.__fetch(uids)
 
@@ -244,6 +236,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=4,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds after %i tries",
             details["wait"],
@@ -262,6 +255,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds on %i searching IMAP",
             details["wait"],
@@ -280,8 +274,8 @@ class ImapHandler:
         """
         try:
             return self.__search(folder, search_args)
-        except IMAPClientError as e:
-            self.logger.warning("Got exception on searching, will reconnect %s", e)
+        except IMAPClientError:
+            self.logger.warning("Could not search the IMAP folder. Reconnecting.")
             self.__reconnect()
             return self.__search(folder, search_args)
 
@@ -296,6 +290,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=2,
+        logger=None,
     )
     def move(
         self,
