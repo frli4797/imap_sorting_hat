@@ -104,6 +104,8 @@ def _apply(path, args):
         "proposal_ids": selection, "idempotency_key": key, "confirm": True,
     }, timeout=APPLY_SECONDS + 10)
     print(json.dumps(data))
+    if any(item["reason"] == "dry_run_enabled" for item in data["items"]):
+        print("Dry-run mode blocked the remaining moves.", file=sys.stderr)
     return int(data["status"] == "complete" and any(item["status"] != "applied" for item in data["items"]))
 
 

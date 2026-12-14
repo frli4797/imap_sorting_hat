@@ -413,6 +413,16 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
     assert '"INBOX" UID 1 → "INBOX/Work/A"' in cancelled.stderr
     assert not fixture.mailboxes[0].native_moves
 
+    path = fixture.root / "alice" / "settings.yaml"
+    original_config = path.read_text()
+    _enable_dry_run(fixture)
+    blocked = run(*args[:-1], "dry-run-key", answer="yes\n")
+    assert blocked.returncode == 1
+    assert "Dry-run mode blocked the remaining moves." in blocked.stderr
+    assert json.loads(blocked.stdout)["items"][0]["reason"] == "dry_run_enabled"
+    assert not fixture.mailboxes[0].native_moves
+    path.write_text(original_config)
+
     applied = run(*args, answer="yes\n")
     assert applied.returncode == 0
     assert "Operation ID: cli-key" in applied.stderr
@@ -448,6 +458,17 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         expect(dialog).to_be_hidden()
         assert not fixture.mailboxes[0].native_moves
 
+        path = fixture.root / "alice" / "settings.yaml"
+        original_config = path.read_text()
+        _enable_dry_run(fixture)
+        review.click()
+        dialog.get_by_role("button", name="Confirm and move").click()
+        expect(page.locator("#move-status")).to_contain_text("Dry-run mode blocked the remaining moves.")
+        assert not fixture.mailboxes[0].native_moves
+        path.write_text(original_config)
+
+        page.get_by_role("button", name="Preview sorting").click()
+        page.get_by_role("checkbox", name="Select UID 1 from INBOX to INBOX/Work/A").check()
         review.click()
         # Forward the request to the server, then drop the response to the page.
         def lose_response(route):
@@ -548,6 +569,7 @@ def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture)
 
 @pytest.mark.parametrize(("damage", "reason"), [
     ("flags", "destination_flags_changed"),
+    ("keyword", "destination_flags_changed"),
     ("missing", "destination_flags_unavailable"),
     ("generation", "destination_flags_unavailable"),
 ])
@@ -559,6 +581,8 @@ def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, 
     def change_destination(uid):
         if damage == "flags":
             mailbox.folders[destination][3].flags.discard(b"\\Flagged")
+        elif damage == "keyword":
+            mailbox.folders[destination][3].flags.add(b"unexpected-keyword")
         elif damage == "missing":
             mailbox.folders[destination].pop(3)
         else:
@@ -582,6 +606,7 @@ def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, 
         assert (item["status"], item["reason"], item["destination_uid"]) == ("flags_unverified", reason, 3)
         assert remaining["status"] == "not_attempted"
         assert operation(api, fixture).json == response.json
+        assert approve(api, fixture, result, [ids[1], ids[2]]).json == response.json
         assert approve(api, fixture, duplicate, [proposals(duplicate)[1]], "fresh-key").status_code == 409
     assert [uid for _, uid, _ in mailbox.native_moves] == [1]
 
@@ -614,3 +639,19 @@ def test_crash_after_ack_preserves_destination_uid_without_resend(approval_fixtu
         assert recovered["items"][0]["destination_uid"] == 3
         assert approve(client, fixture, result, ids).json == recovered
     assert len(fixture.mailboxes[0].native_moves) == 1
+
+
+@pytest.mark.parametrize("invalid", ['dry_run: "true"', "dry_run: ["])
+def test_malformed_dry_run_settings_fail_closed_before_imap(approval_fixture, invalid):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        path = fixture.root / "alice" / "settings.yaml"
+        path.write_text(path.read_text() + "\n" + invalid + "\n")
+        before = deepcopy(mailbox.folders)
+        fixture.imap_factory.reset_mock()
+        response = approve(client, fixture, result, [proposals(result)[1]])
+    assert response.status_code == 200 and response.json["items"][0]["reason"] == "configuration_invalid"
+    fixture.imap_factory.assert_not_called()
+    assert mailbox.folders == before and not mailbox.native_moves

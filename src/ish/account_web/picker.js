@@ -254,6 +254,9 @@ function renderOperation(result) {
   moveStatus.textContent = result.status === "running"
     ? "Move operation is still in progress."
     : "Move operation finished. Check each outcome below.";
+  if (result.items.some((item) => item.reason === "dry_run_enabled")) {
+    moveStatus.textContent += " Dry-run mode blocked the remaining moves.";
+  }
   if (result.items.some((item) => item.status === "outcome_unknown")) {
     moveStatus.textContent += " Verify unknown outcomes in your mailbox before taking further action.";
   }

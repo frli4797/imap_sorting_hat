@@ -333,7 +333,8 @@ The account API supports:
 
 Application uses native UID MOVE on one message at a time. An account with
 `dry_run: true` or a server with `ISH_DRY_RUN` set can preview. Approval is
-blocked before mailbox access and checked again before each move.
+blocked before mailbox access and checked again before each move. Invalid
+dry-run settings also block approval. Both clients explain the refusal.
 
 The worker checks the authenticated mailbox binding, current source and
 destination eligibility, both UIDVALIDITY values, and the message's current
