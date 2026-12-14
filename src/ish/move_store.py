@@ -27,7 +27,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 1:
+    if version in (1, 2):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -102,6 +102,7 @@ class MoveStore:
     def publish(self, owner, account, result):
         """Attach expiring preview and opaque proposal IDs to a read-only result."""
         binding = result.pop("_mailbox_binding")
+        revision = result.pop("_configuration_revision")
         generations = result.pop("_destination_generations")
         preview_id = str(uuid4())
         now = int(time.time())
@@ -124,8 +125,11 @@ class MoveStore:
                    )""",
                 (now - EXPIRED_PREVIEW_RETENTION_SECONDS,),
             )
-            db.execute("INSERT INTO sorting_previews VALUES (?, ?, ?, ?, ?)",
-                       (preview_id, account, owner, binding, expiry))
+            db.execute(
+                """INSERT INTO sorting_previews(id, account_id, owner_id, binding, expires_at,
+                                                configuration_revision) VALUES (?, ?, ?, ?, ?, ?)""",
+                (preview_id, account, owner, binding, expiry, revision),
+            )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
@@ -255,7 +259,7 @@ class MoveStore:
         """Read a newly started worker's owner, binding, and ordered item metadata."""
         with self.registry._connect() as db:
             row = db.execute(
-                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at
+                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at, p.configuration_revision
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
                    WHERE o.id = ? AND o.status = 'running'""",
                 (operation,),
@@ -279,7 +283,7 @@ class MoveStore:
             for row in rows
         ]
 
-    def claim(self, operation, item):
+    def claim(self, operation, item, *, check_revision=None):
         """Durably mark one UID as dispatched before issuing the native command."""
         with self.registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -292,6 +296,8 @@ class MoveStore:
             ).fetchone()
             if row is None or min(row[1:]) <= int(time.time()):
                 return False
+            if check_revision is not None:
+                check_revision(db)
             try:
                 db.execute(
                     "INSERT INTO sorting_dispatches VALUES (?, ?, ?, ?, ?)",

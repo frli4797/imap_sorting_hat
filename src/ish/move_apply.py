@@ -2,19 +2,18 @@
 
 import json
 import logging
-import os
 import re
 import sys
 import time
 from pathlib import Path
 
 from .account_mailbox import (
-    account_connection, discover_folders, mailbox_binding, read_config, time_remaining, uid_field,
+    account_connection, discover_folders, mailbox_binding, time_remaining, uid_field,
 )
+from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import AccountRegistry
 from .move_store import APPLY_SECONDS, MoveStore
 from .preview_runner import PreviewError
-from .settings import configured_dry_run
 from .sorting_decision import destination_rejection
 
 _COPYUID_VALUES = re.compile(rb"([0-9]+) ([0-9]+(?::[0-9]+)?) ([0-9]+(?::[0-9]+)?)")
@@ -79,21 +78,6 @@ def _verify_destination_flags(imap, item, destination_uid, expected, deadline):
         return "destination_flags_unavailable"
 
 
-def _writable_config(path, binding):
-    """Check dry-run and the authorized mailbox binding without opening IMAP."""
-    config = read_config(path)
-    try:
-        dry_run = configured_dry_run(config)
-    except ValueError:
-        raise StaleMove("configuration_invalid") from None
-    # Match the sorter's CLI: the presence of ISH_DRY_RUN enables simulation.
-    if dry_run or "ISH_DRY_RUN" in os.environ:
-        raise StaleMove("dry_run_enabled")
-    if mailbox_binding(config) != binding:
-        raise StaleMove("mailbox_binding_changed")
-    return config
-
-
 def _single_uid(value):
     """Parse a single UID, accepting the equivalent singleton range."""
     first, separator, last = value.partition(b":")
@@ -137,49 +121,63 @@ def apply_operation(registry, operation):
     work = store.load_for_execution(operation)
     if work is None:
         return
-    owner, account, binding, expiry, items = work
+    owner, account, binding, expiry, revision, items = work
     deadline = time.monotonic() + APPLY_SECONDS
     current = items[0]
+    service = AccountConfigurationService(registry)
+
+    def verify_revision(db=None):
+        """Check effective settings without decrypting at each write boundary."""
+        latest = service.resolve(owner, account, db)
+        if latest.effective_dry_run:
+            raise StaleMove("dry_run_enabled")
+        if latest.revision != revision:
+            raise StaleMove("configuration_changed")
+
     try:
-        path = registry.get_preview_config(owner, account)
-        if path is None or time.time() >= expiry:
+        if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
-        config = _writable_config(path, binding)
+        with service.write_lock(owner, account):
+            verify_revision()
+            config, _ = service.network_config(
+                owner, account, expected_revision=revision, require_writable=True,
+            )
+            if mailbox_binding(config) != binding:
+                raise StaleMove("mailbox_binding_changed")
 
-        with account_connection(config, deadline) as imap:
-            if b"MOVE" not in imap.capabilities():
-                _reject(store, operation, current, "native_move_required", "unsupported")
-                return
+            with account_connection(config, deadline) as imap:
+                if b"MOVE" not in imap.capabilities():
+                    _reject(store, operation, current, "native_move_required", "unsupported")
+                    return
 
-            folders = discover_folders(imap, config, deadline)
-            for current in items:
-                _validate_item(imap, folders, current, deadline, readonly=True)
-
-            for current in items:
-                config = _writable_config(path, binding)
                 folders = discover_folders(imap, config, deadline)
-                source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
-                _writable_config(path, binding)
-                time_remaining(deadline)
-                if not store.claim(operation, current):
-                    raise StaleMove("dispatch_unavailable")
-                try:
-                    destination_uid = _move_with_evidence(imap, current)
-                except Exception:
-                    destination_uid = None
-                if destination_uid is None:
-                    store.record(operation, current, "outcome_unknown", "acknowledgment_unavailable")
-                    return
-                if not store.record(operation, current, "acknowledged", destination_uid=destination_uid):
-                    return
-                failure = _verify_destination_flags(imap, current, destination_uid, source_flags, deadline)
-                if failure:
-                    store.record(operation, current, "flags_unverified", failure, destination_uid)
-                    return
-                store.record(operation, current, "applied", destination_uid=destination_uid)
+                for current in items:
+                    _validate_item(imap, folders, current, deadline, readonly=True)
+
+                for current in items:
+                    verify_revision()
+                    folders = discover_folders(imap, config, deadline)
+                    source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
+                    time_remaining(deadline)
+                    if not store.claim(operation, current, check_revision=verify_revision):
+                        raise StaleMove("dispatch_unavailable")
+                    try:
+                        destination_uid = _move_with_evidence(imap, current)
+                    except Exception:
+                        destination_uid = None
+                    if destination_uid is None:
+                        store.record(operation, current, "outcome_unknown", "acknowledgment_unavailable")
+                        return
+                    if not store.record(operation, current, "acknowledged", destination_uid=destination_uid):
+                        return
+                    failure = _verify_destination_flags(imap, current, destination_uid, source_flags, deadline)
+                    if failure:
+                        store.record(operation, current, "flags_unverified", failure, destination_uid)
+                        return
+                    store.record(operation, current, "applied", destination_uid=destination_uid)
     except StaleMove as exc:
         _reject(store, operation, current, str(exc))
-    except PreviewError as exc:
+    except (ConfigurationError, PreviewError) as exc:
         _reject(store, operation, current, exc.code)
     except Exception:
         # A fault after a send claim must be recovered as unknown, never as stale.

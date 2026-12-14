@@ -81,6 +81,7 @@ def message(subject, flags=()):
 def preview_fixture(tmp_path, monkeypatch):
     from ish import sorting_preview
 
+    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", "alice.example.test,bob.example.test")
     monkeypatch.delenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", raising=False)
     monkeypatch.delenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", raising=False)
     root = tmp_path / "legacy"
@@ -132,7 +133,7 @@ def preview_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(sorting_preview, "OpenAI", Mock(return_value=SimpleNamespace(
         embeddings=SimpleNamespace(create=embeddings), close=Mock(),
     )))
-    run = Mock(wraps=sorting_preview.preview_from_config)
+    run = Mock(wraps=sorting_preview.preview_account)
     app = create_app(registry.path, secure_cookie=False, preview_runner=run)
     return SimpleNamespace(app=app, registry=registry, accounts=entries, tokens=tokens, mailboxes=mailboxes,
                            clients=clients, runner=run, root=root, embeddings=embeddings,
@@ -411,7 +412,7 @@ def test_preview_worker_deadline_kills_a_worker_blocked_in_io(monkeypatch, tmp_p
     )
     started = time.monotonic()
     with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
-        preview_runner.run_preview(tmp_path / "settings.yaml")
+        preview_runner.run_preview(SimpleNamespace(path=tmp_path / "registry.sqlite"), "owner", "account")
     assert time.monotonic() - started < 5
 
 
@@ -421,7 +422,13 @@ def test_preview_worker_error_is_sanitized(monkeypatch, tmp_path):
     source = str(Path(__file__).resolve().parents[1] / "src")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH")))))
     with pytest.raises(preview_runner.PreviewError, match="configuration_invalid"):
-        preview_runner.run_preview(tmp_path / "nonexistent-settings-secret.yaml")
+        from ish.account_registry import AccountRegistry
+        registry = AccountRegistry(tmp_path / "accounts.sqlite")
+        path = tmp_path / "nonexistent-settings-secret.yaml"
+        path.write_text("host: alice.example.test\nusername: alice\n")
+        account = registry.bootstrap("alice", "Work", path)
+        path.unlink()
+        preview_runner.run_preview(registry, "alice", account.id)
 
 
 @pytest.fixture
@@ -490,25 +497,24 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
     fixture = preview_fixture
     first = fixture.accounts[0]
     # Give Alice a second account with a separate path and a distinguishable mailbox.
-    first_config = fixture.root / "alice" / "settings.yaml"
     second_config = fixture.root / "settings-second.yaml"
     second_config.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
     second = fixture.registry.bootstrap("alice", "Work", second_config)
     waiting = Event()
     release = Event()
     completed = Event()
-    from ish.sorting_preview import preview_from_config
+    from ish.sorting_preview import preview_account
 
-    def slow_preview(config):
-        if config == first_config.resolve():
+    def slow_preview(registry, owner, account):
+        if account == first.id:
             waiting.set()
             if not release.wait(timeout=15):
                 raise TimeoutError("test did not release first preview")
             try:
-                return preview_from_config(config)
+                return preview_account(registry, owner, account)
             finally:
                 completed.set()
-        return preview_from_config(config)
+        return preview_account(registry, owner, account)
 
     fixture.runner.side_effect = slow_preview
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]

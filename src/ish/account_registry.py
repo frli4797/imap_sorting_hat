@@ -14,6 +14,9 @@ from uuid import uuid4
 
 import yaml
 
+from .account_configuration import (
+    ConfigurationError, migrate_imap_configuration, normalize_host,
+)
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
@@ -80,6 +83,7 @@ class AccountRegistry:
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
             if application_id == REGISTRY_APPLICATION_ID:
                 migrate_move_registry(db)
+                migrate_imap_configuration(db)
                 return
             if application_id or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 raise ValueError("The specified database is not an ish account registry.")
@@ -104,6 +108,7 @@ class AccountRegistry:
             db.execute("CREATE INDEX sessions_by_expiry ON sessions(expires_at)")
             db.execute(f"PRAGMA application_id = {REGISTRY_APPLICATION_ID}")
             migrate_move_registry(db)
+            migrate_imap_configuration(db)
 
     def check_schema(self) -> None:
         """Verify and upgrade an existing private registry at server startup."""
@@ -112,8 +117,9 @@ class AccountRegistry:
             if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
                 raise ValueError("The specified database is not an ish account registry.")
             migrate_move_registry(db)
+            migrate_imap_configuration(db)
 
-    def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result]:
+    def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:
         """Check the legacy YAML account fields without loading sorter settings."""
         path = config.expanduser().resolve(strict=True)
         if path == self.path or (self.path.exists() and path.samefile(self.path)):
@@ -131,14 +137,18 @@ class AccountRegistry:
             for key in ("host", "username")
         ):
             raise ValueError("Legacy settings must be a YAML mapping with a nonempty host and username.")
-        return path, identity
+        try:
+            login = normalize_host(settings["host"]), settings["username"]
+        except ConfigurationError:
+            login = None
+        return path, identity, login
 
     def bootstrap(self, owner: str, display_name: str, config: Path) -> AccountSummary:
         """Validate legacy settings and atomically register their canonical path."""
         owner, display_name = owner.strip(), display_name.strip()
         if not owner or not display_name:
             raise ValueError("Owner and display name must be nonempty.")
-        config_path, validated = self._validate_legacy_config(config)
+        config_path, validated, login = self._validate_legacy_config(config)
         self.initialize()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -158,6 +168,12 @@ class AccountRegistry:
             ).fetchone()
             if row is None:
                 raise ValueError("That settings file is already registered to another owner.")
+            if login is not None:
+                # A repeat bootstrap can rename the display label, never rebind a saved login.
+                db.execute(
+                    "INSERT INTO legacy_imap_bindings VALUES (?, ?, ?) ON CONFLICT(account_id) DO NOTHING",
+                    (row[0], *login),
+                )
         return AccountSummary(*row)
 
     def issue_token(self, owner: str) -> str:
@@ -239,13 +255,3 @@ class AccountRegistry:
                 (owner, account_id),
             ).fetchone()
         return AccountSummary(*row) if row else None
-
-
-    def get_preview_config(self, owner: str, account_id: str) -> Path | None:
-        """Retrieve the settings reference only for the authenticated account owner."""
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT config_path FROM accounts WHERE owner_id = ? AND id = ?",
-                (owner, account_id),
-            ).fetchone()
-        return Path(row[0]) if row else None

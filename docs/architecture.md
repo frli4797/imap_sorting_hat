@@ -177,3 +177,20 @@ reading the destination flags, so a failed read or crash preserves the
 destination UID as flags unverified. A claimed move without a recorded
 acknowledgment becomes outcome unknown when the worker or its lease ends. Status recovery
 reads registry state and never dispatches another move.
+
+
+### Account IMAP configuration
+
+The API, preview worker, and approval worker use one account configuration
+service. Owner-scoped lookup precedes file and credential access. Managed
+IMAP settings are versioned separately from legacy YAML. Updates bind
+encrypted credentials to an account and host/login. Login and LIST probes
+run in bounded child processes using the same exact host allowlist and
+verified TLS as preview and approval.
+
+A per-account lock coordinates API configuration writes and move workers.
+Approval checks the effective configuration revision before opening IMAP
+and again inside the durable send-claim transaction. Registry migration
+keeps the existing dispatch ledger independent of configurations. The
+standalone sorter still reads legacy settings directly. Its caches,
+models, and simulation directories remain outside API configuration storage.

@@ -1,10 +1,12 @@
 """HTTP account queries and local account registry administration."""
 
 import argparse
+import getpass
 import json
 import os
 import sqlite3
 import sys
+import warnings
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -13,6 +15,7 @@ from uuid import uuid4
 import requests
 
 from .account_registry import AccountRegistry
+from .imap_configuration_probe import PROBE_SECONDS
 from .move_store import APPLY_SECONDS, KEY_PATTERN, MAX_SELECTION
 from .preview_runner import DEADLINE_SECONDS, ERRORS
 
@@ -28,7 +31,7 @@ def _part(value):
     return quote(value, safe="")
 
 
-def _request(path, *, payload=None, timeout=10):
+def _request(path, *, payload=None, timeout=10, method=None):
     """Perform a JSON API request with redirects and ambient credentials disabled."""
     token = os.environ.get("ISH_ACCOUNT_TOKEN")
     if not token:
@@ -45,7 +48,7 @@ def _request(path, *, payload=None, timeout=10):
         with requests.Session() as client:
             client.trust_env = False
             response = client.request(
-                "GET" if payload is None else "POST", url.rstrip("/") + path,
+                method or ("GET" if payload is None else "POST"), url.rstrip("/") + path,
                 headers={"Authorization": f"Bearer {token}"}, json=payload,
                 allow_redirects=False, timeout=timeout,
             )
@@ -109,6 +112,58 @@ def _apply(path, args):
     return int(data["status"] == "complete" and any(item["status"] != "applied" for item in data["items"]))
 
 
+def _imap_command(path, args):
+    """Show, configure, test, or discover settings through the same HTTP API as the picker."""
+    if args.imap_action == "show":
+        return _request(path)
+    changes = {key: value for key in ("host", "username", "dry_run")
+               if (value := getattr(args, key)) is not None}
+    for key in ("source_folders", "destination_folders", "ignore_folders"):
+        value = getattr(args, key)
+        if value is not None:
+            try:
+                changes[key] = json.loads(value)
+            except ValueError:
+                raise ClientError("Folder selections must be valid JSON lists.") from None
+    if args.imap_action == "configure":
+        revision = args.revision or _request(path)["revision"]
+        if args.use_legacy:
+            changes["use_legacy"] = True
+    if args.password:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                changes["password"] = getpass.getpass("IMAP password: ")
+        except (EOFError, OSError, getpass.GetPassWarning):
+            raise ClientError("A terminal with hidden input is required to enter a password.") from None
+    if args.imap_action == "configure":
+        return _request(path, payload={**changes, "revision": revision}, method="PATCH")
+    return _request(path + "/" + args.imap_action, payload=changes, timeout=PROBE_SECONDS + 10)
+
+
+def _imap_parser(commands):
+    """Register IMAP settings commands without accepting a password argument."""
+    command = commands.add_parser("imap", help="Manage one registered account's IMAP settings")
+    actions = command.add_subparsers(dest="imap_action", required=True)
+    actions.add_parser("show", help="Show sanitized effective settings").add_argument("id", metavar="account-id")
+    for action, description in (
+        ("configure", "Save validated settings for an account"),
+        ("test", "Test a read-only IMAP login"),
+        ("folders", "List selectable folders and resolve proposed folder selections"),
+    ):
+        parser = actions.add_parser(action, help=description)
+        parser.add_argument("id", metavar="account-id")
+        parser.add_argument("--host")
+        parser.add_argument("--username")
+        parser.add_argument("--password", action="store_true", help="Prompt for a new IMAP password")
+        parser.add_argument("--dry-run", action=argparse.BooleanOptionalAction, default=None)
+        for option in ("source-folders", "destination-folders", "ignore-folders"):
+            parser.add_argument("--" + option, metavar="JSON", help="Folder selections as a JSON list")
+        if action == "configure":
+            parser.add_argument("--revision", help="Save against a specific configuration revision")
+            parser.add_argument("--use-legacy", action="store_true", help="Return to the same-identity legacy YAML")
+
+
 def _query(args):
     """Dispatch an HTTP-only account command."""
     try:
@@ -121,7 +176,9 @@ def _query(args):
             if not KEY_PATTERN.fullmatch(args.operation_id):
                 raise ClientError("Invalid operation ID.")
             path += "/operations/" + _part(args.operation_id)
-        if args.action == "preview":
+        if args.action == "imap":
+            result = _imap_command(path + "/imap", args)
+        elif args.action == "preview":
             result = _request(path + "/sorting-preview", payload={}, timeout=DEADLINE_SECONDS + 10)
         else:
             result = _request(path)
@@ -149,6 +206,7 @@ def main(argv: list[str]) -> int:
     operation = commands.add_parser("operation", help="Get a move operation's status and item results")
     operation.add_argument("id", metavar="account-id")
     operation.add_argument("operation_id")
+    _imap_parser(commands)
 
     bootstrap = commands.add_parser("bootstrap", help="Register a legacy settings file")
     bootstrap.add_argument("--owner", required=True)
@@ -165,7 +223,7 @@ def main(argv: list[str]) -> int:
         command.add_argument("--registry", type=Path, required=True)
 
     args = parser.parse_args(argv)
-    if args.action in ("list", "show", "preview", "apply", "operation"):
+    if args.action in ("list", "show", "preview", "apply", "operation", "imap"):
         return _query(args)
 
     try:

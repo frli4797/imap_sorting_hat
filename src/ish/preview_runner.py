@@ -3,12 +3,16 @@
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 DEADLINE_SECONDS = 20
 
 ERRORS = {
     "configuration_invalid": (422, "Account settings could not be used for preview."),
+    "account_not_found": (404, "Account not found."),
+    "host_not_allowed": (422, "This IMAP host is not allowed by the server."),
+    "host_policy_invalid": (503, "The server's IMAP destination policy is invalid."),
+    "credential_required": (422, "Enter a new password for this IMAP login."),
+    "credential_unavailable": (503, "The IMAP credential provider is unavailable."),
     "discovery_failed": (502, "Current mailbox folders could not be discovered."),
     "sources_unavailable": (422, "No configured source folders are available to scan."),
     "uidvalidity_unavailable": (502, "Mailbox UIDVALIDITY is missing or changed during the preview."),
@@ -28,13 +32,13 @@ class PreviewError(Exception):
         super().__init__(code)
 
 
-def run_preview(config: Path) -> dict:
+def run_preview(registry, owner: str, account: str) -> dict:
     """Run one preview and kill the worker if any phase blocks past the deadline."""
     try:
         # Keep paths and settings out of command arguments and worker output.
         process = subprocess.run(
             [sys.executable, "-m", "ish.sorting_preview"],
-            input=str(config), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            input=json.dumps([str(registry.path), owner, account]), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=DEADLINE_SECONDS, check=True,
         )
         envelope = json.loads(process.stdout)

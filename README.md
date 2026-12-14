@@ -248,6 +248,102 @@ Responses include only `id` and `display_name` for each account.
 the comma-separated hostnames allowed to reach the app. The WSGI factory uses
 HTTPS-only session cookies by default.
 
+### Manage an account's IMAP settings
+
+Account management is available for registered accounts. The API permits
+verified TLS on port 993 only, and the operator must set
+`ISH_ALLOWED_IMAP_HOSTS` to an exact comma-separated list of permitted IMAP
+hostnames or IP addresses on the API server. An empty list blocks account
+IMAP connections. Use names or addresses that match the server
+certificate and are controlled by your operator. The service uses the
+system trust store. The standalone sorter and daemon still read their
+legacy YAML and do not use the account API configuration or its allowlist.
+
+For managed passwords, create a private key file for the API service user
+and set `ISH_IMAP_KEY_FILE` to its path. Run this once in your private
+registry directory or another service-owned directory:
+
+```sh
+python - <<'PY'
+import os
+from cryptography.fernet import Fernet
+
+with os.fdopen(os.open("imap-credential.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+    file.write(Fernet.generate_key())
+PY
+```
+
+Keep the key separate from registry backups. The API stores only encrypted
+managed passwords, bound to the account, host, and login. A lost key requires
+re-entering the affected managed passwords. Saved passwords are never returned
+by the API. Legacy passwords remain in their operator-managed YAML. The API pins the
+legacy host and login at registration, or at first legacy connection for
+older registrations. An external identity edit requires a fresh password
+for a test or a managed save before the API can connect to that identity.
+
+Select an account and choose **Edit IMAP settings** in the picker. You can
+test a proposed login and discover its folders before saving. Configuration
+changes only when you choose **Save IMAP settings**. Cancelling or switching
+accounts discards unsaved edits and clears the password input. Folder discovery
+shows selectable names and resolves the proposed destination roots to leaf
+move targets. Testing and discovery issue no mailbox mutation or message fetch
+and request no embeddings.
+
+```sh
+ish accounts imap show <account-id>
+ish accounts imap test <account-id>
+ish accounts imap folders <account-id>
+ish accounts imap configure <account-id> --password \
+  --source-folders '["INBOX"]' \
+  --destination-folders '[{"name":"Archive","include_subfolders":true}]'
+```
+
+Use `--host` and `--username` to propose a different identity. Use
+`--password` to prompt in a terminal with hidden input. The first save
+requires a new password, including when keeping the legacy host and login.
+Changing either identity field also requires a fresh password for a save,
+test, or discovery request. The service won't send the saved password to
+a changed identity. Use `--ignore-folders` for ignored selections. Managed
+settings start in dry-run mode unless you explicitly turn it off. A
+server-enforced `ISH_DRY_RUN` still blocks moves regardless of the account setting.
+
+The IMAP HTTP endpoints are scoped to the registered account owner:
+
+- `GET /v1/accounts/{id}/imap` shows effective IMAP settings, mode,
+  credential presence and an opaque configuration revision.
+- `PATCH /v1/accounts/{id}/imap` saves fields using the current `revision`.
+  Settings fields are `host`, `username`, `password`, `dry_run`,
+  `source_folders`, `destination_folders`, and `ignore_folders`. Use strings
+  or objects with `name` and `include_subfolders` for folder selections.
+  A stale revision or active account move returns 409. A PATCH with
+  `{"revision":"<current>","use_legacy":true}` explicitly restores legacy mode
+  only when the managed and legacy host/login match.
+- `POST /v1/accounts/{id}/imap/test` and `POST /v1/accounts/{id}/imap/folders`
+  accept an empty object for the current settings or proposed IMAP fields
+  for a read-only check. They apply the same destination policy as preview
+  and approval. Session-authenticated writes and probes require the picker
+  origin.
+
+#### Migration and rollback
+
+The registry upgrades in place and preserves owners, account IDs, previews,
+operation history, and durable send claims. Existing registrations stay in
+legacy mode until explicitly saved with a fresh password. The registered
+YAML is still required for the account's existing embedding settings and
+thresholds. Editing or migrating IMAP settings leaves that YAML, caches,
+models, and simulation data untouched.
+
+Use **Return to legacy settings** or
+`ish accounts imap configure <account-id> --use-legacy` to restore same-identity
+YAML fallback. If the identities differ, first save the legacy host and login
+as a managed change with a fresh password, then explicitly roll back.
+A failed or conflicting save leaves the previous configuration intact.
+Every accepted revision change invalidates earlier move proposals. Existing
+operation IDs and dispatch claims remain available. Do not restore an older
+registry snapshot over newer move history. Older API binaries that predate
+the schema upgrade require a separate deployment rollback plan. The
+standalone sorter can continue with its legacy files throughout.
+
 ### Preview sorting for an account
 
 Select an account in the picker and click **Preview sorting**, or run
@@ -371,7 +467,7 @@ HTTP.
 ```sh
 python -m pip install pytest==9.0.1 playwright==1.66.0
 python -m playwright install chromium
-ISH_TEST_BROWSER=1 python -m pytest -q tests/test_account_api.py tests/test_sorting_preview.py tests/test_move_approval.py -k "chromium or picker"
+ISH_TEST_BROWSER=1 python -m pytest -q tests -k "chromium or picker"
 ```
 
 Set `ISH_TEST_BROWSER_EXECUTABLE` to an installed Chrome or Chromium executable

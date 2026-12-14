@@ -298,7 +298,7 @@ def test_crash_recovery_marks_claim_unknown_and_never_redispatches(approval_fixt
 
     def parent_and_worker_crash(registry, operation_id):
         store = MoveStore(registry)
-        _, _, _, _, items = store.load_for_execution(operation_id)
+        _, _, _, _, _, items = store.load_for_execution(operation_id)
         assert store.claim(operation_id, items[0])
         mailbox.select_folder("INBOX")
         mailbox.move([items[0]["uid"]], items[0]["destination"])
@@ -360,6 +360,9 @@ def test_existing_registry_migrates_in_place(tmp_path):
             "sorting_proposals", "sorting_previews",
         ):
             db.execute(f"DROP TABLE {table}")
+        db.execute("DROP TABLE account_imap_configuration")
+        db.execute("DROP TABLE imap_revision_key")
+        db.execute("DROP TABLE legacy_imap_bindings")
         db.execute("PRAGMA user_version = 0")
 
     create_app(registry.path)
@@ -367,7 +370,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
     assert registry.list_accounts("alice") == [account]
     assert registry.owner_for_token(token) == registry.owner_for_session(session) == "alice"
     with sqlite3.connect(registry.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 

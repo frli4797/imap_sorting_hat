@@ -110,7 +110,7 @@ def _expand_configured_folders(
     expanded: list[str] = []
 
     for configured_entry in configured_folders:
-        configured = _configured_folder_from_entry(configured_entry)
+        configured = configured_folder_from_entry(configured_entry)
         matches = _matching_folders(
             configured.name,
             available_folders,
@@ -140,7 +140,7 @@ def _expand_configured_folders(
     return _dedupe(expanded)
 
 
-def _configured_folder_from_entry(entry: Any) -> ConfiguredFolder:
+def configured_folder_from_entry(entry: Any) -> ConfiguredFolder:
     """Normalize string and mapping settings entries into folder selections."""
     if isinstance(entry, str):
         return ConfiguredFolder(name=entry)
