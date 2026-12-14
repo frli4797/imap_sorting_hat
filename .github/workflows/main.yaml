@@ -31,12 +31,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: "pip"
@@ -44,12 +44,47 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -U pip
-          pip install -r requirements.txt || true
-          pip install -e .
-      
-      - name: Run tests
-        run: pytest tests
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -e . playwright==1.66.0
+
+      - name: Install Chromium and its Linux dependencies
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run full offline suite with Chromium
+        id: offline_tests
+        env:
+          ISH_TEST_BROWSER: "1"
+        run: python -m pytest -ra --junitxml="$RUNNER_TEMP/pytest.xml" tests
+
+      - name: Report and require both picker regressions
+        if: ${{ !cancelled() && steps.offline_tests.outcome != 'skipped' }}
+        run: |
+          python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          required = {
+              "tests.test_account_api": "test_account_picker_in_chromium",
+              "tests.test_sorting_preview": "test_picker_previews_selected_account_and_discards_late_response",
+          }
+          report = Path(sys.argv[1])
+          cases = ET.parse(report).findall(".//testcase") if report.is_file() else []
+          success = True
+          for module, name in required.items():
+              matches = [
+                  case for case in cases
+                  if case.get("classname") == module and case.get("name") == name
+              ]
+              if len(matches) != 1:
+                  outcome = "missing" if not matches else "duplicate result"
+              else:
+                  outcome = next((tag for tag in ("error", "failure", "skipped")
+                                  if matches[0].find(tag) is not None), "passed")
+              print(f"{module.replace('.', '/')}.py::{name} {outcome.upper()}")
+              success &= outcome == "passed"
+          sys.exit(0 if success else 1)
+          PY
 
   
   build:
@@ -63,7 +98,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
 
