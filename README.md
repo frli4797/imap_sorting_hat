@@ -187,6 +187,57 @@ configured test mailbox and call OpenAI for uncached embeddings.
 For an offline check, run `pytest tests/test_local_mailbox_workflow.py`.
 With the standalone Compose binary, use `docker-compose` in the commands above.
 
+## Account API and picker
+
+Install the project with `python -m pip install -e .` to get the `ish` command.
+Existing sorter commands such as `python -m ish.app --dry-run` work as before.
+
+Create a private directory for the registry, then register an existing settings
+file with an explicit owner and display name.
+
+```sh
+mkdir -p -m 700 ~/.ish-accounts
+ish accounts bootstrap --registry ~/.ish-accounts/registry.sqlite \
+  --owner alice --display-name "Work" --config /path/to/legacy/settings.yaml
+ish accounts issue-token --registry ~/.ish-accounts/registry.sqlite --owner alice
+ish accounts serve --registry ~/.ish-accounts/registry.sqlite
+```
+
+Bootstrap prints an account summary. Repeating it with the same owner and the
+same canonical settings path retains the account ID and updates its display
+name. Register additional settings files for additional accounts. Display names
+can repeat. A registered file can belong to only one owner. Bootstrap records a
+path without reading or changing the settings file.
+
+The token command prints the owner's credential once. Store it privately.
+Issuing a new token replaces the existing token and revokes that owner's browser
+sessions. The registry stores hashes of credentials and session tokens.
+
+Open the picker at [http://127.0.0.1:8000](http://127.0.0.1:8000). Sign in with
+your credential and select an account to see its display name and ID. Browser
+sessions expire after eight hours. Sign out to revoke the current session.
+
+To query the same API from another shell, set `ISH_ACCOUNT_TOKEN` to your
+credential using your shell or secret manager, then run:
+
+```sh
+ish accounts list
+ish accounts show <account-id>
+```
+
+`ISH_ACCOUNT_API_URL` defaults to `http://127.0.0.1:8000`. Use HTTPS for a
+non-loopback API. Both commands print JSON. The HTTP endpoints are
+`GET /v1/accounts` and `GET /v1/accounts/{id}`; direct clients authenticate
+with an `Authorization: Bearer` header. Missing and invalid credentials return
+401. Unknown IDs and IDs belonging to another owner return the same 404.
+Responses include only `id` and `display_name` for each account.
+
+`ish accounts serve` is a loopback development server. To host remotely, serve
+`ish.account_api:create_app()` with a production WSGI server behind HTTPS. Set
+`ISH_ACCOUNT_REGISTRY` to the initialized database and `ISH_ACCOUNT_HOSTS` to
+the comma-separated hostnames allowed to reach the app. The WSGI factory uses
+HTTPS-only session cookies by default.
+
 ## Take care
 
 I leave no guarantees that this will work with your mailprovider, nor that it will work for well for your language. This is an application that I've been tinkering with as I got fed up with sifting through my email and wanted to learn something new. Email might be destroyed, misplaces or lost from using this little tool. Take care. Make backups.  

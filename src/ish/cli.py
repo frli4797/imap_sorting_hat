@@ -1,0 +1,16 @@
+"""Dispatch account commands without importing the mail sorter."""
+
+import sys
+
+
+def main() -> None:
+    """Run the account client or the original sorter CLI."""
+    args = sys.argv[1:]
+    if args[:1] == ["accounts"]:
+        from .account_cli import main as account_main
+
+        raise SystemExit(account_main(args[1:]))
+
+    from .app import sort_cli
+
+    sort_cli(args)

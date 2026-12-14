@@ -476,8 +476,8 @@ def main(args: Dict[str, str]):
     sys.exit(r)
 
 
-if __name__ == "__main__":
-
+def sort_cli(argv=None):
+    """Parse the original sorter arguments and run its workflow."""
     import argparse
 
     userhomedir = Settings.get_user_directory()
@@ -534,4 +534,8 @@ if __name__ == "__main__":
         action="store_true",
         default=env_to_bool("ISH_DEBUG"),
     )
-    main(vars(parser.parse_args()))
+    main(vars(parser.parse_args(argv)))
+
+
+if __name__ == "__main__":
+    sort_cli()

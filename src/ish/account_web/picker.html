@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mail accounts · ish</title>
+  <link rel="stylesheet" href="/assets/picker.css">
+  <script src="/assets/picker.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Mail accounts</h1>
+    <p id="status" role="status">Checking your session…</p>
+    <form id="sign-in" hidden>
+      <label for="credential">Account credential</label>
+      <input id="credential" type="password" autocomplete="off" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <section id="accounts" hidden>
+      <label for="account">Select an account</label>
+      <select id="account"></select>
+      <dl id="details" hidden>
+        <dt>Display name</dt><dd id="display-name"></dd>
+        <dt>Account ID</dt><dd id="account-id"></dd>
+      </dl>
+      <button id="sign-out" type="button">Sign out</button>
+    </section>
+  </main>
+</body>
+</html>
