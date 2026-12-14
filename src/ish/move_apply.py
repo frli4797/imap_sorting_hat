@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -13,6 +14,7 @@ from .account_mailbox import (
 from .account_registry import AccountRegistry
 from .move_store import APPLY_SECONDS, MoveStore
 from .preview_runner import PreviewError
+from .settings import configured_dry_run
 from .sorting_decision import destination_rejection
 
 _COPYUID_VALUES = re.compile(rb"([0-9]+) ([0-9]+(?::[0-9]+)?) ([0-9]+(?::[0-9]+)?)")
@@ -49,6 +51,47 @@ def _validate_item(imap, folders, item, deadline, *, readonly):
     flags = imap.fetch([item["uid"]], ["FLAGS"]).get(item["uid"], {}).get(b"FLAGS")
     if flags is None or any(flag.upper() in (b"\\SEEN", b"\\DELETED") for flag in flags):
         raise StaleMove("message_no_longer_eligible")
+    return _persistent_flags(flags)
+
+
+def _persistent_flags(flags):
+    """Compare case-insensitive message flags except the session-only Recent flag."""
+    return {flag.upper() for flag in flags} - {b"\\RECENT"}
+
+
+def _verify_destination_flags(imap, item, destination_uid, expected, deadline):
+    """Find the acknowledged UID in its generation and read its persistent flags."""
+    destination = item["destination"]
+    validity = item["destination_uidvalidity"]
+    try:
+        time_remaining(deadline)
+        selected = imap.select_folder(destination, readonly=True)
+        if uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+            return "destination_flags_unavailable"
+        time_remaining(deadline)
+        flags = imap.fetch([destination_uid], ["FLAGS"]).get(destination_uid, {}).get(b"FLAGS")
+        time_remaining(deadline)
+        current = imap.folder_status(destination, ["UIDVALIDITY"])
+        if flags is None or uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+            return "destination_flags_unavailable"
+        return None if _persistent_flags(flags) == expected else "destination_flags_changed"
+    except Exception:
+        return "destination_flags_unavailable"
+
+
+def _writable_config(path, binding):
+    """Check dry-run and the authorized mailbox binding without opening IMAP."""
+    config = read_config(path)
+    try:
+        dry_run = configured_dry_run(config)
+    except ValueError:
+        raise StaleMove("configuration_invalid") from None
+    # Match the sorter's CLI: the presence of ISH_DRY_RUN enables simulation.
+    if dry_run or "ISH_DRY_RUN" in os.environ:
+        raise StaleMove("dry_run_enabled")
+    if mailbox_binding(config) != binding:
+        raise StaleMove("mailbox_binding_changed")
+    return config
 
 
 def _single_uid(value):
@@ -101,9 +144,7 @@ def apply_operation(registry, operation):
         path = registry.get_preview_config(owner, account)
         if path is None or time.time() >= expiry:
             raise StaleMove("preview_unavailable")
-        config = read_config(path)
-        if mailbox_binding(config) != binding:
-            raise StaleMove("mailbox_binding_changed")
+        config = _writable_config(path, binding)
 
         with account_connection(config, deadline) as imap:
             if b"MOVE" not in imap.capabilities():
@@ -115,11 +156,10 @@ def apply_operation(registry, operation):
                 _validate_item(imap, folders, current, deadline, readonly=True)
 
             for current in items:
-                config = read_config(path)
-                if mailbox_binding(config) != binding:
-                    raise StaleMove("mailbox_binding_changed")
+                config = _writable_config(path, binding)
                 folders = discover_folders(imap, config, deadline)
-                _validate_item(imap, folders, current, deadline, readonly=False)
+                source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
+                _writable_config(path, binding)
                 time_remaining(deadline)
                 if not store.claim(operation, current):
                     raise StaleMove("dispatch_unavailable")
@@ -129,6 +169,12 @@ def apply_operation(registry, operation):
                     destination_uid = None
                 if destination_uid is None:
                     store.record(operation, current, "outcome_unknown", "acknowledgment_unavailable")
+                    return
+                if not store.record(operation, current, "acknowledged", destination_uid=destination_uid):
+                    return
+                failure = _verify_destination_flags(imap, current, destination_uid, source_flags, deadline)
+                if failure:
+                    store.record(operation, current, "flags_unverified", failure, destination_uid)
                     return
                 store.record(operation, current, "applied", destination_uid=destination_uid)
     except StaleMove as exc:

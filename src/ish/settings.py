@@ -32,6 +32,14 @@ def resolve_classification_thresholds(
                 invalid_overrides.append(env_key)
     return values, invalid_overrides
 
+def configured_dry_run(config: Mapping[str, object]) -> bool:
+    """Read the persistent dry-run setting without constructing Settings."""
+    value = config.get("dry_run", False)
+    if not isinstance(value, bool):
+        raise ValueError("dry_run must be a YAML boolean (true or false)")
+    return value
+
+
 class Settings(dict):
     """Settings for the application"""
 
@@ -66,10 +74,7 @@ class Settings(dict):
     @property
     def dry_run(self) -> bool:
         """Return the configured mailbox simulation flag."""
-        value = self["dry_run"]
-        if not isinstance(value, bool):
-            raise ValueError("dry_run must be a YAML boolean (true or false)")
-        return value
+        return configured_dry_run(self)
 
     @property
     def source_folders(self) -> list:

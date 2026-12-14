@@ -248,12 +248,17 @@ function renderOperation(result) {
     applied: "Moved", stale: "Stale", unsupported: "Unsupported",
     outcome_unknown: "Outcome unknown", not_attempted: "Not attempted",
     pending: "Pending", sending: "Waiting for acknowledgment",
+    acknowledged: "Move acknowledged; checking flags",
+    flags_unverified: "Move acknowledged; flags unverified",
   };
   moveStatus.textContent = result.status === "running"
     ? "Move operation is still in progress."
     : "Move operation finished. Check each outcome below.";
   if (result.items.some((item) => item.status === "outcome_unknown")) {
     moveStatus.textContent += " Verify unknown outcomes in your mailbox before taking further action.";
+  }
+  if (result.items.some((item) => item.status === "flags_unverified")) {
+    moveStatus.textContent += " Check the flags on the acknowledged destination message.";
   }
   moveResults.replaceChildren();
   for (const item of result.items) {

@@ -331,19 +331,24 @@ The account API supports:
   An already-running operation returns 202 on replay. A completed operation
   returns 200 with per-item outcomes.
 
-Application uses native UID MOVE on one message at a time. It checks the
-authenticated mailbox binding, current source and destination eligibility,
-both UIDVALIDITY values, and the message's current flags before issuing the
-command. It reports `applied` only with matching COPYUID evidence and includes
-the destination UID. A missing MOVE capability leaves messages untouched.
-Other possible results are `stale`, `unsupported`, `outcome_unknown` and
-`not_attempted`. The server stops the batch on the first failure and retains
-earlier successes.
+Application uses native UID MOVE on one message at a time. An account with
+`dry_run: true` or a server with `ISH_DRY_RUN` set can preview. Approval is
+blocked before mailbox access and checked again before each move.
+
+The worker checks the authenticated mailbox binding, current source and
+destination eligibility, both UIDVALIDITY values, and the message's current
+flags. It reports `applied` after matching COPYUID evidence and verification
+that the destination retained the persistent flags on the acknowledged UID.
+`flags_unverified` includes the acknowledged destination UID when flags differ
+or a verification read fails. Missing native MOVE capability leaves messages
+untouched. Other results are `stale`, `unsupported`, `outcome_unknown` and
+`not_attempted`. The server stops on the first failure and retains earlier
+successes.
 
 A durable send claim prevents another approval from resending the same UID
 in the same mailbox generation. If a timeout, disconnect or crash leaves
 the result uncertain, verify the mailbox manually. The API retains the
-unknown outcome and has no automatic retry or rollback. IMAP does not offer a
+unknown or flags-unverified outcome and has no automatic retry or rollback. IMAP does not offer a
 conditional MOVE that atomically tests flags or the destination generation.
 The application rechecks just before sending, but other clients can still
 change the mailbox between the read and the command. Mailbox binding uses the

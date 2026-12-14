@@ -307,13 +307,18 @@ class MoveStore:
 
     def record(self, operation, item, status, reason=None, destination_uid=None):
         """Record one definitive rejection or a server-acknowledged UID outcome."""
-        expected = "sending" if status in ("applied", "outcome_unknown") else "pending"
+        if status in ("applied", "flags_unverified"):
+            expected = "acknowledged"
+        elif status in ("acknowledged", "outcome_unknown"):
+            expected = "sending"
+        else:
+            expected = "pending"
         with self.registry._connect() as db:
-            db.execute(
+            return db.execute(
                 """UPDATE sorting_items SET status = ?, reason = ?, destination_uid = ?
                    WHERE operation_id = ? AND proposal_id = ? AND status = ?""",
                 (status, reason, destination_uid, operation, item["proposal_id"], expected),
-            )
+            ).rowcount == 1
 
     @staticmethod
     def _finish(db, operation):
@@ -321,6 +326,10 @@ class MoveStore:
         db.execute(
             """UPDATE sorting_items SET status = 'outcome_unknown', reason = 'acknowledgment_unavailable'
                WHERE operation_id = ? AND status = 'sending'""", (operation,),
+        )
+        db.execute(
+            """UPDATE sorting_items SET status = 'flags_unverified', reason = 'flag_verification_interrupted'
+               WHERE operation_id = ? AND status = 'acknowledged'""", (operation,),
         )
         db.execute(
             """UPDATE sorting_items SET status = 'not_attempted', reason = 'operation_stopped'

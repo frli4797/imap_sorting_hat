@@ -74,10 +74,11 @@ class ApprovalMailbox(PreviewMailbox):
 
 
 @pytest.fixture
-def approval_fixture(preview_fixture):
+def approval_fixture(preview_fixture, monkeypatch):
     from ish.move_apply import apply_operation
 
     fixture = preview_fixture
+    monkeypatch.delenv("ISH_DRY_RUN", raising=False)
     fixture.mailboxes = [ApprovalMailbox(mailbox) for mailbox in fixture.mailboxes]
     for host, mailbox in zip(fixture.clients, fixture.mailboxes):
         mailbox.folders["INBOX"][1].flags = {b"\\Flagged"}
@@ -502,4 +503,114 @@ def test_worker_failure_before_claim_allows_new_explicit_approval(approval_fixtu
         assert approve(client, fixture, first, [proposals(first)[1]]).json == response.json
         accepted = approve(client, fixture, next_preview, [proposals(next_preview)[1]], "fresh-key")
         assert accepted.json["items"][0]["status"] == "applied"
+    assert len(fixture.mailboxes[0].native_moves) == 1
+
+
+def _enable_dry_run(fixture):
+    config = fixture.root / "alice" / "settings.yaml"
+    config.write_text(config.read_text() + "\ndry_run: true\n")
+
+
+@pytest.mark.parametrize("when", ["before_preview", "after_preview", "environment"])
+def test_dry_run_blocks_apply_before_opening_imap(approval_fixture, monkeypatch, when):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    with fixture.app.test_client() as client:
+        if when == "before_preview":
+            _enable_dry_run(fixture)
+        result = preview(client, fixture)
+        if when == "after_preview":
+            _enable_dry_run(fixture)
+        if when == "environment":
+            monkeypatch.setenv("ISH_DRY_RUN", "0")  # Presence enables the sorter's dry-run flag.
+        before = deepcopy(mailbox.folders)
+        fixture.imap_factory.reset_mock()
+        response = approve(client, fixture, result, [proposals(result)[1]])
+    assert response.status_code == 200 and response.json["items"][0]["reason"] == "dry_run_enabled"
+    fixture.imap_factory.assert_not_called()
+    assert mailbox.folders == before and not mailbox.native_moves
+
+
+def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    mailbox.after_move = lambda uid: _enable_dry_run(fixture)
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        selected = proposals(result)
+        response = approve(client, fixture, result, [selected[1], selected[2]])
+    assert [(item["status"], item["reason"]) for item in response.json["items"]] == [
+        ("applied", None), ("stale", "dry_run_enabled"),
+    ]
+    assert [uid for _, uid, _ in mailbox.native_moves] == [1]
+    assert 2 in mailbox.folders["INBOX"]
+
+
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("flags", "destination_flags_changed"),
+    ("missing", "destination_flags_unavailable"),
+    ("generation", "destination_flags_unavailable"),
+])
+def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, damage, reason):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    destination = "INBOX/Work/A"
+
+    def change_destination(uid):
+        if damage == "flags":
+            mailbox.folders[destination][3].flags.discard(b"\\Flagged")
+        elif damage == "missing":
+            mailbox.folders[destination].pop(3)
+        else:
+            mailbox.generations[destination] += 1
+
+    # Preserve the server's original COPYUID acknowledgment while the mailbox
+    # changes before the client's verification read.
+    client = fixture.clients["alice.example.test"]
+
+    def move_then_change(uids, folder):
+        tagged = mailbox.move(uids, folder)
+        change_destination(uids[0])
+        return tagged
+
+    client.move.side_effect = move_then_change
+    with fixture.app.test_client() as api:
+        result, duplicate = preview(api, fixture), preview(api, fixture)
+        ids = proposals(result)
+        response = approve(api, fixture, result, [ids[1], ids[2]])
+        item, remaining = response.json["items"]
+        assert (item["status"], item["reason"], item["destination_uid"]) == ("flags_unverified", reason, 3)
+        assert remaining["status"] == "not_attempted"
+        assert operation(api, fixture).json == response.json
+        assert approve(api, fixture, duplicate, [proposals(duplicate)[1]], "fresh-key").status_code == 409
+    assert [uid for _, uid, _ in mailbox.native_moves] == [1]
+
+
+def test_recent_flag_is_not_persistent(approval_fixture):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    mailbox.after_move = lambda uid: mailbox.folders["INBOX/Work/A"][3].flags.add(b"\\Recent")
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        response = approve(client, fixture, result, [proposals(result)[1]])
+    assert response.json["items"][0]["status"] == "applied"
+
+
+def test_crash_after_ack_preserves_destination_uid_without_resend(approval_fixture, monkeypatch):
+    from ish import move_apply
+
+    def crash(*args, **kwargs):
+        raise SystemExit("fixture crash after durable acknowledgment")
+
+    monkeypatch.setattr(move_apply, "_verify_destination_flags", crash)
+    fixture = approval_fixture
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        ids = [proposals(result)[1]]
+        with pytest.raises(SystemExit, match="durable acknowledgment"):
+            approve(client, fixture, result, ids)
+        recovered = operation(client, fixture).json
+        assert recovered["items"][0]["status"] == "flags_unverified"
+        assert recovered["items"][0]["destination_uid"] == 3
+        assert approve(client, fixture, result, ids).json == recovered
     assert len(fixture.mailboxes[0].native_moves) == 1
