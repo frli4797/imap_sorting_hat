@@ -1,0 +1,111 @@
+name: One-off CI Docker cache benchmark
+
+on:
+  push:
+    branches: [benchmark/ci-layer-cache-84b808c]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Record builder and runner context
+        run: |
+          uname -a
+          echo "Runner image: $ImageOS $ImageVersion"
+          nproc
+          docker version
+          docker buildx version
+          docker buildx inspect --bootstrap
+      - name: Measure cold and warm builds and verify OCI exports
+        env:
+          BASE: 622c6a39a51e59107167eab0f3ab52568c3ebc3b
+          PATCH: 84b808c
+        run: |
+          make_context() {
+            mkdir "$RUNNER_TEMP/$1"
+            git archive "$2" | tar -xf - -C "$RUNNER_TEMP/$1"
+          }
+          measure() {
+            local label=$1 context=$2
+            shift 2
+            local archive="$RUNNER_TEMP/$label.tar"
+            echo "::group::$label"
+            /usr/bin/time -f "$label elapsed=%e seconds" docker buildx build \
+              --platform linux/amd64,linux/arm64 --progress plain --provenance=false \
+              --output "type=oci,dest=$archive" "$@" "$RUNNER_TEMP/$context"
+            python3 - "$archive" <<'PY'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1]) as archive:
+              manifests = json.load(archive.extractfile("index.json"))["manifests"]
+              while len(manifests) == 1 and manifests[0]["mediaType"] == "application/vnd.oci.image.index.v1+json":
+                  digest = manifests[0]["digest"].replace(":", "/")
+                  manifests = json.load(archive.extractfile("blobs/" + digest))["manifests"]
+              platforms = {f"{m['platform']['os']}/{m['platform']['architecture']}": m["digest"] for m in manifests}
+              assert set(platforms) == {"linux/amd64", "linux/arm64"}, platforms
+              print(platforms)
+          PY
+            rm "$archive"
+            echo "::endgroup::"
+          }
+          make_context baseline "$BASE"
+          make_context patch "$PATCH"
+          measure baseline-cold baseline --no-cache
+          printf '\nCache benchmark README edit.\n' >> "$RUNNER_TEMP/baseline/README.md"
+          measure baseline-warm baseline
+          measure patch-cold patch --no-cache
+          printf '\nCache benchmark README edit.\n' >> "$RUNNER_TEMP/patch/README.md"
+          measure patch-warm patch
+          sed -i 's/joblib>=1.2,<2/joblib==1.4.2/' "$RUNNER_TEMP/patch/requirements.txt"
+          measure patch-dependency-change patch
+          sed -i 's/version = "0.2.0"/version = "0.2.1"/' "$RUNNER_TEMP/patch/pyproject.toml"
+          measure patch-version-change patch
+      - name: Smoke-test the exact patch on both architectures
+        env:
+          PATCH: 84b808c
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          git archive "$PATCH" | tar -xf - -C "$RUNNER_TEMP/smoke"
+          for arch in amd64 arm64; do
+            image="ish-ci-smoke:$arch"
+            docker buildx build --platform "linux/$arch" --provenance=false --load \
+              --tag "$image" "$RUNNER_TEMP/smoke"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$arch"
+            test "$(docker image inspect --format '{{json .Config.Cmd}}' "$image")" = '["python","-m","ish.app"]'
+            docker run --rm --network none "$image" python -m pip check
+            docker run --rm --network none "$image" ish accounts --help
+            docker run --rm --network none "$image" ish --help
+            docker run --rm --network none "$image" python -m ish.app --help
+            docker run --rm -i --network none "$image" python - <<'PY'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from ish.account_api import create_app
+          from ish.account_registry import AccountRegistry
+          import joblib
+
+          package = distribution("imap-sorting-hat")
+          assert package.version == "0.2.0"
+          assert joblib.__version__
+          with TemporaryDirectory() as directory:
+              registry_path = Path(directory) / "registry.sqlite"
+              registry = AccountRegistry(registry_path)
+              registry.initialize()
+              client = create_app(registry_path).test_client()
+              for path in ("/", "/assets/picker.css", "/assets/picker.js", "/assets/imap-settings.js"):
+                  response = client.get(path)
+                  assert response.status_code == 200 and response.data, path
+          print("Installed package and picker assets verified")
+          PY
+          done
