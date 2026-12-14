@@ -52,7 +52,7 @@ class ConfiguredFolder:
 
 def mailbox_name_key(name: str) -> str:
     """Compare the special INBOX name case-insensitively and preserve other names."""
-    return "INBOX" if name.upper() == "INBOX" else name
+    return "INBOX" if name.isascii() and name.upper() == "INBOX" else name
 
 
 def folder_from_list_response(response: tuple) -> ImapFolder:

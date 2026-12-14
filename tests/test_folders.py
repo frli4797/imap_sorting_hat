@@ -114,6 +114,8 @@ def test_resolve_folders_matches_only_the_special_inbox_name_case_insensitively(
     listed = [
         ImapFolder("InBoX", "/", ()),
         ImapFolder("InBoX/Receipts", "/", ()),
+        ImapFolder("ınbox", "/", ()),
+        ImapFolder("ınbox/Personal", "/", ()),
         ImapFolder("Work", "/", ()),
     ]
 
