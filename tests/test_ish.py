@@ -5,6 +5,7 @@ from unittest import mock
 import joblib
 import numpy as np
 import pytest
+import yaml
 
 import ish.app as ish_mod
 from ish.app import ISH
@@ -294,3 +295,50 @@ def test_run_stops_if_hierarchy_cannot_be_resolved(tmp_path, monkeypatch):
     monkeypatch.setattr(ish, "classify_messages", classify_mock)
     assert ish.run() == 1
     classify_mock.assert_not_called()
+
+
+
+def test_daemon_reconnects_on_the_next_poll_and_replaces_move_targets(tmp_path, monkeypatch, caplog):
+    """A failed poll clears allowed targets and a fresh LIST enables only the new leaf."""
+    from ish import imap
+
+    (tmp_path / "settings.yaml").write_text(yaml.safe_dump({
+        "host": "fixture.example.test", "username": "fake", "password": "fake",
+        "openai_api_key": "fake",
+        "source_folders": [{"name": "INBOX", "include_subfolders": True}],
+        "destination_folders": [{"name": "Archive", "include_subfolders": True}],
+    }))
+    monkeypatch.setenv("ISH_CONFIG_PATH", str(tmp_path))
+    initial = mock.Mock(**{"capabilities.return_value": [b"MOVE"]})
+    initial.list_folders.side_effect = [
+        [((), b"/", "INBOX"), ((), b"/", "INBOX/Old"), ((), b"/", "Archive/Old")],
+        imap.IMAPClientError("private-list-failure"),
+    ]
+    replacement = mock.Mock(**{
+        "capabilities.return_value": [b"MOVE"],
+        "list_folders.return_value": [
+            ((), b"/", "INBOX"), ((), b"/", "INBOX/New"), ((), b"/", "Archive/New"),
+        ],
+    })
+    factory = mock.Mock(side_effect=[initial, OSError("private-reconnect-failure"), replacement])
+    monkeypatch.setattr(imap.imapclient, "IMAPClient", factory)
+    monkeypatch.setattr(ish_mod, "OpenAI", mock.Mock())
+    sorter = ISH(daemon=True)
+    service = sorter._classification_service
+    targets = mock.Mock(wraps=service.set_move_targets)
+    monkeypatch.setattr(service, "set_move_targets", targets)
+    monkeypatch.setattr(service, "has_compatible_classifier", lambda: True)
+    classify = mock.Mock()
+    monkeypatch.setattr(sorter, "classify_messages", classify)
+
+    monkeypatch.setattr(sorter._exit_event, "wait", mock.Mock())
+    # Bound the polling loop even when the expected recovery never arrives.
+    monkeypatch.setattr(sorter._exit_event, "is_set", mock.Mock(side_effect=[False, False, False, True]))
+    assert sorter.run() == 0
+    assert targets.call_args_list == [mock.call(["Archive/Old"]), mock.call([]), mock.call(["Archive/New"])]
+    assert classify.call_args_list == [mock.call(["INBOX", "INBOX/Old"]), mock.call(["INBOX", "INBOX/New"])]
+    assert factory.call_count == 3
+    assert initial.list_folders.call_count == 2
+    initial.shutdown.assert_called_once()
+    replacement.list_folders.assert_called_once()
+    assert "private-" not in caplog.text

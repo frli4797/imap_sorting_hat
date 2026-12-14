@@ -25,6 +25,22 @@ Choose an image built from `8e497ac` or later for the full procedure.
 The simulation Compose file runs a sorter against a test mailbox and is
 unsuitable for this migration.
 
+
+### Review existing debug logs
+
+Older releases could write the full sorter YAML settings to debug logs.
+Restrict access to affected container logs, exports and log collectors.
+Treat any credentials in those logs as exposed. After upgrading, revoke or
+rotate the exposed IMAP password or app password, OpenAI key, and any other
+secrets present in the settings. Update the daemon YAML and any managed API
+credential that uses the rotated password. Follow your retention and
+incident-response procedures for the old logs and copies. Avoid pasting log
+contents into issues or support threads.
+
+Verbose logging can still report startup progress after the fix. Use the
+upgraded image for validation before re-enabling or widening access to
+debug logs.
+
 ## 1. Find the existing mounts and back up
 
 On the Docker host, replace `ish-live` with the existing container name.
@@ -210,6 +226,13 @@ docker compose run --rm --no-deps api ish accounts issue-token \
 ```
 
 Start the API and check its logs.
+
+With readable source mail, account preview supports 2–24 resolved leaf
+destinations and requires two usable examples in each. It allocates up to
+eight examples per destination within a total budget of 64. Verify the
+resolved hierarchy before cutover, especially with recursive selections.
+The preview fails if any class lacks examples or the leaf count exceeds
+the limit. These caps apply to previews only.
 
 ```sh
 docker compose config --quiet

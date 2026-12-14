@@ -18,6 +18,7 @@ import os
 import signal
 import sys
 from datetime import timedelta
+from imaplib import IMAP4
 from os.path import join
 from threading import Event
 from time import time
@@ -26,7 +27,8 @@ from pytimeparse.timeparse import timeparse
 
 import backoff
 import numpy as np
-from openai import APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
+from imapclient.exceptions import IMAPClientError
+from openai import APIError, APITimeoutError, BadRequestError, OpenAI, OpenAIError, RateLimitError
 from sklearn.ensemble import RandomForestClassifier
 
 from itertools import batched  # Python 3.12+
@@ -37,7 +39,7 @@ from .embedding_store import EmbeddingStore, embedding_profile_for_model
 from .folders import ResolvedFolders, resolve_folders
 from .imap import ImapHandler
 from .message import Message  # added
-from .settings import Settings
+from .settings import Settings, SettingsReadError
 from .db import SQLiteCache
 from .migrate_shelve_to_sql import migrate as migrate_legacy_cache
 from .message_repository import MessageRepository
@@ -45,7 +47,9 @@ from .training_manager import TrainingManager
 
 
 metrics.configure_logging()
-logging.getLogger("httpx").setLevel(logging.WARNING)
+# Keep application diagnostics separate from SDK request and protocol traces.
+for dependency in ("httpx", "httpcore", "openai", "imapclient", "imapclient.imaplib"):
+    logging.getLogger(dependency).setLevel(logging.WARNING)
 base_logger = logging.getLogger("ish")
 metrics.start_metrics_server_if_configured()
 
@@ -201,7 +205,7 @@ class ISH:
         try:
             migrate_legacy_cache(sqlite_path=self._db_file)
         except Exception:
-            self.logger.exception("Automatic legacy cache migration failed; starting with a fresh cache")
+            self.logger.error("Automatic legacy cache migration failed; starting with a fresh cache")
 
     def _legacy_cache_exists(self) -> bool:
         data_dir = self.__settings.data_directory
@@ -225,8 +229,8 @@ class ISH:
         # check if api key is valid
         try:
             self.__client = OpenAI(api_key=self.__settings.openai_api_key)
-        except APIError as e:
-            self.logger.error(e)
+        except OpenAIError:
+            self.logger.error("Could not initialize the OpenAI client.")
             return False
         return True
 
@@ -250,17 +254,11 @@ class ISH:
     def connect(self) -> bool:
         """Connect to imap and openai without user interaction"""
         if not self.__imap_conn.connect_imap():
-            self.logger.error(
-                "Failed to connect to imap server. Configure, or check your settings in %s",
-                self.__settings.settings_file,
-            )
+            self.logger.error("Failed to connect to IMAP. Check the login settings.")
             return False
 
         if not self.__connect_openai():
-            self.logger.error(
-                "Failed to connect to openai. Configure or check your settings in %s",
-                self.__settings.settings_file,
-            )
+            self.logger.error("Failed to initialize OpenAI. Check the embedding settings.")
             return False
 
         return True
@@ -269,6 +267,7 @@ class ISH:
         backoff.expo,
         (RateLimitError, TimeoutError, APIError, BadRequestError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds after %i tries",
             details["wait"],
@@ -291,9 +290,9 @@ class ISH:
             self.logger.debug("\tBatch %i/%i", index, len(batched_list))
             try:
                 e = self.__client.embeddings.create(input=batch, model=self.__settings.openai_model)
-            except (APITimeoutError, BadRequestError) as bre:
-                self.logger.error("Can't send request to openai %s", bre)
-                raise bre
+            except (APITimeoutError, BadRequestError):
+                self.logger.error("OpenAI embedding request failed.")
+                raise
             embeddings = [emb_obj.embedding for emb_obj in e.data]
             result.extend(embeddings)
         return result
@@ -347,20 +346,16 @@ class ISH:
         """Connect, train as needed, and classify using the selected mailbox mode."""
         settings = self.__settings
         if self.dry_run:
-            self.logger.info(
-                "Dry run enabled. Using read-only IMAP and data at %s",
-                self._data_directory,
-            )
+            self.logger.info("Dry run enabled. Using read-only IMAP and isolated simulation data.")
         # schedule training immediately when requested, otherwise wait one interval
         next_training = (
             time() if self.train else time() + TRAINING_INTERVAL_SEC
         )
 
-        for f in settings.source_folders:
-            self.logger.debug("Source folder: %s", f)
-
-        for f in settings.destination_folders:
-            self.logger.debug("Destination folder: %s", f)
+        self.logger.debug(
+            "Configured %d source and %d destination selections.",
+            len(settings.source_folders), len(settings.destination_folders),
+        )
 
         if not self.connect():
             return 1
@@ -394,8 +389,8 @@ class ISH:
         settings = self.__settings
         try:
             available_folders = self.__imap_conn.list_folder_metadata()
-        except Exception as exc:
-            self.logger.error("Folder discovery failed; skipping pass: %s", exc)
+        except Exception:
+            self.logger.error("Folder discovery failed; skipping pass.")
             return None
 
         if not available_folders:
@@ -471,9 +466,19 @@ def main(args: Dict[str, str]):
                 handler.setLevel(logging.DEBUG)
         ish_logger.propagate = False
 
-    ish = ISH(interactive=interactive, train=train, daemon=daemonize, dry_run=dry_run)
-    r = ish.run()
-    sys.exit(r)
+    try:
+        ish = ISH(interactive=interactive, train=train, daemon=daemonize, dry_run=dry_run)
+        result = ish.run()
+    except SettingsReadError as exc:
+        base_logger.error("%s", exc)
+        result = 1
+    except (IMAP4.error, IMAPClientError):
+        base_logger.error("An IMAP request failed.")
+        result = 1
+    except OpenAIError:
+        base_logger.error("An OpenAI request failed.")
+        result = 1
+    sys.exit(result)
 
 
 def sort_cli(argv=None):

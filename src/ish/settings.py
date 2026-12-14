@@ -40,6 +40,10 @@ def configured_dry_run(config: Mapping[str, object]) -> bool:
     return value
 
 
+class SettingsReadError(ValueError):
+    """Report a settings load failure without exposing YAML content."""
+
+
 class Settings(dict):
     """Settings for the application"""
 
@@ -110,11 +114,18 @@ class Settings(dict):
 
     @property
     def classification_probability_threshold(self) -> float:
-        return float(self["classification_probability_threshold"])
+        return self._classification_threshold("classification_probability_threshold")
 
     @property
     def classification_runner_up_gap_threshold(self) -> float:
-        return float(self["classification_runner_up_gap_threshold"])
+        return self._classification_threshold("classification_runner_up_gap_threshold")
+
+    def _classification_threshold(self, key: str) -> float:
+        """Convert a known threshold without exposing the supplied value on failure."""
+        try:
+            return float(self[key])
+        except (ValueError, TypeError, OverflowError):
+            raise SettingsReadError(f"{key} must be a number.") from None
 
     def __set_directories(self):
         if self["data_directory"] == "":
@@ -124,20 +135,25 @@ class Settings(dict):
             try:
                 os.makedirs(self["data_directory"], exist_ok=True)
             except IOError:
-                self.logger.error(
-                    "Could not create data directory %s", self["data_directory"]
-                )
+                self.logger.error("Could not create the configured data directory.")
                 # TODO: Pass specific error
 
     def __read(self):
-        with open(self.settings_file, encoding="utf-8") as f:
-            data = yaml.load(f, Loader=yaml.FullLoader)
-            self.update(data)
+        try:
+            with open(self.settings_file, encoding="utf-8") as f:
+                data = yaml.load(f, Loader=yaml.FullLoader)
+        except Exception:
+            # YAML constructors can also raise ordinary Python conversion errors
+            # that contain the scalar text.
+            raise SettingsReadError("Settings YAML could not be read. Check the configured file.") from None
+        if not isinstance(data, dict):
+            raise SettingsReadError("Settings YAML must contain a mapping.")
+        self.update(data)
 
     def __write(self):
         with open(self.settings_file, "w", encoding="utf-8") as f:
             yaml.dump(dict(self), f)
-            self.logger.info("Settings saved to %s", self.settings_file)
+            self.logger.info("Settings saved.")
 
     def __init__(self, debug=False):
         self.logger = logging.getLogger("ish").getChild(self.__class__.__name__)
@@ -157,13 +173,13 @@ class Settings(dict):
         self.config_directory = os.environ.get("ISH_CONFIG_PATH")
         if self.config_directory is None or self.config_directory == "":
             self.config_directory = os.path.join(self.get_user_directory(), ".ish")
-        self.logger.debug("Setting config dir to %s", self.config_directory)
-
         if exists(self.settings_file):
             self.__read()
+            self.logger.debug("Loaded settings YAML.")
+        else:
+            self.logger.debug("Settings YAML absent. Using defaults.")
         self._apply_env_overrides()
         self.__set_directories()
-        self.logger.debug("Settings\n%s", self)
 
     def _apply_env_overrides(self):
         """Apply shared threshold defaults and overrides to the existing settings mapping."""

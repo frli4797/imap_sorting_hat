@@ -3,6 +3,7 @@ import logging
 import re
 import string
 import time
+from contextlib import suppress
 from email.header import decode_header
 from imaplib import IMAP4
 
@@ -27,7 +28,7 @@ except ImportError:
 import backoff
 import bs4
 import imapclient
-from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientError
 
 from .folders import ImapFolder, folder_from_list_response
 from .settings import Settings
@@ -116,63 +117,88 @@ class ImapHandler:
     def get_connection(self):
         return self.__imap_conn
 
+    def connect_imap(self) -> bool:
+        """Connect and report final capability failures without provider text."""
+        if not self.__settings.imap_host or not self.__settings.username:
+            return False
+        self._discard_connection()
+        try:
+            return self._connect_imap_attempt()
+        except Exception:
+            self.logger.error("Could not read IMAP capabilities.")
+            return False
+
     @backoff.on_exception(
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
-            "Backing off %0.1f seconds on %i logging in to IMAP",
+            "Backing off %.1f seconds after IMAP capability attempt %i",
             details["wait"],
             details["tries"],
         ),
     )
-    def connect_imap(self) -> bool:
-        if not self.__settings.imap_host or not self.__settings.username:
-            return False
-
+    def _connect_imap_attempt(self) -> bool:
+        """Retry transient capability errors on a fresh authenticated connection."""
+        connection = None
         try:
-            self.__imap_conn = imapclient.IMAPClient(
-                self.__settings.imap_host, ssl=True
-            )
-            self.__imap_conn.login(self.__settings.username, self.__settings.password)
-        except LoginError as e:
-            self.logger.error("Could not login to %s", self.__settings.imap_host)
-            return False
-        except Exception as e:
-            self.logger.error(
-                "Unknow error logging in to imap server %s", self.__settings.imap_host
-            )
-            self.logger.error(e, exc_info=True)
-            return False
-        self.__capabilities = [x.decode() for x in self.__imap_conn.capabilities()]
-        self.logger.debug(self.__capabilities)
-
-        return True
+            try:
+                connection = imapclient.IMAPClient(self.__settings.imap_host, ssl=True)
+                connection.login(self.__settings.username, self.__settings.password)
+            except Exception:
+                self.logger.error("IMAP login failed.")
+                return False
+            self.__capabilities = [value.decode() for value in connection.capabilities()]
+            self.__imap_conn = connection
+            self.logger.debug("IMAP connection ready with %d capabilities.", len(self.__capabilities))
+            return True
+        finally:
+            if connection is not None and self.__imap_conn is not connection:
+                with suppress(Exception):
+                    connection.shutdown()
 
     def __del__(self):
         self.close()
 
     def __reconnect(self):
-        if self.__imap_conn is not None:
-            self.logger.warning("Error communicating with IMAP server. Reconnecting.")
-            self.connect_imap()
+        """Stop the operation when a replacement connection cannot be established."""
+        self.logger.warning("Error communicating with IMAP server. Reconnecting.")
+        if not self.connect_imap():
+            raise IMAPClientError("IMAP reconnection failed.")
+
+    def _discard_connection(self):
+        """Clear and shut down an unusable session without sending another command."""
+        connection, self.__imap_conn = self.__imap_conn, None
+        self.__capabilities = None
+        if connection is not None:
+            with suppress(Exception):
+                connection.shutdown()
+
+    def _active_connection(self):
+        """Require a session without silently reconnecting for a mail operation."""
+        if self.__imap_conn is None:
+            raise IMAPClientError("No active IMAP connection.")
+        return self.__imap_conn
 
     def close(self):
         if self.__imap_conn is not None:
             self.logger.debug("Cleaning up imap connection")
             try:
                 self.__imap_conn.logout()
-            except IMAP4.error as se:
+            except IMAP4.error:
                 self.logger.debug("Error logging out from imap.")
-            except Exception as e:
-                self.logger.debug("Other error %s", e)
+            except Exception:
+                self.logger.debug("Unexpected error closing the IMAP connection.")
             finally:
                 self.__imap_conn = None
+                self.__capabilities = None
 
     @backoff.on_exception(
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds on %i listing folders with IMAP",
             details["wait"],
@@ -180,35 +206,29 @@ class ImapHandler:
         ),
     )
     def list_folders(self) -> list[str]:
-        try:
-            return self.__list_folders()
-        except IMAPClientError as e:
-            self.logger.warning(
-                "Got exception on listing folders, will reconnect %s", e
-            )
-            self.__reconnect()
-            return self.__list_folders()
-
-    def __list_folders(self) -> list[str]:
-        """Return mailbox names only for callers that expect the legacy API."""
-        return [folder.name for folder in self.__list_folder_metadata()]
+        """Return mailbox names for callers that expect the legacy API."""
+        return [folder.name for folder in self.list_folder_metadata()]
 
     def list_folder_metadata(self) -> list[ImapFolder]:
-        """Return normalized folder metadata, reconnecting once on IMAP errors."""
+        """Refresh folder metadata, reestablishing a missing session on a new poll."""
+        if self.__imap_conn is None:
+            self.__reconnect()
         try:
             return self.__list_folder_metadata()
-        except IMAPClientError as e:
-            self.logger.warning(
-                "Got exception on listing folder metadata, will reconnect %s", e
-            )
+        except (OSError, IMAPClientError):
+            self.logger.warning("Could not list IMAP folder metadata. Reconnecting.")
             self.__reconnect()
-            return self.__list_folder_metadata()
+            try:
+                return self.__list_folder_metadata()
+            except (OSError, IMAPClientError):
+                self._discard_connection()
+                raise IMAPClientError("Could not list IMAP folder metadata.") from None
 
     def __list_folder_metadata(self) -> list[ImapFolder]:
-        """Fetch and normalize raw IMAP LIST responses from the active connection."""
+        """Fetch and normalize raw LIST responses from the active connection."""
         return [
             folder_from_list_response(response)
-            for response in self.__imap_conn.list_folders()
+            for response in self._active_connection().list_folders()
         ]
 
     def fetch(self, uids: list) -> dict:
@@ -221,10 +241,13 @@ class ImapHandler:
         Returns:
             dict: All fetched emails
         """
+        if not uids:
+            return {}
+        self._active_connection()
         try:
             return self.__fetch(uids)
-        except IMAPClientError as e:
-            self.logger.warning("Got exception on fetching, will reconnect %s", e)
+        except IMAPClientError:
+            self.logger.warning("Could not fetch IMAP messages. Reconnecting.")
             self.__reconnect()
             return self.__fetch(uids)
 
@@ -244,6 +267,7 @@ class ImapHandler:
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=4,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds after %i tries",
             details["wait"],
@@ -256,12 +280,13 @@ class ImapHandler:
         if self.__readonly:
             # The server still returns BODY[...] keys for BODY.PEEK[...] requests.
             fields = [field.replace(b"BODY[", b"BODY.PEEK[", 1) for field in fields]
-        return self.__imap_conn.fetch(uid_batch, fields)
+        return self._active_connection().fetch(uid_batch, fields)
 
     @backoff.on_exception(
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=5,
+        logger=None,
         on_backoff=lambda details: base_logger.warning(
             "Backing off %0.1f seconds on %i searching IMAP",
             details["wait"],
@@ -278,24 +303,25 @@ class ImapHandler:
         Returns:
             list: list of uids
         """
+        connection = self._active_connection()
         try:
-            return self.__search(folder, search_args)
-        except IMAPClientError as e:
-            self.logger.warning("Got exception on searching, will reconnect %s", e)
+            return self.__search(connection, folder, search_args)
+        except IMAPClientError:
+            self.logger.warning("Could not search the IMAP folder. Reconnecting.")
             self.__reconnect()
-            return self.__search(folder, search_args)
+            return self.__search(self._active_connection(), folder, search_args)
 
-    def __search(self, folder: str, search_args=None) -> list[int]:
+    def __search(self, connection, folder: str, search_args=None) -> list[int]:
         if search_args is None:
             search_args = ["ALL"]
-        self.__imap_conn.select_folder(folder, self.__readonly)
-        results = self.__imap_conn.search(search_args)
-        return results
+        connection.select_folder(folder, self.__readonly)
+        return connection.search(search_args)
 
     @backoff.on_exception(
         backoff.expo,
         (IOError, IMAP4.error, IMAPClientError),
         max_tries=2,
+        logger=None,
     )
     def move(
         self,
@@ -331,22 +357,23 @@ class ImapHandler:
         uids = list(uids)
         if not uids:
             return 0
-        self.__imap_conn.select_folder(folder, self.__readonly)
+        connection = self._active_connection()
+        connection.select_folder(folder, self.__readonly)
         if flag_messages:
-            self.__imap_conn.add_flags(uids, [imapclient.FLAGGED])
+            connection.add_flags(uids, [imapclient.FLAGGED])
         if flag_unseen:
             # For some reason it seems like adding a flag also put a message as "SEEN"
             # thus we need to make it "UNSEEN" again
-            self.__imap_conn.remove_flags(uids, [imapclient.SEEN])
+            connection.remove_flags(uids, [imapclient.SEEN])
 
         # Move in imap is a combination of operations. Copy, delete and expunge.
         # Unless the move capability exists.
         if self.has_move:
-            self.__imap_conn.move(uids, dest_folder)
+            connection.move(uids, dest_folder)
         else:
-            self.__imap_conn.copy(uids, dest_folder)
-            self.__imap_conn.add_flags(uids, [imapclient.DELETED], silent=True)
-            self.__imap_conn.uid_expunge(uids)
+            connection.copy(uids, dest_folder)
+            connection.add_flags(uids, [imapclient.DELETED], silent=True)
+            connection.uid_expunge(uids)
         self.logger.info("Moved from %s to %s: %i", folder, dest_folder, len(uids))
         return len(uids)
 

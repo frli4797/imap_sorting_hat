@@ -3,6 +3,8 @@ from unittest import mock
 
 import pytest
 from email.message import EmailMessage
+from imaplib import IMAP4
+from types import SimpleNamespace
 
 from ish import imap as imap_mod
 from ish.imap import (
@@ -122,8 +124,10 @@ def test_move_falls_back_to_copy_when_move_not_supported():
     assert res == len(uids)
 
 
-def test_list_folders_reconnects_on_imap_client_error():
+def test_list_folders_reconnects_on_imap_client_error(monkeypatch):
     handler, conn = make_handler_with_mock_conn()
+    conn.capabilities.return_value = [b"IMAP4rev1"]
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", mock.Mock(return_value=conn))
     # First call raises error, second succeeds
     conn.list_folders.side_effect = [
         imap_mod.IMAPClientError("Connection lost"),
@@ -148,8 +152,10 @@ def test_list_folder_metadata_returns_hierarchy_metadata():
     assert folders[1].flags == ("noselect",)
 
 
-def test_search_reconnects_on_imap_client_error():
+def test_search_reconnects_on_imap_client_error(monkeypatch):
     handler, conn = make_handler_with_mock_conn()
+    conn.capabilities.return_value = [b"IMAP4rev1"]
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", mock.Mock(return_value=conn))
     conn.search.side_effect = [
         imap_mod.IMAPClientError("Connection timeout"),
         [1, 2, 3],
@@ -159,8 +165,10 @@ def test_search_reconnects_on_imap_client_error():
     assert conn.select_folder.call_count == 2
 
 
-def test_fetch_reconnects_on_imap_client_error():
+def test_fetch_reconnects_on_imap_client_error(monkeypatch):
     handler, conn = make_handler_with_mock_conn()
+    conn.capabilities.return_value = [b"IMAP4rev1"]
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", mock.Mock(return_value=conn))
     conn.fetch.side_effect = [
         imap_mod.IMAPClientError("Connection reset"),
         {1: {b"BODY[HEADER.FIELDS (SUBJECT FROM TO CC BCC)]": b"Subject: Test\r\n"}},
@@ -196,3 +204,93 @@ def test_close_handles_connection_already_closed():
     handler._ImapHandler__imap_conn = conn
     handler.close()
     assert handler._ImapHandler__imap_conn is None
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_capability_failures_retry_and_report_safely(monkeypatch, caplog, recovers):
+    """Retry transient CAPABILITY errors and close failed connections."""
+    secret = "synthetic-secret-in-capability-reply"
+    conn = mock.Mock()
+    conn.capabilities.side_effect = [IMAP4.abort(secret), [b"MOVE"]] if recovers else IMAP4.abort(secret)
+    factory = mock.Mock(return_value=conn)
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    monkeypatch.setattr(imap_mod.time, "sleep", mock.Mock())
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    try:
+        assert handler.connect_imap() is recovers
+        assert factory.call_count == conn.capabilities.call_count == (2 if recovers else 5)
+        assert conn.shutdown.call_count == (1 if recovers else 5)
+        assert handler.has_move is recovers
+        assert ("Could not read IMAP capabilities" in caplog.text) is not recovers
+        assert secret not in caplog.text
+    finally:
+        handler.close()
+
+
+def test_failed_folder_reconnect_recovers_on_a_later_poll(monkeypatch, caplog):
+    """Stop using the failed session and fetch the hierarchy from a new one."""
+    initial = mock.Mock(**{"capabilities.return_value": [b"MOVE"]})
+    replacement = mock.Mock(**{
+        "capabilities.return_value": [b"MOVE"],
+        "list_folders.return_value": [((), b"/", "INBOX"), ((), b"/", "Archive/New")],
+    })
+    initial.list_folders.side_effect = imap_mod.IMAPClientError("private-list-error")
+    factory = mock.Mock(side_effect=[initial, OSError("private-login-error"), replacement])
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    try:
+        assert handler.connect_imap()
+        with pytest.raises(imap_mod.IMAPClientError, match="IMAP reconnection failed"):
+            handler.list_folder_metadata()
+        assert handler.get_connection() is None
+        assert not handler.has_move
+        assert factory.call_count == 2
+
+        assert [folder.name for folder in handler.list_folder_metadata()] == ["INBOX", "Archive/New"]
+        assert factory.call_count == 3
+        assert handler.get_connection() is replacement
+        initial.list_folders.assert_called_once()
+        replacement.list_folders.assert_called_once()
+        initial.shutdown.assert_called_once()
+        assert "private-" not in caplog.text
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize(("method", "args"), [
+    ("fetch", ([1],)), ("search", ("INBOX",)), ("move", ("INBOX", [1], "Archive")),
+])
+def test_mail_operations_fail_safely_without_an_active_session(monkeypatch, method, args):
+    factory = mock.Mock()
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    monkeypatch.setattr(imap_mod.time, "sleep", mock.Mock())
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    with pytest.raises(imap_mod.IMAPClientError, match="No active IMAP connection"):
+        getattr(handler, method)(*args)
+    factory.assert_not_called()
+
+
+
+def test_failed_replacement_list_is_discarded_before_next_poll(monkeypatch, caplog):
+    """If the replacement also fails LIST, the next poll must open a new session."""
+    failed = [mock.Mock(**{"capabilities.return_value": [b"MOVE"],
+                           "list_folders.side_effect": OSError("private-list-error")})
+              for _ in range(2)]
+    healthy = mock.Mock(**{"capabilities.return_value": [b"MOVE"],
+                           "list_folders.return_value": [((), b"/", "Archive/New")]})
+    factory = mock.Mock(side_effect=[*failed, healthy])
+    monkeypatch.setattr(imap_mod.imapclient, "IMAPClient", factory)
+    handler = ImapHandler(SimpleNamespace(imap_host="fixture.example.test", username="fake", password="fake"))
+    try:
+        assert handler.connect_imap()
+        with pytest.raises(imap_mod.IMAPClientError, match="Could not list IMAP folder metadata"):
+            handler.list_folder_metadata()
+        assert handler.get_connection() is None and not handler.has_move
+        assert [folder.name for folder in handler.list_folder_metadata()] == ["Archive/New"]
+        assert factory.call_count == 3
+        for connection in failed:
+            connection.list_folders.assert_called_once()
+            connection.shutdown.assert_called_once()
+        assert "private-list-error" not in caplog.text
+    finally:
+        handler.close()

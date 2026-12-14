@@ -474,6 +474,18 @@ def test_cli_preview_over_http(preview_fixture, preview_url):
     assert data["counts"]["proposed"] == data["counts"]["skipped"] == 1
     assert fixture.mailboxes[0].folders == snapshot
 
+    from ish.preview_runner import ERRORS, MAX_DESTINATIONS
+
+    folders = fixture.mailboxes[0].folders
+    added = {f"INBOX/Work/Extra {i}": {} for i in range(MAX_DESTINATIONS - 1)}
+    folders.update(added)
+    over_limit = run(fixture.accounts[0].id)
+    assert over_limit.returncode == 1
+    assert over_limit.stderr.strip() == ERRORS["destination_limit_exceeded"][1]
+    for folder in added:
+        del folders[folder]
+
+
     for item in fixture.mailboxes[0].folders["INBOX"].values():
         item.flags.add(b"\\Seen")
     empty = run(fixture.accounts[0].id)
@@ -503,6 +515,7 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
     waiting = Event()
     release = Event()
     completed = Event()
+    from ish.preview_runner import ERRORS, MAX_DESTINATIONS
     from ish.sorting_preview import preview_account
 
     def slow_preview(registry, owner, account):
@@ -565,7 +578,79 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
                     folders["INBOX"] = folders.pop("Renamed")
                 for uid, flags in original_flags.items():
                     folders["INBOX"][uid].flags = flags
+            added = {f"INBOX/Work/Extra {i}": {} for i in range(MAX_DESTINATIONS - 1)}
+            folders.update(added)
+            try:
+                preview.click()
+                expect(status).to_have_text(ERRORS["destination_limit_exceeded"][1])
+            finally:
+                for folder in added:
+                    del folders[folder]
             browser.close()
     finally:
         release.set()
     assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots
+
+
+@pytest.mark.parametrize(("destination_count", "sample_budget"), [(8, 64), (9, 63), (24, 48), (25, None)])
+def test_preview_trains_every_destination_within_budget(preview_fixture, monkeypatch, destination_count, sample_budget):
+    """The last class is scored and selectable without writes across both mailboxes."""
+    from ish import sorting_preview
+
+    fixture = preview_fixture
+    mailbox, other = fixture.mailboxes
+    destinations = [f"INBOX/Work/{index:02d}" for index in range(destination_count)]
+    mailbox.folders = {"INBOX": {1: message(f"Class {destination_count - 1}", [b"\\Flagged"])}}
+    for index, folder in enumerate(destinations):
+        mailbox.folders[folder] = {uid: message(f"Class {index}") for uid in range(1, 11)}
+    initial, other_initial = deepcopy(mailbox.folders), deepcopy(other.folders)
+
+    def fake_embeddings(*, input, model, timeout):
+        assert len(input) <= 16
+        assert 0 < timeout <= sorting_preview.DEADLINE_SECONDS
+        return SimpleNamespace(data=[
+            SimpleNamespace(index=i, embedding=[float(text.split("Subject: Class ")[1].splitlines()[0])] * 12)
+            for i, text in enumerate(input)
+        ])
+
+    fixture.embeddings.side_effect = fake_embeddings
+    fit = Mock(wraps=sorting_preview.fit_classifier)
+    monkeypatch.setattr(sorting_preview, "fit_classifier", fit)
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.4")
+    monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.1")
+    with fixture.app.test_client() as client:
+        response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+    if sample_budget is None:
+        assert response.status_code == 422 and response.json["code"] == "destination_limit_exceeded"
+        fixture.embeddings.assert_not_called()
+        fit.assert_not_called()
+        assert {folder for folder, _, _ in mailbox.fetches} == {"INBOX"}
+    else:
+        assert response.status_code == 200, response.json
+        assert response.json["counts"] == {"examined": 1, "proposed": 1, "skipped": 0, "training": sample_budget}
+        decision, = response.json["decisions"]
+        assert decision["destination"] == destinations[-1] and decision["proposal_id"]
+        assert set(fit.call_args.args[1]) == set(destinations)
+        assert response.json["limit_reached"]
+    assert mailbox.folders == initial and other.folders == other_initial
+    assert all(readonly for _, readonly in mailbox.selections)
+    assert all(field.startswith(b"BODY.PEEK[") for _, _, fields in mailbox.fetches for field in fields)
+    assert other.selections == []
+    imap = fixture.clients["alice.example.test"]
+    writes = {"move", "copy", "set_flags", "add_flags", "remove_flags", "expunge"}
+    assert writes.isdisjoint(entry[0] for entry in imap.mock_calls)
+
+
+def test_preview_rejects_sparse_ninth_destination_instead_of_dropping_it(preview_fixture):
+    fixture = preview_fixture
+    mailbox = fixture.mailboxes[0]
+    for index in range(7):
+        mailbox.folders[f"INBOX/Work/Z{index}"] = {1: message("Invoice"), 2: message("Invoice")}
+    mailbox.folders["INBOX/Work/Z6"].pop(2)
+    initial = deepcopy(mailbox.folders)
+    with fixture.app.test_client() as client:
+        response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+    assert response.status_code == 422 and response.json["code"] == "training_unavailable"
+    assert "INBOX/Work/Z6" in {folder for folder, _, _ in mailbox.fetches}
+    fixture.embeddings.assert_not_called()
+    assert mailbox.folders == initial
