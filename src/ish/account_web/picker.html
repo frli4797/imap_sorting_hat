@@ -23,6 +23,20 @@
         <dt>Display name</dt><dd id="display-name"></dd>
         <dt>Account ID</dt><dd id="account-id"></dd>
       </dl>
+      <section id="preview" hidden>
+        <h2>Sorting preview</h2>
+        <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
+        <button id="preview-button" type="button">Preview sorting</button>
+        <p id="preview-status" role="status"></p>
+        <div class="table-scroll">
+          <table id="preview-results" aria-label="Sorting decisions" hidden>
+            <thead>
+              <tr><th>Source</th><th>UIDVALIDITY</th><th>UID</th><th>Decision</th><th>Confidence</th><th>Reason</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
       <button id="sign-out" type="button">Sign out</button>
     </section>
   </main>

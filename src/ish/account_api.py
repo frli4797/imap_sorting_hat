@@ -1,17 +1,22 @@
 """Account discovery API and browser session endpoints."""
 
 import os
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
 from flask import Flask, request
 
 from .account_registry import SESSION_SECONDS, AccountRegistry
+from .preview_runner import ERRORS, PreviewError, run_preview
 
 COOKIE_NAME = "ish_account_session"
 
 
-def create_app(registry_path: str | Path | None = None, *, secure_cookie: bool = True) -> Flask:
+def create_app(
+    registry_path: str | Path | None = None, *, secure_cookie: bool = True,
+    preview_runner: Callable[[Path], dict] = run_preview,
+) -> Flask:
     """Build the account-only WSGI app without constructing sorter services."""
     registry = AccountRegistry(registry_path or os.environ["ISH_ACCOUNT_REGISTRY"])
     registry.check_schema()
@@ -98,5 +103,23 @@ def create_app(registry_path: str | Path | None = None, *, secure_cookie: bool =
         if account is None:
             return {"error": "Account not found"}, 404
         return asdict(account)
+
+    @app.post("/v1/accounts/<account_id>/sorting-preview")
+    def sorting_preview(account_id):
+        """Authorize before running a bounded read-only preview for this account."""
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        config_path = registry.get_preview_config(owner, account_id)
+        if config_path is None:
+            return {"error": "Account not found"}, 404
+        if not request.is_json:
+            return {"error": "Content-Type must be application/json"}, 415
+        try:
+            result = preview_runner(config_path)
+        except PreviewError as exc:
+            status, message = ERRORS[exc.code]
+            return {"error": message, "code": exc.code}, status
+        return {"account_id": account_id, **result}
 
     return app

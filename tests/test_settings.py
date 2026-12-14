@@ -54,10 +54,14 @@ def test_classification_threshold_env_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.8")
     monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.22")
 
-    s = make_settings(tmp_path, monkeypatch)
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text("classification_probability_threshold: 0.6\n"
+                   "classification_runner_up_gap_threshold: 0.1\n")
+    monkeypatch.setenv("ISH_CONFIG_PATH", str(tmp_path))
+    settings = Settings()
 
-    assert s.classification_probability_threshold == 0.8
-    assert s.classification_runner_up_gap_threshold == 0.22
+    assert settings.classification_probability_threshold == 0.8
+    assert settings.classification_runner_up_gap_threshold == 0.22
 
 
 def test_dry_run_requires_a_yaml_boolean(tmp_path, monkeypatch):
@@ -66,3 +70,16 @@ def test_dry_run_requires_a_yaml_boolean(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="dry_run must be a YAML boolean"):
         _ = Settings().dry_run
+
+
+def test_non_numeric_threshold_override_keeps_yaml_value(tmp_path, monkeypatch):
+    (tmp_path / "settings.yaml").write_text(
+        "classification_probability_threshold: 0.7\n"
+        "classification_runner_up_gap_threshold: 0.3\n"
+    )
+    monkeypatch.setenv("ISH_CONFIG_PATH", str(tmp_path))
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "invalid")
+    monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "")
+    settings = Settings()
+    assert settings.classification_probability_threshold == 0.7
+    assert settings.classification_runner_up_gap_threshold == 0.3

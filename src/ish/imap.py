@@ -351,35 +351,33 @@ class ImapHandler:
         return len(uids)
 
     def parse_mesg(self, p_mesg: dict) -> Message:
-        """Parse a raw message into a string
+        """Parse raw IMAP message parts into a message."""
+        return parse_message(p_mesg)
 
-        Args:
-            mesg (dict): the message
 
-        Returns:
-            dict: the message as a string
-        """
-        # Some IMAP dialects respond with the keys containing double quotes and some not.
-        # Let's strip the quotes
-        mesg = {k.replace(b'"', b""): v for k, v in p_mesg.items()}
+def parse_message(parts: dict) -> Message:
+    """Parse raw IMAP message parts without opening a mailbox."""
+    # Some IMAP dialects respond with the keys containing double quotes and some not.
+    # Let's strip the quotes
+    mesg = {k.replace(b'"', b""): v for k, v in parts.items()}
 
-        raw_header = mesg.get(HEADER_KEY)
-        raw_body = mesg.get(BODY_KEY)
+    raw_header = mesg.get(HEADER_KEY)
+    raw_body = mesg.get(BODY_KEY)
 
-        payload = email.message_from_bytes(raw_body or b"")
-        body_text = mesg_to_text(payload) if raw_body is not None else ""
+    payload = email.message_from_bytes(raw_body or b"")
+    body_text = mesg_to_text(payload) if raw_body is not None else ""
 
-        to_addr = get_header(raw_header, "TO") if raw_header is not None else ""
-        to_addr += get_header(raw_header, "CC") if raw_header is not None else ""
-        from_addr = get_header(raw_header, "FROM") if raw_header is not None else ""
-        subject = get_header(raw_header, "SUBJECT").removeprefix("**SPAM**").strip() if raw_header is not None else ""
+    to_addr = get_header(raw_header, "TO") if raw_header is not None else ""
+    to_addr += get_header(raw_header, "CC") if raw_header is not None else ""
+    from_addr = get_header(raw_header, "FROM") if raw_header is not None else ""
+    subject = get_header(raw_header, "SUBJECT").removeprefix("**SPAM**").strip() if raw_header is not None else ""
 
-        mesg_dict = Message(
-            uid=None,
-            from_addr=from_addr,
-            to_addr=to_addr,
-            subject=subject,
-            body=f"Subject: {subject}. {body_text}",
-        )
+    mesg_dict = Message(
+        uid=None,
+        from_addr=from_addr,
+        to_addr=to_addr,
+        subject=subject,
+        body=f"Subject: {subject}. {body_text}",
+    )
 
-        return mesg_dict
+    return mesg_dict
