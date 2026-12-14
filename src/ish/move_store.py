@@ -1,0 +1,351 @@
+"""Owner-scoped preview metadata, idempotent operations, and durable send claims."""
+
+import json
+import re
+import sqlite3
+import time
+from uuid import uuid4
+
+from .folders import mailbox_name_key
+
+PREVIEW_SECONDS = 10 * 60
+EXPIRED_PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
+APPLY_SECONDS = 30
+MAX_SELECTION = 40
+KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+class MoveRequestError(Exception):
+    """Report a safe approval error without exposing mailbox or owner data."""
+
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def migrate_move_registry(db):
+    """Upgrade an account registry in its existing write transaction."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 1:
+        return
+    if version != 0:
+        raise ValueError("This account registry uses an unsupported schema version.")
+    statements = [
+        """CREATE TABLE sorting_previews (
+            id TEXT PRIMARY KEY NOT NULL,
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            owner_id TEXT NOT NULL REFERENCES owners(id),
+            binding TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        )""",
+        """CREATE TABLE sorting_proposals (
+            id TEXT PRIMARY KEY NOT NULL,
+            preview_id TEXT NOT NULL REFERENCES sorting_previews(id) ON DELETE CASCADE,
+            source_folder TEXT NOT NULL,
+            uidvalidity INTEGER NOT NULL,
+            uid INTEGER NOT NULL,
+            destination TEXT NOT NULL,
+            destination_uidvalidity INTEGER NOT NULL
+        )""",
+        """CREATE TABLE sorting_operations (
+            id TEXT PRIMARY KEY NOT NULL,
+            preview_id TEXT NOT NULL REFERENCES sorting_previews(id),
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            binding TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            selection TEXT NOT NULL,
+            lease_until INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            UNIQUE(account_id, request_key)
+        )""",
+        """CREATE TABLE sorting_items (
+            operation_id TEXT NOT NULL REFERENCES sorting_operations(id),
+            proposal_id TEXT NOT NULL REFERENCES sorting_proposals(id),
+            position INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            reason TEXT,
+            destination_uid INTEGER,
+            PRIMARY KEY(operation_id, proposal_id)
+        )""",
+        """CREATE TABLE sorting_dispatches (
+            binding TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            uidvalidity INTEGER NOT NULL,
+            uid INTEGER NOT NULL,
+            operation_id TEXT NOT NULL REFERENCES sorting_operations(id),
+            PRIMARY KEY(binding, source_key, uidvalidity, uid)
+        )""",
+        "CREATE INDEX sorting_proposals_by_preview ON sorting_proposals(preview_id)",
+        "CREATE INDEX sorting_operations_by_preview ON sorting_operations(preview_id)",
+        """CREATE UNIQUE INDEX sorting_active_account ON sorting_operations(account_id)
+            WHERE status = 'running'""",
+        """CREATE UNIQUE INDEX sorting_active_mailbox ON sorting_operations(binding)
+            WHERE status = 'running'""",
+        "PRAGMA user_version = 1",
+    ]
+    for statement in statements:
+        db.execute(statement)
+
+
+def _missing():
+    """Give unknown and foreign resources the same response."""
+    return MoveRequestError(404, "not_found", "Preview or operation not found.")
+
+
+class MoveStore:
+    """Persist approval state in a private account registry without loading mail."""
+
+    def __init__(self, registry):
+        self.registry = registry
+
+    def publish(self, owner, account, result):
+        """Attach expiring preview and opaque proposal IDs to a read-only result."""
+        binding = result.pop("_mailbox_binding")
+        generations = result.pop("_destination_generations")
+        preview_id = str(uuid4())
+        now = int(time.time())
+        expiry = now + PREVIEW_SECONDS
+        rows = []
+        for decision in result["decisions"]:
+            destination = decision["destination"]
+            if destination is None:
+                continue
+            proposal_id = str(uuid4())
+            decision["proposal_id"] = proposal_id
+            rows.append((
+                proposal_id, preview_id, decision["source_folder"], decision["uidvalidity"],
+                decision["uid"], destination, generations[destination],
+            ))
+        with self.registry._connect() as db:
+            db.execute(
+                """DELETE FROM sorting_previews WHERE expires_at <= ? AND NOT EXISTS (
+                     SELECT 1 FROM sorting_operations WHERE preview_id = sorting_previews.id
+                   )""",
+                (now - EXPIRED_PREVIEW_RETENTION_SECONDS,),
+            )
+            db.execute("INSERT INTO sorting_previews VALUES (?, ?, ?, ?, ?)",
+                       (preview_id, account, owner, binding, expiry))
+            db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        return {**result, "preview_id": preview_id, "expires_at": expiry}
+
+    @staticmethod
+    def _preview(db, owner, account, preview_id):
+        """Look up a currently approvable preview by both account and owner."""
+        row = db.execute(
+            "SELECT binding, expires_at FROM sorting_previews WHERE id = ? AND account_id = ? AND owner_id = ?",
+            (preview_id, account, owner),
+        ).fetchone()
+        if row is None:
+            raise _missing()
+        if row[1] <= int(time.time()):
+            raise MoveRequestError(410, "preview_expired", "This preview expired. Run a new preview.")
+        return row
+
+    def get_preview(self, owner, account, preview_id):
+        """Return approval metadata for confirmation on either client."""
+        with self.registry._connect() as db:
+            _, expiry = self._preview(db, owner, account, preview_id)
+            proposals = db.execute(
+                """SELECT id, source_folder, uidvalidity, uid, destination, destination_uidvalidity
+                   FROM sorting_proposals WHERE preview_id = ? ORDER BY source_folder, uid DESC""",
+                (preview_id,),
+            ).fetchall()
+        return {
+            "preview_id": preview_id, "account_id": account, "expires_at": expiry,
+            "proposals": [_proposal(row) for row in proposals],
+        }
+
+    def start(self, owner, account, preview_id, selection, key):
+        """Validate all IDs and reserve a new operation, or return an existing one."""
+        canonical = json.dumps(sorted(selection), separators=(",", ":"))
+        now = int(time.time())
+        with self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_expired(db, now)
+            existing = db.execute(
+                """SELECT o.id, o.preview_id, o.selection FROM sorting_operations o
+                   JOIN sorting_previews p ON p.id = o.preview_id
+                   WHERE o.account_id = ? AND p.owner_id = ? AND o.request_key = ?""",
+                (account, owner, key),
+            ).fetchone()
+            if existing:
+                if existing[1:] != (preview_id, canonical):
+                    raise MoveRequestError(409, "key_conflict", "This key already refers to a different selection.")
+                return existing[0], False
+
+            binding, _ = self._preview(db, owner, account, preview_id)
+            selected = {
+                row[0]: row[1:] for row in db.execute(
+                    "SELECT id, source_folder, uidvalidity, uid FROM sorting_proposals WHERE preview_id = ?",
+                    (preview_id,),
+                )
+            }
+            if any(proposal_id not in selected for proposal_id in selection):
+                raise MoveRequestError(422, "invalid_selection", "Select proposals from this preview only.")
+            identities = {
+                (mailbox_name_key(folder), validity, uid)
+                for folder, validity, uid in (selected[proposal_id] for proposal_id in selection)
+            }
+            if len(identities) != len(selection):
+                raise MoveRequestError(422, "invalid_selection", "Select each message only once.")
+
+            active = db.execute(
+                "SELECT 1 FROM sorting_operations WHERE status = 'running' AND (account_id = ? OR binding = ?)",
+                (account, binding),
+            ).fetchone()
+            if active:
+                raise MoveRequestError(409, "operation_busy", "A move operation is already in progress.")
+            for proposal_id in selection:
+                folder, validity, uid = selected[proposal_id]
+                if self._dispatched(db, binding, folder, validity, uid):
+                    raise MoveRequestError(409, "already_dispatched", "A selected message already has a move attempt.")
+
+            operation = str(uuid4())
+            db.execute(
+                "INSERT INTO sorting_operations VALUES (?, ?, ?, ?, ?, ?, ?, 'running')",
+                (operation, preview_id, account, binding, key, canonical, now + APPLY_SECONDS + 5),
+            )
+            db.executemany(
+                "INSERT INTO sorting_items VALUES (?, ?, ?, 'pending', NULL, NULL)",
+                [(operation, proposal_id, position) for position, proposal_id in enumerate(selection)],
+            )
+        return operation, True
+
+    @staticmethod
+    def _dispatched(db, binding, folder, validity, uid):
+        """Find attempts across previews of the same authenticated mailbox."""
+        return db.execute(
+            """SELECT 1 FROM sorting_dispatches
+               WHERE binding = ? AND source_key = ? AND uidvalidity = ? AND uid = ?""",
+            (binding, mailbox_name_key(folder), validity, uid),
+        ).fetchone()
+
+    @staticmethod
+    def _recover_expired(db, now):
+        """Finalize abandoned leases before authorizing a competing operation."""
+        for (operation,) in db.execute(
+            "SELECT id FROM sorting_operations WHERE status = 'running' AND lease_until <= ?", (now,),
+        ).fetchall():
+            MoveStore._finish(db, operation)
+
+    def get_operation(self, owner, account, key):
+        """Return an owner-scoped record and resolve expired worker leases."""
+        with self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT o.id, o.preview_id, o.status, o.lease_until FROM sorting_operations o
+                   JOIN sorting_previews p ON p.id = o.preview_id
+                   WHERE o.account_id = ? AND p.owner_id = ? AND o.request_key = ?""",
+                (account, owner, key),
+            ).fetchone()
+            if row is None:
+                raise _missing()
+            operation, preview_id, status, lease_until = row
+            if status == "running" and lease_until <= int(time.time()):
+                self._finish(db, operation)
+                status = "complete"
+            items = self._items(db, operation)
+        return {
+            "operation_id": key, "account_id": account, "preview_id": preview_id,
+            "status": status, "items": items,
+        }
+
+    def load_for_execution(self, operation):
+        """Read a newly started worker's owner, binding, and ordered item metadata."""
+        with self.registry._connect() as db:
+            row = db.execute(
+                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at
+                   FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
+                   WHERE o.id = ? AND o.status = 'running'""",
+                (operation,),
+            ).fetchone()
+            if row is None:
+                return None
+            return (*row, self._items(db, operation))
+
+    @staticmethod
+    def _items(db, op):
+        """Read the selected items in the original confirmation order."""
+        rows = db.execute(
+            """SELECT p.id, p.source_folder, p.uidvalidity, p.uid, p.destination, p.destination_uidvalidity,
+                      i.status, i.reason, i.destination_uid
+               FROM sorting_items i JOIN sorting_proposals p ON p.id = i.proposal_id
+               WHERE i.operation_id = ? ORDER BY i.position""",
+            (op,),
+        ).fetchall()
+        return [
+            {**_proposal(row[:6]), "status": row[6], "reason": row[7], "destination_uid": row[8]}
+            for row in rows
+        ]
+
+    def claim(self, operation, item):
+        """Durably mark one UID as dispatched before issuing the native command."""
+        with self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT o.binding, o.lease_until, p.expires_at
+                   FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
+                   JOIN sorting_items i ON i.operation_id = o.id
+                   WHERE o.id = ? AND o.status = 'running' AND i.proposal_id = ? AND i.status = 'pending'""",
+                (operation, item["proposal_id"]),
+            ).fetchone()
+            if row is None or min(row[1:]) <= int(time.time()):
+                return False
+            try:
+                db.execute(
+                    "INSERT INTO sorting_dispatches VALUES (?, ?, ?, ?, ?)",
+                    (row[0], mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            db.execute(
+                "UPDATE sorting_items SET status = 'sending' WHERE operation_id = ? AND proposal_id = ?",
+                (operation, item["proposal_id"]),
+            )
+        return True
+
+    def record(self, operation, item, status, reason=None, destination_uid=None):
+        """Record one definitive rejection or a server-acknowledged UID outcome."""
+        if status in ("applied", "flags_unverified"):
+            expected = "acknowledged"
+        elif status in ("acknowledged", "outcome_unknown"):
+            expected = "sending"
+        else:
+            expected = "pending"
+        with self.registry._connect() as db:
+            return db.execute(
+                """UPDATE sorting_items SET status = ?, reason = ?, destination_uid = ?
+                   WHERE operation_id = ? AND proposal_id = ? AND status = ?""",
+                (status, reason, destination_uid, operation, item["proposal_id"], expected),
+            ).rowcount == 1
+
+    @staticmethod
+    def _finish(db, operation):
+        """Preserve recorded success and distinguish unsent from uncertain items."""
+        db.execute(
+            """UPDATE sorting_items SET status = 'outcome_unknown', reason = 'acknowledgment_unavailable'
+               WHERE operation_id = ? AND status = 'sending'""", (operation,),
+        )
+        db.execute(
+            """UPDATE sorting_items SET status = 'flags_unverified', reason = 'flag_verification_interrupted'
+               WHERE operation_id = ? AND status = 'acknowledged'""", (operation,),
+        )
+        db.execute(
+            """UPDATE sorting_items SET status = 'not_attempted', reason = 'operation_stopped'
+               WHERE operation_id = ? AND status = 'pending'""", (operation,),
+        )
+        db.execute("UPDATE sorting_operations SET status = 'complete' WHERE id = ?", (operation,))
+
+    def finish(self, operation):
+        """Close the batch and preserve sent-but-unrecorded attempts as unknown."""
+        with self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._finish(db, operation)
+
+
+def _proposal(row):
+    """Expose only the approved mailbox identifiers and destination."""
+    return dict(zip((
+        "proposal_id", "source_folder", "uidvalidity", "uid", "destination", "destination_uidvalidity",
+    ), row))

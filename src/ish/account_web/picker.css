@@ -63,3 +63,9 @@ dd { margin: 0 0 0.75rem; overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 0.5rem; border-bottom: 1px solid #bdcbc3; text-align: left; }
 th { white-space: nowrap; }
+
+#review-moves, #recover-moves { margin-top: 1rem; }
+#move-status:empty, #move-results:empty { display: none; }
+#confirm-moves { max-width: min(30rem, calc(100vw - 3rem)); }
+#confirm-moves li, #move-results li { overflow-wrap: anywhere; }
+#confirm-list { max-height: 45vh; overflow-y: auto; }

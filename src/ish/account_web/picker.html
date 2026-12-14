@@ -31,11 +31,22 @@
         <div class="table-scroll">
           <table id="preview-results" aria-label="Sorting decisions" hidden>
             <thead>
-              <tr><th>Source</th><th>UIDVALIDITY</th><th>UID</th><th>Decision</th><th>Confidence</th><th>Reason</th></tr>
+              <tr><th>Source</th><th>UIDVALIDITY</th><th>UID</th><th>Decision</th><th>Confidence</th><th>Reason</th><th>Approve</th></tr>
             </thead>
             <tbody></tbody>
           </table>
         </div>
+        <button id="review-moves" type="button" hidden disabled>Review selected moves</button>
+        <button id="recover-moves" type="button" hidden>Check move status</button>
+        <p id="move-status" role="status"></p>
+        <ul id="move-results"></ul>
+        <dialog id="confirm-moves" aria-labelledby="confirm-title">
+          <h2 id="confirm-title">Confirm selected moves</h2>
+          <p id="confirm-count"></p>
+          <ul id="confirm-list"></ul>
+          <button id="cancel-moves" type="button" autofocus>Cancel</button>
+          <button id="apply-moves" type="button">Confirm and move</button>
+        </dialog>
       </section>
       <button id="sign-out" type="button">Sign out</button>
     </section>

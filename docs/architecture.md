@@ -160,4 +160,20 @@ in-memory classifier per pass. A pass with no resolved source is an error.
 The API process
 can stop the worker even if it is blocked in IMAP or embedding I/O. No cache,
 model bundle, daemon, or move service is opened by this path. The HTTP result
-carries mailbox identity and decision metadata for display only.
+carries decision metadata and IDs for expiring, server-side move proposals.
+
+
+### Apply selected preview moves
+
+Approval resolves opaque proposal IDs to metadata scoped to the account owner.
+An additive SQLite migration introduces previews, operations, results, and
+dispatch claims in the registry. The registry serializes active operations
+for an account and authenticated mailbox binding. A separate bounded worker
+revalidates every selected item before the first move, checks each item again
+at dispatch, and honors the effective dry-run setting throughout. A committed send claim protects retries across workers and
+previews. Only native UID MOVE is available on this path. Matching COPYUID
+provides per-message evidence. The worker stores the acknowledgment before
+reading the destination flags, so a failed read or crash preserves the
+destination UID as flags unverified. A claimed move without a recorded
+acknowledgment becomes outcome unknown when the worker or its lease ends. Status recovery
+reads registry state and never dispatches another move.

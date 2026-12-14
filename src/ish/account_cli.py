@@ -8,19 +8,31 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 import requests
 
 from .account_registry import AccountRegistry
+from .move_store import APPLY_SECONDS, KEY_PATTERN, MAX_SELECTION
 from .preview_runner import DEADLINE_SECONDS, ERRORS
 
 
-def _query(action: str, account_id: str | None = None) -> int:
-    """Query the configured account API without following redirects."""
+class ClientError(Exception):
+    """Report a safe account API error to the command-line caller."""
+
+
+def _part(value):
+    """Encode an identifier without accepting a relative path segment."""
+    if value in ("", ".", "..") or "/" in value or "\\" in value:
+        raise ClientError("Invalid account or preview ID.")
+    return quote(value, safe="")
+
+
+def _request(path, *, payload=None, timeout=10):
+    """Perform a JSON API request with redirects and ambient credentials disabled."""
     token = os.environ.get("ISH_ACCOUNT_TOKEN")
     if not token:
-        print("Set ISH_ACCOUNT_TOKEN to your account credential.", file=sys.stderr)
-        return 1
+        raise ClientError("Set ISH_ACCOUNT_TOKEN to your account credential.")
     url = os.environ.get("ISH_ACCOUNT_API_URL", "http://127.0.0.1:8000")
     try:
         parts = urlsplit(url)
@@ -30,51 +42,94 @@ def _query(action: str, account_id: str | None = None) -> int:
             parts.path not in ("", "/") or parts.query or parts.fragment
         ):
             raise ValueError
-        path = "/v1/accounts"
-        if action in ("show", "preview"):
-            if account_id in (".", "..") or "/" in account_id or "\\" in account_id:
-                print("Account not found.", file=sys.stderr)
-                return 1
-            path += "/" + quote(account_id, safe="")
         with requests.Session() as client:
             client.trust_env = False
-            headers = {"Authorization": f"Bearer {token}"}
-            if action == "preview":
-                response = client.post(
-                    url.rstrip("/") + path + "/sorting-preview", headers=headers, json={},
-                    allow_redirects=False, timeout=DEADLINE_SECONDS + 10,
-                )
-            else:
-                response = client.get(
-                    url.rstrip("/") + path, headers=headers, allow_redirects=False, timeout=10,
-                )
+            response = client.request(
+                "GET" if payload is None else "POST", url.rstrip("/") + path,
+                headers={"Authorization": f"Bearer {token}"}, json=payload,
+                allow_redirects=False, timeout=timeout,
+            )
     except (ValueError, requests.RequestException):
-        print("Could not reach the account API. Check ISH_ACCOUNT_API_URL.", file=sys.stderr)
-        return 1
+        raise ClientError("Could not reach the account API. Check ISH_ACCOUNT_API_URL.") from None
 
     if response.status_code == 401:
-        print("Account API authentication failed.", file=sys.stderr)
-    elif response.status_code == 404:
-        print("Account not found.", file=sys.stderr)
-    elif response.status_code == 200:
-        try:
-            print(json.dumps(response.json()))
-        except ValueError:
-            print("The account API returned invalid JSON.", file=sys.stderr)
-            return 1
+        raise ClientError("Account API authentication failed.")
+    if response.status_code == 404:
+        raise ClientError(
+            "Preview or operation not found." if "/previews/" in path or "/operations/" in path
+            else "Account not found."
+        )
+    try:
+        data = response.json()
+    except ValueError:
+        if response.ok:
+            raise ClientError("The account API returned invalid JSON.") from None
+        data = None
+    if response.status_code in (200, 202):
+        return data
+    if isinstance(data, dict):
+        code = data.get("code")
+        if isinstance(code, str) and code in ERRORS:
+            raise ClientError(ERRORS[code][1])
+        message = data.get("error")
+        if isinstance(message, str) and message.isascii() and message.isprintable():
+            raise ClientError(message)
+    raise ClientError(f"Account API returned HTTP {response.status_code}.")
+
+
+def _apply(path, args):
+    """Show the server's selected moves and dispatch only after a typed confirmation."""
+    preview_path = path + "/previews/" + _part(args.preview_id)
+    selection = args.proposal_ids
+    key = args.idempotency_key or str(uuid4())
+    if not KEY_PATTERN.fullmatch(key) or not 1 <= len(selection) <= MAX_SELECTION or len(set(selection)) != len(selection):
+        raise ClientError("Choose distinct proposal IDs and a valid idempotency key.")
+
+    result = _request(preview_path)
+    proposals = {proposal["proposal_id"]: proposal for proposal in result["proposals"]}
+    if any(proposal_id not in proposals for proposal_id in selection):
+        raise ClientError("Select proposals from this preview only.")
+    print(f"Apply {len(selection)} selected move(s) to account {args.id}?", file=sys.stderr)
+    for proposal_id in selection:
+        item = proposals[proposal_id]
+        source, destination = json.dumps(item["source_folder"]), json.dumps(item["destination"])
+        print(f"  {source} UID {item['uid']} → {destination}", file=sys.stderr)
+    print("Type yes to confirm: ", end="", flush=True, file=sys.stderr)
+    if sys.stdin.readline().strip().lower() != "yes":
+        print("Cancelled.", file=sys.stderr)
+        return 1
+
+    print(f"Operation ID: {key}", file=sys.stderr, flush=True)
+    data = _request(preview_path + "/apply", payload={
+        "proposal_ids": selection, "idempotency_key": key, "confirm": True,
+    }, timeout=APPLY_SECONDS + 10)
+    print(json.dumps(data))
+    if any(item["reason"] == "dry_run_enabled" for item in data["items"]):
+        print("Dry-run mode blocked the remaining moves.", file=sys.stderr)
+    return int(data["status"] == "complete" and any(item["status"] != "applied" for item in data["items"]))
+
+
+def _query(args):
+    """Dispatch an HTTP-only account command."""
+    try:
+        path = "/v1/accounts"
+        if args.action != "list":
+            path += "/" + _part(args.id)
+        if args.action == "apply":
+            return _apply(path, args)
+        if args.action == "operation":
+            if not KEY_PATTERN.fullmatch(args.operation_id):
+                raise ClientError("Invalid operation ID.")
+            path += "/operations/" + _part(args.operation_id)
+        if args.action == "preview":
+            result = _request(path + "/sorting-preview", payload={}, timeout=DEADLINE_SECONDS + 10)
+        else:
+            result = _request(path)
+        print(json.dumps(result))
         return 0
-    else:
-        message = None
-        if action == "preview":
-            try:
-                payload = response.json()
-                code = payload.get("code") if isinstance(payload, dict) else None
-                if isinstance(code, str) and code in ERRORS:
-                    message = ERRORS[code][1]
-            except ValueError:
-                pass
-        print(message or f"Account API returned HTTP {response.status_code}.", file=sys.stderr)
-    return 1
+    except ClientError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 def main(argv: list[str]) -> int:
@@ -86,6 +141,14 @@ def main(argv: list[str]) -> int:
     show.add_argument("id")
     preview = commands.add_parser("preview", help="Preview sorting for one account (may request embeddings)")
     preview.add_argument("id")
+    apply = commands.add_parser("apply", help="Confirm and apply selected proposals from one preview")
+    apply.add_argument("id", metavar="account-id")
+    apply.add_argument("preview_id")
+    apply.add_argument("proposal_ids", nargs="+", metavar="proposal-id")
+    apply.add_argument("--idempotency-key")
+    operation = commands.add_parser("operation", help="Get a move operation's status and item results")
+    operation.add_argument("id", metavar="account-id")
+    operation.add_argument("operation_id")
 
     bootstrap = commands.add_parser("bootstrap", help="Register a legacy settings file")
     bootstrap.add_argument("--owner", required=True)
@@ -102,10 +165,8 @@ def main(argv: list[str]) -> int:
         command.add_argument("--registry", type=Path, required=True)
 
     args = parser.parse_args(argv)
-    if args.action == "list":
-        return _query("list")
-    if args.action in ("show", "preview"):
-        return _query(args.action, args.id)
+    if args.action in ("list", "show", "preview", "apply", "operation"):
+        return _query(args)
 
     try:
         registry = AccountRegistry(args.registry)

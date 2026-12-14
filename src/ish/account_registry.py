@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import yaml
 
+from .move_store import migrate_move_registry
+
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -77,6 +79,7 @@ class AccountRegistry:
             db.execute("BEGIN IMMEDIATE")
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
             if application_id == REGISTRY_APPLICATION_ID:
+                migrate_move_registry(db)
                 return
             if application_id or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 raise ValueError("The specified database is not an ish account registry.")
@@ -100,12 +103,15 @@ class AccountRegistry:
             db.execute("CREATE INDEX sessions_by_owner ON sessions(owner_id)")
             db.execute("CREATE INDEX sessions_by_expiry ON sessions(expires_at)")
             db.execute(f"PRAGMA application_id = {REGISTRY_APPLICATION_ID}")
+            migrate_move_registry(db)
 
     def check_schema(self) -> None:
-        """Verify that the server was pointed at an initialized registry."""
+        """Verify and upgrade an existing private registry at server startup."""
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
                 raise ValueError("The specified database is not an ish account registry.")
+            migrate_move_registry(db)
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result]:
         """Check the legacy YAML account fields without loading sorter settings."""
