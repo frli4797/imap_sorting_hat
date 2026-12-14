@@ -1,15 +1,12 @@
 name: edge build
 
-
 on:
-  # run tests on all branches
   push:
     branches:
-      - "**"   
-  # run build/push only on main     
+      - main
   pull_request:
     branches:
-      - main      
+      - main
   workflow_dispatch:
     inputs:
       push_to_docker:
@@ -27,6 +24,11 @@ on:
       target_ref:
         description: "Branch or tag to check out when running manually (defaults to default branch)"
         required: false
+
+# Only runs for the same pull request share a group.
+concurrency:
+  group: edge-build-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
