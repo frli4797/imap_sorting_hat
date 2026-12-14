@@ -16,6 +16,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .account_mailbox import mailbox_binding, read_legacy
 from .folders import configured_folder_from_entry
+from .move_store import learn_ipv6_dispatch_aliases
 from .preview_runner import PreviewError
 from .settings import configured_dry_run
 
@@ -37,9 +38,9 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 3:
+    if version == 4:
         return
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError("This account registry uses an unsupported schema version.")
     if version == 1:
         db.execute("""CREATE TABLE account_imap_configuration (
@@ -59,13 +60,22 @@ def migrate_imap_configuration(db):
         )""")
         db.execute("INSERT INTO imap_revision_key VALUES (1, ?)", (os.urandom(32),))
         db.execute("ALTER TABLE sorting_previews ADD COLUMN configuration_revision TEXT")
-    db.execute("""CREATE TABLE sorting_binding_aliases (
-        historical_binding TEXT PRIMARY KEY NOT NULL,
-        canonical_binding TEXT NOT NULL
-    )""")
-    db.execute("CREATE INDEX sorting_binding_aliases_by_canonical ON sorting_binding_aliases(canonical_binding)")
-    db.execute("CREATE INDEX sorting_dispatches_by_operation ON sorting_dispatches(operation_id)")
-    for account, path in db.execute("SELECT id, config_path FROM accounts").fetchall():
+    if version < 3:
+        db.execute("""CREATE TABLE sorting_binding_aliases (
+            historical_binding TEXT PRIMARY KEY NOT NULL,
+            canonical_binding TEXT NOT NULL
+        )""")
+        db.execute("CREATE INDEX sorting_binding_aliases_by_canonical ON sorting_binding_aliases(canonical_binding)")
+        db.execute("CREATE INDEX sorting_dispatches_by_operation ON sorting_dispatches(operation_id)")
+    db.execute("CREATE TABLE sorting_binding_checks (binding TEXT PRIMARY KEY NOT NULL)")
+    registrations = db.execute(
+        """SELECT a.id, a.config_path, c.settings FROM accounts a
+           LEFT JOIN account_imap_configuration c ON c.account_id = a.id"""
+    ).fetchall()
+    identities = []
+    for account, path, managed in registrations:
+        if managed is not None:
+            identities.append(json.loads(managed))
         try:
             legacy, _ = read_legacy(Path(path))
             values = _settings(_legacy_values(legacy))
@@ -79,7 +89,10 @@ def migrate_imap_configuration(db):
         if _bound_legacy_identity(db, account) == identity:
             db.execute("INSERT OR IGNORE INTO sorting_binding_aliases VALUES (?, ?)",
                        (mailbox_binding(legacy), mailbox_binding(values)))
-    db.execute("PRAGMA user_version = 3")
+        identities.append(values)
+    for values in identities:
+        learn_ipv6_dispatch_aliases(db, values)
+    db.execute("PRAGMA user_version = 4")
 
 
 def _invalid(message="Enter valid IMAP settings."):

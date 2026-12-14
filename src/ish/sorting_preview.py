@@ -19,6 +19,7 @@ from .account_registry import AccountRegistry
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 from .model_training import fit_classifier, split_training_data
+from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
@@ -215,6 +216,7 @@ def preview_account(registry, owner: str, account: str) -> dict:
         config, revision = AccountConfigurationService(registry).network_config(owner, account)
     except ConfigurationError as exc:
         raise PreviewError(exc.code) from None
+    MoveStore(registry).learn_mailbox_binding(config)
     with account_connection(config, deadline) as imap:
         return {**_preview(imap, config, deadline), "_configuration_revision": revision}
 

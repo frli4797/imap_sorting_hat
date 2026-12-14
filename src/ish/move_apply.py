@@ -144,6 +144,7 @@ def apply_operation(registry, operation):
             )
             if mailbox_binding(config) != binding:
                 raise StaleMove("mailbox_binding_changed")
+            store.learn_mailbox_binding(config)
 
             with account_connection(config, deadline) as imap:
                 if b"MOVE" not in imap.capabilities():

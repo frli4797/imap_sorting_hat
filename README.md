@@ -333,11 +333,14 @@ The IMAP HTTP endpoints are scoped to the registered account owner:
 
 #### Migration and rollback
 
-The registry upgrades in place and preserves owners, account IDs, previews,
-operation history, and durable send claims. Equivalent IMAP host spellings
-share known historical claims. If the upgrade cannot recover a v1 binding,
-it blocks a new dispatch for that account and matching source folder,
-UIDVALIDITY, and UID. Existing registrations stay in legacy mode until
+Stop older API processes and allow active move workers to finish before
+starting the upgrade. The registry upgrades in place and preserves owners,
+account IDs, previews, operation history, and durable send claims. An old
+IPv6 claim also blocks requests through another registration of the same
+host and login, even if the spelling changed before the upgrade. The
+registry matches equivalent spellings to the historical hashes. If no
+binding can be recovered, it still blocks a new dispatch for that account
+and matching source folder, UIDVALIDITY, and UID. Existing registrations stay in legacy mode until
 explicitly saved with a fresh password. If legacy YAML is missing, invalid,
 or unsafe during the upgrade, restore a valid registered file and save a
 fresh managed password. An operator can also repeat account bootstrap after

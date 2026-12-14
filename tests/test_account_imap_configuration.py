@@ -356,6 +356,7 @@ def downgrade_to_v1(registry):
         db.execute("DROP TABLE imap_revision_key")
         db.execute("DROP TABLE legacy_imap_bindings")
         db.execute("DROP TABLE IF EXISTS sorting_binding_aliases")
+        db.execute("DROP TABLE sorting_binding_checks")
         db.execute("DROP INDEX IF EXISTS sorting_dispatches_by_operation")
         db.execute("PRAGMA user_version = 1")
 
@@ -481,6 +482,7 @@ def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
     with registry._connect() as db:
         db.execute("DELETE FROM legacy_imap_bindings WHERE account_id = ?", (account,))
         db.execute("DROP TABLE sorting_binding_aliases")
+        db.execute("DROP TABLE sorting_binding_checks")
         db.execute("DROP INDEX sorting_dispatches_by_operation")
         db.execute("PRAGMA user_version = 2")
     files[0].write_text(files[0].read_text().replace("source.example.test", "other.example.test"))
@@ -492,23 +494,32 @@ def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
     connection.assert_not_called()
 
 
-@pytest.mark.parametrize("spelling_changed", [False, True])
-def test_v1_expanded_ipv6_uncertain_move_cannot_redispatch(
-    approval_fixture, imap_settings, monkeypatch, spelling_changed,
+@pytest.mark.parametrize(("historical_host", "alias_host", "spelling_changed"), [
+    ("2001:0db8:0:0:0:0:0:1", "2001:db8::1", False),
+    ("2001:0db8:0:0:0:0:0:1", "2001:db8::1", True),
+    ("0:0:0:0:0:ffff:192.0.2.1", "::ffff:c000:201", True),
+])
+def test_v1_ipv6_uncertain_move_cannot_redispatch(
+    approval_fixture, imap_settings, monkeypatch, historical_host, alias_host, spelling_changed,
 ):
     from ish import move_apply, sorting_preview
+    from ish.account_configuration import normalize_host
 
     fixture = approval_fixture
     path = fixture.root / "alice" / "settings.yaml"
-    expanded, canonical = "2001:0db8:0:0:0:0:0:1", "2001:db8::1"
-    path.write_text(path.read_text().replace("alice.example.test", expanded))
-    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", expanded)
+    path.write_text(path.read_text().replace("alice.example.test", f"'{historical_host}'"))
+    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", historical_host)
+    alias_path = path.with_name("same-mailbox.yaml")
+    alias_path.write_text(path.read_text().replace(historical_host, alias_host))
+    fixture.accounts.append(fixture.registry.bootstrap("alice", "Same mailbox", alias_path))
+    fixture.tokens.append(fixture.tokens[0])
+    alias_index = len(fixture.accounts) - 1
     fake_imap = fixture.clients["alice.example.test"]
     fixture.imap_factory.side_effect = lambda host, **kwargs: fake_imap
     monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", fixture.imap_factory)
     with fixture.registry._connect() as db:
         db.execute("UPDATE legacy_imap_bindings SET host = ? WHERE account_id = ?",
-                   (canonical, fixture.accounts[0].id))
+                   (normalize_host(alias_host), fixture.accounts[0].id))
     attempts = []
 
     def lost_before_confirmation(uids, destination):
@@ -519,7 +530,7 @@ def test_v1_expanded_ipv6_uncertain_move_cannot_redispatch(
 
     def v1_binding(settings):
         # Exact pre-#34 algorithm. It used the original spelling, including IPv6 padding.
-        identity = [expanded.rstrip(".").lower(), settings["username"]]
+        identity = [historical_host.rstrip(".").lower(), settings["username"]]
         return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
     with monkeypatch.context() as old:
@@ -539,7 +550,7 @@ def test_v1_expanded_ipv6_uncertain_move_cannot_redispatch(
         assert dispatch[0][0] == v1_binding({"username": "alice"})
     downgrade_to_v1(fixture.registry)
     if spelling_changed:
-        path.write_text(path.read_text().replace(expanded, canonical))
+        path.write_text(path.read_text().replace(historical_host, alias_host))
     fixture.app = create_app(fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner,
                              apply_runner=fixture.apply)
     account, token = fixture.accounts[0].id, fixture.tokens[0]
@@ -554,6 +565,10 @@ def test_v1_expanded_ipv6_uncertain_move_cannot_redispatch(
             fresh = preview(client, fixture)
             denied = approve(client, fixture, fresh, [proposals(fresh)[1]], str(uuid4()))
             assert denied.status_code == 409 and denied.json["code"] == "already_dispatched"
+        alias_preview = preview(client, fixture, index=alias_index)
+        alias_retry = approve(client, fixture, alias_preview, [proposals(alias_preview)[1]], "alias-retry",
+                              index=alias_index)
+        assert alias_retry.status_code == 409 and alias_retry.json["code"] == "already_dispatched"
         assert approve(client, fixture, old_preview, selected).json == result
     assert attempts == [(1,)]
     with fixture.registry._connect() as db:
@@ -575,7 +590,7 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(approval_fixture
     downgrade_to_v1(fixture.registry)
     app = create_app(fixture.registry.path, secure_cookie=False)
     with fixture.registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == claims
         assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0
