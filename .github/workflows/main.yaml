@@ -40,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -112,7 +112,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
 
       - name: Login to Docker Hub
         if: github.event.inputs.validate_build != 'true'
@@ -173,10 +173,13 @@ jobs:
           import os
           from pathlib import Path
           import re
+          import subprocess
 
           digest = os.environ["PUBLISHED_DIGEST"]
           if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
               raise SystemExit("The publishing build did not return an image digest")
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]:
+              raise SystemExit("The publishing checkout did not match the main push")
           record = {
               "sha": os.environ["GITHUB_SHA"],
               "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
