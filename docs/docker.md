@@ -134,3 +134,29 @@ concurrent stacks or a check with fresh state. Both services use the
 configured test mailbox and call OpenAI for uncached embeddings.
 
 With the standalone Compose binary, use `docker-compose` in the commands above.
+
+### Automated staging refresh
+
+For the existing `ish-staging` project, keep the current QA eligibility
+checks and run [the refresh helper](../scripts/refresh_staging.py) from a
+controller checkout containing the tested commit. The controller needs Git,
+authenticated `gh` with read access to Actions runs and artifacts, Python 3
+and batch SSH. The staging host uses Python 3, Docker and Compose.
+
+```sh
+python3 scripts/refresh_staging.py TESTED_FULL_MAIN_SHA --host STAGING_SSH_TARGET
+```
+
+The helper takes the digest from the successful main push build's
+`published-image` artifact. It transfers the Compose file from that exact
+commit, verifies the registry index and current staging mounts under the
+staging lock, and checks the latest main tip again before restarting
+`simulation`. Use `--expected-digest sha256:…` if an operator has
+already recorded the digest for promotion. Refusals leave the running
+simulation in place.
+
+Until main contains the digest-recording workflow and a successful main
+push has produced a record, keep the existing refresh instructions for
+the pre-transition checkout. After that point, the external Nuc01
+scheduler needs to call this helper in place of its local-build step.
+Use the existing project directory, dry-run settings and named volume.

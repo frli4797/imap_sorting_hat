@@ -151,6 +151,7 @@ jobs:
 
       - name: Build and push (main)
         if: github.event.inputs.validate_build != 'true'
+        id: publish
         uses: docker/build-push-action@v7
         with:
           push: true
@@ -161,6 +162,37 @@ jobs:
           # Caching to speed up builds
           cache-from: type=gha,scope=ish-builder
           cache-to: type=gha,mode=max,scope=ish-builder
+
+      - name: Record the published image digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PUBLISHED_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          digest = os.environ["PUBLISHED_DIGEST"]
+          if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+              raise SystemExit("The publishing build did not return an image digest")
+          record = {
+              "sha": os.environ["GITHUB_SHA"],
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "image": os.environ["IMAGE_NAME"],
+              "digest": digest,
+          }
+          (Path(os.environ["RUNNER_TEMP"]) / "published-image.json").write_text(json.dumps(record))
+          PY
+
+      - name: Upload the main push image record
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v6
+        with:
+          name: published-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-image.json
+          if-no-files-found: error
 
       - name: Build both platforms without publishing
         if: github.event.inputs.validate_build == 'true'
