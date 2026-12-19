@@ -1,5 +1,7 @@
 # Migrate ish with Docker or Docker Compose
 
+[Home](../README.md) · [Docker setup](docker.md) · [Account guide](accounts.md) · [HTTP API](api.md)
+
 **Keeping automatic sorting?** The [three-step sorter upgrade](sorter-upgrade/README.md)
 covers a standalone Docker daemon with a bind mount. It requires no API,
 registry or mailbox import.
@@ -16,6 +18,15 @@ settings in the web UI.
 | Adding the API for the first time | Follow steps 1–5. Keep the API in dry-run while the daemon moves mail. |
 | Upgrading an existing API | Back up first. Reuse the registry, key, tokens and exact container paths. Skip first-time registration. |
 
+## Migration checklist
+
+1. [Check for exposed credentials](#review-existing-debug-logs) and [back up the installation](#1-find-the-existing-mounts-and-back-up).
+2. [Prepare the API image](#2-build-the-api-image).
+3. [Set up storage, host restrictions and the encryption key](#3-prepare-the-mounts-and-environment).
+4. [Register new accounts or upgrade the registry](#4-register-or-upgrade-using-one-deployment-method).
+5. [Verify account isolation and preview in dry-run](#5-verify-in-dry-run).
+6. [Choose a writer or roll back](#6-cut-over-or-roll-back).
+
 The examples use a Linux Docker host and a host-based HTTPS reverse proxy.
 Run steps 2–6 from a dedicated stack directory in the same shell. Choose
 [Compose](#docker-compose) or [plain Docker](#plain-docker) in step 4.
@@ -28,7 +39,6 @@ added managed IMAP settings and the registry upgrade described here.
 Choose an image built from `8e497ac` or later for the full procedure.
 The simulation Compose file runs a sorter against a test mailbox and is
 unsuitable for this migration.
-
 
 ### Review existing debug logs
 
@@ -354,3 +364,20 @@ then start the original sorter with `docker compose start SERVICE` in its
 original project or `docker start CONTAINER`. Never point older API
 binaries at an upgraded registry or overwrite newer move history with an
 old backup. Restoring local files cannot undo IMAP moves.
+
+### Return to legacy IMAP settings
+
+Use **Return to legacy settings** or
+`ish accounts imap configure ACCOUNT_ID --use-legacy` to restore same-identity
+YAML fallback for a verified legacy binding. If the identities differ, first
+save the verified legacy host and login as a managed change with a fresh
+password, then explicitly roll back.
+
+A failed or conflicting save leaves the previous configuration intact.
+Every accepted revision change invalidates earlier move proposals.
+Existing operation IDs and dispatch claims remain available.
+
+When upgrading a v1 registry, keep the old move history. Matching historical
+IPv6 spellings protect the same host and login across registrations.
+Unresolved claims still block dispatch for the same source folder,
+UIDVALIDITY and UID in the originating account. See [move safeguards](architecture.md#move-safeguards).

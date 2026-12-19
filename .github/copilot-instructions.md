@@ -7,7 +7,7 @@ For this repository:
 - avoid live IMAP and OpenAI calls unless the user explicitly asks for them
 - prefer unit tests with mocks over live mailbox runs
 - use `pytest tests` for the full validation path
-- use `python -m ish.app` as the current entry point, not the older `python3 ish.py` wording from the README
+- see the [sorter usage guide](../docs/usage.md) for `ish` and `python -m ish.app` examples
 - be careful with changes to message movement, SQLite cache compatibility, and move-threshold defaults
 - prefer explicit change-type naming for branches and PRs such as `feature/...`, `fix/...`, or `refactor/...`
 

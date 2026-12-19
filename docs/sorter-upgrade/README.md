@@ -1,5 +1,7 @@
 # Upgrade a standalone Docker sorter to v0.2.1
 
+[Home](../../README.md) · [Docker setup](../docker.md) · [Migration and rollback](../migration.md)
+
 Keep automatic sorting and all your folders. Use this short path for one
 standalone daemon with a single bind mount at `/opt/ish/config`,
 `ISH_CONFIG_PATH=/opt/ish/config`, the default

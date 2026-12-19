@@ -31,7 +31,7 @@ This is the main repo guidance for Codex and similar coding agents.
   - `pytest tests/test_imap.py`
   - `pytest tests/test_settings.py tests/test_metrics.py`
   - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
-- With explicit authorization to use the staging mailbox and OpenAI, run one Compose simulation pass with `docker compose -f compose.simulation.yaml run --build --rm -T simulation-check`. See [staging setup](README.md#simulation-with-docker-compose).
+- With explicit authorization to use the staging mailbox and OpenAI, run one Compose simulation pass with `docker compose -f compose.simulation.yaml run --build --rm -T simulation-check`. See [staging setup](docs/docker.md#simulation-with-docker-compose).
 - Current code entry point: `python -m ish.app`
 
 Notes:
