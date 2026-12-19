@@ -67,9 +67,10 @@ The picker keeps the responsive review layout introduced in
 [#49](https://github.com/frli4797/imap_sorting_hat/pull/49).
 
 Setuptools packages `web/` under `ish/account_web/` in the wheel. Docker installs
-the same package layout. Flask serves the picker at `/` and its files under
-`/assets` from the installed package or source checkout. The same Compose
-commands start the API and worker. See [offline validation](development.md#check-the-picker-assets).
+the same package layout. Flask uses `web/` in a source checkout and
+`ish/account_web/` in a wheel or image install. The picker is at `/` and serves
+its files under `/assets`. The same Compose commands start the API and worker.
+See [offline validation](development.md#check-the-picker-assets).
 
 ## Separate prediction from permission to move
 

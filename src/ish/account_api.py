@@ -20,10 +20,11 @@ COOKIE_NAME = "ish_account_session"
 def _picker_assets() -> Path:
     """Find the picker assets in the installed package or source checkout."""
     package_dir = Path(__file__).resolve().parent
-    installed = package_dir / "account_web"
-    if installed.is_dir():
-        return installed
-    return package_dir.parents[1] / "web"
+    source_dir = package_dir.parent
+    checkout = source_dir.parent
+    if source_dir.name == "src" and (checkout / "pyproject.toml").is_file():
+        return checkout / "web"
+    return package_dir / "account_web"
 
 
 def create_app(
