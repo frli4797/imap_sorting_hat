@@ -51,8 +51,8 @@ python -m pytest -q tests
 The six browser tests use temporary registries and local HTTP. They check these tasks.
 
 - Select an account.
-- Run a preview and switch accounts while it runs.
-- Confirm, cancel and recover approvals.
+- Review email details and switch accounts while a preview runs.
+- Expand excerpts, confirm selected moves, cancel and recover approvals.
 - Edit, test and discover IMAP settings.
 - Save an imported account's automatic schedule.
 - Check manual dry-run protection and automatic move permissions in the same account.

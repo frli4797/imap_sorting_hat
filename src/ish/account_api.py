@@ -19,7 +19,7 @@ COOKIE_NAME = "ish_account_session"
 
 def create_app(
     registry_path: str | Path | None = None, *, secure_cookie: bool = True,
-    preview_runner: Callable[[AccountRegistry, str, str], dict] = run_preview,
+    preview_runner: Callable[..., dict] = run_preview,
     imap_probe_runner=run_probe,
     apply_runner: Callable[[AccountRegistry, str], None] = run_apply,
 ) -> Flask:
@@ -122,8 +122,9 @@ def create_app(
             return {"error": "Account not found"}, 404
         if not request.is_json:
             return {"error": "Content-Type must be application/json"}, 415
+        review_options = {"include_review": True} if request.args.get("include_review") == "true" else {}
         try:
-            result = preview_runner(registry, owner, account_id)
+            result = preview_runner(registry, owner, account_id, **review_options)
         except PreviewError as exc:
             status, message = ERRORS[exc.code]
             return {"error": message, "code": exc.code}, status

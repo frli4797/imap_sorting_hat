@@ -144,6 +144,13 @@ ish accounts preview "$ACCOUNT_ID"
 Each preview trains a model in memory. The [sample limits](api.md#preview-limits) can
 change the scores compared with the standalone sorter.
 
+In the web interface, check the sender, subject and received time for each message.
+Check the source folder, decision and confidence. Open **Show excerpt** to read the
+available plain text. Open **IMAP details** to see the UID and UIDVALIDITY.
+
+The received time uses the browser's time zone. Some messages have no excerpt in the
+sample. The account CLI shows mailbox identifiers and decisions.
+
 An empty list means the scan succeeded. If no source folder is available, check the
 folder names and repeat the folder search.
 
@@ -157,9 +164,9 @@ Proposals expire after ten minutes. Run a new preview after any settings change.
 
 ### Confirm in the web interface
 
-1. Select the proposals.
+1. Select **Select move** for each message you want to move.
 2. Choose **Review selected moves**.
-3. Check each source folder, message UID and destination.
+3. Check the message details and destination for each selected move.
 4. Choose **Confirm and move** to move the selected messages.
 
 If you cancel before confirmation, the messages stay in place.

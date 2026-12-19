@@ -113,11 +113,31 @@ registry stores proposal metadata.
 | `preview_id`, `expires_at` | Preview ID and expiry time in Unix seconds |
 
 A skipped item has a null destination. If a message disappears or decoding fails, the
-reason is `message_unavailable` and confidence is null. The response excludes message
-text and credentials.
+reason is `message_unavailable` and confidence is null. The default response excludes
+message text. The account CLI uses this default.
 
 Each proposed move has a `proposal_id`. Keep the opaque preview and proposal IDs for
 approval.
+
+### Request email details for review
+
+Add `?include_review=true` to the preview request. Each decision then has a `review`
+object. If the message disappeared before the fetch, `review` is null.
+
+| Review field | Contents |
+| --- | --- |
+| `sender` | Decoded `From` header, up to 240 characters |
+| `subject` | Decoded `Subject` header, up to 240 characters |
+| `received_at` | IMAP `INTERNALDATE` in UTC, in ISO 8601 format |
+| `excerpt` | Text from the inline body sample, up to 320 characters |
+
+Unavailable fields are null. Render these fields as text in the client. The worker
+prefers inline plain text. For HTML-only messages, it extracts text without loading
+remote resources.
+
+The worker reads `INTERNALDATE` with the source message. The response uses
+`Cache-Control: no-store`. Proposal lookups and operation results contain only their
+existing metadata.
 
 ### Preview limits
 

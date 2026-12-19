@@ -12,7 +12,6 @@ const preview = document.querySelector("#preview");
 const previewButton = document.querySelector("#preview-button");
 const previewStatus = document.querySelector("#preview-status");
 const previewResults = document.querySelector("#preview-results");
-const previewRows = previewResults.querySelector("tbody");
 const reviewMoves = document.querySelector("#review-moves");
 const recoverMoves = document.querySelector("#recover-moves");
 const moveStatus = document.querySelector("#move-status");
@@ -45,6 +44,9 @@ const reasons = {
   same_folder: "Same source and destination",
   message_unavailable: "Message unavailable",
 };
+const receivedTime = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
 
 function clearPreview() {
   pendingPreview?.abort();
@@ -53,7 +55,7 @@ function clearPreview() {
   previewButton.disabled = false;
   previewStatus.textContent = "";
   previewResults.hidden = true;
-  previewRows.replaceChildren();
+  previewResults.replaceChildren();
   resetApproval();
   recoverMoves.hidden = true;
   recoverMoves.disabled = false;
@@ -160,9 +162,9 @@ previewButton.addEventListener("click", async () => {
   previewStatus.textContent = "Running read-only preview…";
   resetApproval();
   previewResults.hidden = true;
-  previewRows.replaceChildren();
+  previewResults.replaceChildren();
   try {
-    const response = await fetch(`/v1/accounts/${encodeURIComponent(selected)}/sorting-preview`, {
+    const response = await fetch(`/v1/accounts/${encodeURIComponent(selected)}/sorting-preview?include_review=true`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
@@ -188,24 +190,21 @@ previewButton.addEventListener("click", async () => {
       : "No unread messages found in the preview.";
     previewStatus.textContent = summary + (result.limit_reached ? " A preview limit was reached." : "");
     for (const decision of result.decisions) {
-      const row = previewRows.insertRow();
-      const confidence = decision.confidence === null ? "Unavailable" : `${Math.round(decision.confidence * 100)}%`;
-      for (const value of [
-        decision.source_folder, decision.uidvalidity, decision.uid,
-        decision.destination ? `Move to ${decision.destination}` : "Skip",
-        confidence, reasons[decision.reason] || decision.reason,
-      ]) {
-        row.insertCell().textContent = value;
-      }
-      const approvalCell = row.insertCell();
+      const row = messageCard(decision);
       if (decision.proposal_id) {
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
         checkbox.value = decision.proposal_id;
-        checkbox.setAttribute("aria-label", `Select UID ${decision.uid} from ${decision.source_folder} to ${decision.destination}`);
+        const subject = decision.review?.subject || "message with no subject";
+        const sender = decision.review?.sender;
+        checkbox.setAttribute("aria-label", `Select ${subject}${sender ? ` by ${sender}` : ""} from ${decision.source_folder} to ${decision.destination}`);
         checkbox.addEventListener("change", updateReviewButton);
-        approvalCell.append(checkbox);
+        const label = document.createElement("label");
+        label.className = "message-select";
+        label.append(checkbox, "Select move");
+        row.append(label);
       }
+      previewResults.append(row);
     }
     previewResults.hidden = result.decisions.length === 0;
   } catch {
@@ -222,16 +221,74 @@ function operationStorageKey(id) {
   return `ish-move-operation:${id}`;
 }
 
-function resetApproval() {
-  latestPreview = null;
+function messageLine(tag, text, className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function messageDetails(title, text) {
+  const details = document.createElement("details");
+  const content = messageLine("p", text);
+  content.dir = "auto";
+  details.append(messageLine("summary", title), content);
+  return details;
+}
+
+function messageCard(item) {
+  const row = document.createElement("li");
+  const review = item.review || {};
+  const identity = document.createElement("div");
+  const subject = messageLine("h3", review.subject || "(No subject)", "message-subject");
+  subject.dir = "auto";
+  const sender = messageLine("p", review.sender || "Sender unavailable");
+  sender.dir = "auto";
+  const received = messageLine("p", "Received ");
+  const date = new Date(review.received_at || "");
+  if (Number.isNaN(date.getTime())) {
+    received.append("time unavailable");
+  } else {
+    const time = messageLine("time", receivedTime.format(date));
+    time.dateTime = review.received_at;
+    received.append(time);
+  }
+  identity.append(subject, sender, received, messageLine("p", `Source: ${item.source_folder}`));
+
+  const decision = document.createElement("div");
+  const confidence = item.confidence === null ? "unavailable" : `${Math.round(item.confidence * 100)}%`;
+  decision.append(
+    messageLine("p", item.destination ? `Move to ${item.destination}` : "Skip", "message-decision"),
+    messageLine("p", `Confidence: ${confidence}`),
+  );
+  if (!item.destination) decision.append(messageLine("p", reasons[item.reason] || item.reason));
+
+  row.append(identity, decision);
+  const details = document.createElement("div");
+  details.className = "message-details";
+  if (review.excerpt) details.append(messageDetails("Show excerpt", review.excerpt));
+  else details.append(messageLine("p", "Excerpt unavailable"));
+  details.append(messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`));
+  row.append(details);
+  return row;
+}
+
+function dismissConfirmation() {
   confirmation = null;
   if (confirmMoves.open) confirmMoves.close();
+  confirmCount.textContent = "";
+  confirmList.replaceChildren();
+}
+
+function resetApproval() {
+  latestPreview = null;
+  dismissConfirmation();
   reviewMoves.hidden = true;
   reviewMoves.disabled = true;
 }
 
 function updateReviewButton() {
-  reviewMoves.disabled = !latestPreview || !previewRows.querySelector("input:checked");
+  reviewMoves.disabled = !latestPreview || !previewResults.querySelector("input:checked");
 }
 
 function describeMove(item) {
@@ -240,21 +297,20 @@ function describeMove(item) {
 
 reviewMoves.addEventListener("click", () => {
   if (!latestPreview || !selection) return;
-  const ids = Array.from(previewRows.querySelectorAll("input:checked"), (box) => box.value);
+  const ids = Array.from(previewResults.querySelectorAll("input:checked"), (box) => box.value);
   const items = latestPreview.decisions.filter((item) => ids.includes(item.proposal_id));
   if (!items.length) return;
   confirmation = { selection, previewId: latestPreview.preview_id, ids };
   confirmCount.textContent = `Move ${items.length} selected message(s) in ${displayName.textContent}?`;
-  confirmList.replaceChildren();
-  for (const item of items) {
-    const row = document.createElement("li");
-    row.textContent = describeMove(item);
-    confirmList.append(row);
-  }
+  confirmList.replaceChildren(...items.map(messageCard));
   confirmMoves.showModal();
 });
 
-cancelMoves.addEventListener("click", () => confirmMoves.close());
+cancelMoves.addEventListener("click", dismissConfirmation);
+confirmMoves.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  dismissConfirmation();
+});
 
 function renderOperation(result) {
   const label = {
@@ -288,14 +344,13 @@ function renderOperation(result) {
 async function submitMoves() {
   const request = confirmation;
   if (!request || request.selection !== selection) return;
-  confirmation = null;
-  confirmMoves.close();
+  dismissConfirmation();
   const id = request.selection.id;
   const storageKey = operationStorageKey(id);
   const previous = sessionStorage.getItem(storageKey);
   const key = crypto.randomUUID();
   sessionStorage.setItem(storageKey, key);
-  for (const box of previewRows.querySelectorAll("input")) box.disabled = true;
+  for (const box of previewResults.querySelectorAll("input")) box.disabled = true;
   resetApproval();
   previewButton.disabled = true;
   recoverMoves.hidden = false;

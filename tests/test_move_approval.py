@@ -446,25 +446,58 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
 
     fixture = approval_fixture
     account = fixture.accounts[0].id
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"][1].body = '<img src="https://tracking.example.test/pixel"> literal preview text'
+    snapshot = deepcopy(mailbox.folders)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
-        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page = browser.new_page(viewport={"width": 320, "height": 720})
         page.goto(approval_url)
         page.get_by_label("Account credential").fill(fixture.tokens[0])
         page.get_by_role("button", name="Sign in").click()
         picker = page.get_by_label("Select an account")
         picker.select_option(account)
         page.get_by_role("button", name="Preview sorting").click()
-        page.get_by_role("checkbox", name="Select UID 1 from INBOX to INBOX/Work/A").check()
+        checkbox = page.get_by_role(
+            "checkbox", name="Select Invoice by private@example.test from INBOX to INBOX/Work/A",
+        )
+        checkbox.check()
+        invoice = page.locator("#preview-results li").filter(has_text="Invoice")
+        expect(invoice.get_by_text("private@example.test")).to_be_visible()
+        expect(invoice.locator("time")).to_have_attribute("datetime", "2026-12-19T09:30:00+00:00")
+        expect(invoice.get_by_text("literal preview text", exact=False)).to_be_hidden()
+        invoice.get_by_text("Show excerpt").click()
+        expect(invoice.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        expect(invoice.locator("img")).to_have_count(0)
+        identifiers = invoice.get_by_text("UID 1 · UIDVALIDITY 31", exact=True)
+        expect(identifiers).to_have_count(1)
+        expect(identifiers).to_be_hidden()
+        invoice.get_by_text("IMAP details").click()
+        expect(identifiers).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert mailbox.folders == snapshot
         assert not fixture.mailboxes[0].native_moves
         review = page.get_by_role("button", name="Review selected moves")
         review.click()
         dialog = page.get_by_role("dialog")
         expect(dialog).to_contain_text("Move 1 selected message(s) in Work?")
-        expect(dialog).to_contain_text("INBOX UID 1 → INBOX/Work/A")
+        expect(dialog).to_contain_text("Invoice")
+        expect(dialog).to_contain_text("Move to INBOX/Work/A")
+        expect(dialog.get_by_text("Memo", exact=True)).to_have_count(0)
+        assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
+        dialog.get_by_text("Show excerpt").click()
+        expect(dialog.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        assert mailbox.folders == snapshot
+        assert page.evaluate("localStorage.length + sessionStorage.length") == 0
         dialog.get_by_role("button", name="Cancel").click()
         expect(dialog).to_be_hidden()
+        expect(page.locator("#confirm-list")).to_be_empty()
+        expect(checkbox).to_be_checked()
         assert not fixture.mailboxes[0].native_moves
+        review.click()
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(page.locator("#confirm-list")).to_be_empty()
 
         path = fixture.root / "alice" / "settings.yaml"
         original_config = path.read_text()
@@ -476,7 +509,7 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         path.write_text(original_config)
 
         page.get_by_role("button", name="Preview sorting").click()
-        page.get_by_role("checkbox", name="Select UID 1 from INBOX to INBOX/Work/A").check()
+        checkbox.check()
         review.click()
         # Forward the request to the server, then drop the response to the page.
         def lose_response(route):
@@ -491,8 +524,15 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
 
         page.reload()
         picker.select_option(account)
-        page.get_by_role("button", name="Check move status").click()
+        with page.expect_response(lambda response: "/operations/" in response.url) as recovered:
+            page.get_by_role("button", name="Check move status").click()
+        operation = recovered.value.json()
+        assert all("review" not in item for item in operation["items"])
+        for text in ("private@example.test", "Invoice", "literal preview text"):
+            assert text not in recovered.value.text()
         expect(page.locator("#move-results")).to_contain_text("INBOX UID 1 → INBOX/Work/A — Moved")
+        expect(page.locator("#move-results")).not_to_contain_text("literal preview text")
+        assert page.evaluate("Object.values(sessionStorage).every(value => !value.includes('Invoice'))")
         assert len(fixture.mailboxes[0].native_moves) == 1
         browser.close()
 

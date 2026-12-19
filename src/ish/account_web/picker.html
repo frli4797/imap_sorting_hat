@@ -87,14 +87,7 @@
         <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
         <button id="preview-button" type="button">Preview sorting</button>
         <p id="preview-status" role="status"></p>
-        <div class="table-scroll">
-          <table id="preview-results" aria-label="Sorting decisions" hidden>
-            <thead>
-              <tr><th>Source</th><th>UIDVALIDITY</th><th>UID</th><th>Decision</th><th>Confidence</th><th>Reason</th><th>Approve</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
+        <ul id="preview-results" class="message-list" role="list" aria-label="Sorting decisions" hidden></ul>
         <button id="review-moves" type="button" hidden disabled>Review selected moves</button>
         <button id="recover-moves" type="button" hidden>Check move status</button>
         <p id="move-status" role="status"></p>
@@ -102,7 +95,7 @@
         <dialog id="confirm-moves" aria-labelledby="confirm-title">
           <h2 id="confirm-title">Confirm selected moves</h2>
           <p id="confirm-count"></p>
-          <ul id="confirm-list"></ul>
+          <ul id="confirm-list" class="message-list" role="list"></ul>
           <button id="cancel-moves" type="button" autofocus>Cancel</button>
           <button id="apply-moves" type="button">Confirm and move</button>
         </dialog>

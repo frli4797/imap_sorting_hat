@@ -18,6 +18,7 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_registry import AccountRegistry
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, MAX_DESTINATIONS, PreviewError
+from .preview_review import review_fields
 from .model_training import fit_classifier, split_training_data
 from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
@@ -37,18 +38,23 @@ FETCH_FIELDS = [
 ]
 
 
-def _message_text(parts: dict) -> str | None:
-    """Normalize partial FETCH keys and extract bounded embedding input."""
+def _bounded_parts(parts: dict) -> dict:
+    """Normalize partial FETCH keys and enforce byte limits on returned literals."""
     normalized = {}
     parts = {key.replace(b'"', b""): value for key, value in parts.items() if isinstance(key, bytes)}
     for key, size in FETCH_PARTS.items():
         value = parts.get(key + b"<0>", parts.get(key))
         if isinstance(value, bytes):
             normalized[key] = value[:size]
-    if not normalized:
+    return normalized
+
+
+def _message_text(parts: dict) -> str | None:
+    """Extract the existing embedding input from bounded message parts."""
+    if not parts:
         return None
     try:
-        return parse_message(normalized).embedding_text()[:MAX_EMBEDDING_CHARACTERS]
+        return parse_message(parts).embedding_text()[:MAX_EMBEDDING_CHARACTERS]
     except (ValueError, TypeError, LookupError, RecursionError):
         return None
 
@@ -87,7 +93,7 @@ def _automatic_source_uids(imap, folder, validity, newest, cap, deadline, state)
     return arrival_sample + older_sample, remaining_ceiling, truncated
 
 
-def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, state=None):
+def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, state=None, include_review=False):
     """Select read-only, read a bounded UID range, and confirm UIDVALIDITY."""
     time_remaining(deadline)
     try:
@@ -111,7 +117,8 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
             uid: text for uid in uids if (text := state.cached_text(folder, validity, uid)) is not None
         }
         missing = [uid for uid in uids if uid not in texts]
-        messages = imap.fetch(missing, FETCH_FIELDS) if missing else {}
+        fields = [*FETCH_FIELDS, b"INTERNALDATE"] if include_review else FETCH_FIELDS
+        messages = imap.fetch(missing, fields) if missing else {}
         time_remaining(deadline)
         try:
             current = imap.folder_status(folder, ["UIDVALIDITY"])
@@ -123,12 +130,19 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
         raise
     except Exception:
         raise PreviewError("mailbox_read_failed") from None
-    texts.update({uid: _message_text(messages[uid]) for uid in missing if uid in messages})
+    review = {}
+    for uid in missing:
+        if uid not in messages:
+            continue
+        parts = _bounded_parts(messages[uid])
+        texts[uid] = _message_text(parts)
+        if include_review:
+            review[uid] = review_fields(parts, messages[uid].get(b"INTERNALDATE"))
     if state is not None:
         state.remember_texts(folder, validity, texts)
         if unread:
             state.advance_source(folder, validity, newest, remaining_ceiling)
-    return validity, uids, texts, truncated
+    return validity, uids, texts, truncated, review
 
 
 def _embed(client, model: str, texts: list[str], deadline: float) -> list:
@@ -150,7 +164,7 @@ def _embed(client, model: str, texts: list[str], deadline: float) -> list:
     return vectors
 
 
-def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
+def _preview(imap, config: dict, deadline: float, *, state=None, include_review=False) -> dict:
     """Inspect unread mail, train an ephemeral model, and emit proposals only."""
     thresholds, invalid_overrides = resolve_classification_thresholds(config, os.environ)
     if state is not None and invalid_overrides:
@@ -175,11 +189,12 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
         if remaining < (2 if state is not None else 1):
             limited = True
             break
-        validity, uids, texts, truncated = _read_folder(
+        validity, uids, texts, truncated, review = _read_folder(
             imap, folder, unread=True, cap=remaining, deadline=deadline, state=state,
+            include_review=include_review,
         )
         limited |= truncated
-        sources.extend((folder, validity, uid, texts.get(uid)) for uid in uids)
+        sources.extend((folder, validity, uid, texts.get(uid), review.get(uid)) for uid in uids)
 
     source_truncated = limited
     decisions = []
@@ -195,7 +210,7 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
         per_destination = min(MAX_TRAINING_PER_DESTINATION, MAX_TRAINING_MESSAGES // len(destinations))
         training_texts, labels = [], []
         for folder in destinations:
-            generation, _, texts, truncated = _read_folder(
+            generation, _, texts, truncated, _ = _read_folder(
                 imap, folder, unread=False, cap=per_destination, deadline=deadline, state=state,
             )
             destination_generations[folder] = generation
@@ -242,7 +257,7 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
             raise PreviewError("training_unavailable") from None
 
     allowed = set(folders.move_targets)
-    for folder, validity, uid, text in sources:
+    for folder, validity, uid, text, review in sources:
         destination = confidence = None
         reason = "message_unavailable"
         if text is not None:
@@ -258,6 +273,7 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
         decisions.append({
             "source_folder": folder, "uidvalidity": validity, "uid": uid,
             "destination": destination, "confidence": confidence, "reason": reason,
+            **({"review": review} if include_review else {}),
         })
 
     time_remaining(deadline)
@@ -273,12 +289,13 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
     }
 
 
-def preview_account(registry, owner: str, account: str) -> dict:
+def preview_account(registry, owner: str, account: str, *, include_review=False) -> dict:
     """Preview an authorized account at its verified effective revision."""
     deadline = monotonic() + DEADLINE_SECONDS
     config, revision = sorting_account_config(registry, owner, account)
     MoveStore(registry).learn_mailbox_binding(config)
-    return {**simulate_sorting(config, deadline), "_configuration_revision": revision}
+    result = simulate_sorting(config, deadline, include_review=include_review)
+    return {**result, "_configuration_revision": revision}
 
 
 def sorting_account_config(registry, owner, account, *, require_imported=False):
@@ -291,18 +308,21 @@ def sorting_account_config(registry, owner, account, *, require_imported=False):
         raise PreviewError(exc.code) from None
 
 
-def simulate_sorting(config, deadline, *, state=None):
+def simulate_sorting(config, deadline, *, state=None, include_review=False):
     """Fit and rank one bounded read-only pass with fresh mailbox generations."""
     with account_connection(config, deadline) as imap:
-        return _preview(imap, config, deadline, state=state)
+        if include_review:
+            # Keep the server's offset so INTERNALDATE can be converted to UTC.
+            imap.normalise_times = False
+        return _preview(imap, config, deadline, state=state, include_review=include_review)
 
 
 def main() -> None:
     """Provide one bounded preview result to the API process on stdout."""
     logging.disable(logging.CRITICAL)
     try:
-        registry_path, owner, account = json.load(sys.stdin)
-        result = preview_account(AccountRegistry(Path(registry_path)), owner, account)
+        registry_path, owner, account, include_review = json.load(sys.stdin)
+        result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review)
         envelope = {"result": result}
     except PreviewError as exc:
         envelope = {"error": exc.code}
