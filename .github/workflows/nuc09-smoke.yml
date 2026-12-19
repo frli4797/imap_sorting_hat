@@ -1,0 +1,18 @@
+name: Nuc09 runner smoke test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, nuc09]
+    timeout-minutes: 5
+    steps:
+      - name: Verify the runner and Docker daemon
+        env:
+          RUNNER_CONTEXT_NAME: ${{ runner.name }}
+        run: |
+          test "$RUNNER_CONTEXT_NAME" = nuc09
+          docker version
