@@ -9,98 +9,135 @@
   <script src="/assets/picker.js" defer></script>
 </head>
 <body>
-  <main>
-    <h1>Mail accounts</h1>
+  <header class="account-header">
+    <div class="page-width account-bar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="currentColor"/>
+          <g fill="none" stroke="white" stroke-width="1.7">
+            <rect x="6" y="9" width="20" height="14" rx="2"/>
+            <path d="m7 11 9 6 9-6"/>
+          </g>
+        </svg>
+        ish
+      </div>
+      <div id="accounts" hidden>
+        <label class="sr-only" for="account">Select an account</label>
+        <select id="account"></select>
+        <button id="edit-imap" class="link-button" type="button" aria-controls="imap-settings" hidden>Account details</button>
+        <button id="sign-out" class="link-button" type="button">Sign out</button>
+      </div>
+    </div>
+  </header>
+  <main class="page-width">
     <p id="status" role="status">Checking your session…</p>
     <form id="sign-in" hidden>
+      <h1>Mail accounts</h1>
       <label for="credential">Account credential</label>
       <input id="credential" type="password" autocomplete="off" required>
       <button type="submit">Sign in</button>
     </form>
-    <section id="accounts" hidden>
-      <label for="account">Select an account</label>
-      <select id="account"></select>
+    <section id="imap-settings" hidden aria-labelledby="imap-title">
+      <h2 id="imap-title">IMAP settings</h2>
       <dl id="details" hidden>
         <dt>Display name</dt><dd id="display-name"></dd>
         <dt>Account ID</dt><dd id="account-id"></dd>
       </dl>
-      <button id="edit-imap" type="button" hidden>Edit IMAP settings</button>
-      <section id="imap-settings" hidden aria-labelledby="imap-title">
-        <h2 id="imap-title">IMAP settings</h2>
-        <p>The standalone sorter and daemon still read their legacy YAML settings file.</p>
-        <p id="imap-mode"></p>
-        <form id="imap-form" hidden>
-          <label for="imap-host">IMAP host</label>
-          <input id="imap-host" autocomplete="off" required>
-          <label for="imap-username">IMAP username</label>
-          <input id="imap-username" autocomplete="off" required>
-          <label for="imap-password">New IMAP password</label>
-          <input id="imap-password" type="password" autocomplete="new-password">
-          <p>Enter a new password to migrate from YAML, replace the password, or change the host or login.</p>
-          <label class="imap-option"><input id="imap-dry-run" type="checkbox">Dry-run mode</label>
-          <fieldset id="automatic-settings" hidden>
-            <legend>Automatic sorting</legend>
-            <label class="imap-option"><input id="automatic-sorting" type="checkbox">Enable scheduled passes</label>
-            <label>Poll interval in seconds
-              <input id="automatic-interval" type="number" min="30" max="86400" step="1" value="30" required>
-            </label>
-            <label class="imap-option">
-              <input id="automatic-live-moves" type="checkbox">Allow automatic moves
-            </label>
-            <p id="automatic-live-warning" role="status" hidden>
-              Automatic moves are possible when permission is saved and the daemon allows live moves.
-              The daemon applies its own startup flags and environment.
-            </p>
-            <p>Stop the legacy sorter for this mailbox before allowing automatic moves.
-              Scheduled passes can read mail and incur embedding charges in dry-run mode.</p>
-          </fieldset>
-          <fieldset data-folder-group="source_folders">
-            <legend>Source folders</legend>
-            <div class="folder-entries"></div>
-            <button type="button" class="add-folder">Add source folder</button>
-          </fieldset>
-          <fieldset data-folder-group="destination_folders">
-            <legend>Destination folders</legend>
-            <div class="folder-entries"></div>
-            <button type="button" class="add-folder">Add destination folder</button>
-          </fieldset>
-          <fieldset data-folder-group="ignore_folders">
-            <legend>Ignored folders</legend>
-            <div class="folder-entries"></div>
-            <button type="button" class="add-folder">Add ignored folder</button>
-          </fieldset>
-          <button type="button" id="test-imap">Test IMAP login</button>
-          <button type="button" id="discover-imap">Discover folders</button>
-          <section id="imap-discovery" hidden>
-            <h3>Selectable folders</h3>
-            <ul id="imap-listed-folders"></ul>
-            <p id="imap-targets"></p>
-          </section>
-          <button type="button" id="save-imap">Save IMAP settings</button>
-          <button type="button" id="rollback-imap" hidden>Return to legacy settings</button>
-        </form>
-        <button type="button" id="cancel-imap">Cancel IMAP edits</button>
-        <p id="imap-status" role="status"></p>
-      </section>
-      <section id="preview" hidden>
-        <h2>Sorting preview</h2>
-        <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
+      <p>The standalone sorter and daemon still read their legacy YAML settings file.</p>
+      <p id="imap-mode"></p>
+      <form id="imap-form" hidden>
+        <label for="imap-host">IMAP host</label>
+        <input id="imap-host" autocomplete="off" required>
+        <label for="imap-username">IMAP username</label>
+        <input id="imap-username" autocomplete="off" required>
+        <label for="imap-password">New IMAP password</label>
+        <input id="imap-password" type="password" autocomplete="new-password">
+        <p>Enter a new password to migrate from YAML, replace the password, or change the host or login.</p>
+        <label class="imap-option"><input id="imap-dry-run" type="checkbox">Dry-run mode</label>
+        <fieldset id="automatic-settings" hidden>
+          <legend>Automatic sorting</legend>
+          <label class="imap-option"><input id="automatic-sorting" type="checkbox">Enable scheduled passes</label>
+          <label>Poll interval in seconds
+            <input id="automatic-interval" type="number" min="30" max="86400" step="1" value="30" required>
+          </label>
+          <label class="imap-option">
+            <input id="automatic-live-moves" type="checkbox">Allow automatic moves
+          </label>
+          <p id="automatic-live-warning" role="status" hidden>
+            Automatic moves are possible when permission is saved and the daemon allows live moves.
+            The daemon applies its own startup flags and environment.
+          </p>
+          <p>Stop the legacy sorter for this mailbox before allowing automatic moves.
+            Scheduled passes can read mail and incur embedding charges in dry-run mode.</p>
+        </fieldset>
+        <fieldset data-folder-group="source_folders">
+          <legend>Source folders</legend>
+          <div class="folder-entries"></div>
+          <button type="button" class="add-folder">Add source folder</button>
+        </fieldset>
+        <fieldset data-folder-group="destination_folders">
+          <legend>Destination folders</legend>
+          <div class="folder-entries"></div>
+          <button type="button" class="add-folder">Add destination folder</button>
+        </fieldset>
+        <fieldset data-folder-group="ignore_folders">
+          <legend>Ignored folders</legend>
+          <div class="folder-entries"></div>
+          <button type="button" class="add-folder">Add ignored folder</button>
+        </fieldset>
+        <button type="button" id="test-imap">Test IMAP login</button>
+        <button type="button" id="discover-imap">Discover folders</button>
+        <section id="imap-discovery" hidden>
+          <h3>Selectable folders</h3>
+          <ul id="imap-listed-folders"></ul>
+          <p id="imap-targets"></p>
+        </section>
+        <button type="button" id="save-imap">Save IMAP settings</button>
+        <button type="button" id="rollback-imap" hidden>Return to legacy settings</button>
+      </form>
+      <button type="button" id="cancel-imap">Cancel IMAP edits</button>
+      <p id="imap-status" role="status"></p>
+    </section>
+    <section id="preview" aria-labelledby="preview-title" hidden>
+      <div class="preview-intro">
+        <h1 id="preview-title">Sorting preview</h1>
         <button id="preview-button" type="button">Preview sorting</button>
-        <p id="preview-status" role="status"></p>
-        <ul id="preview-results" class="message-list" role="list" aria-label="Sorting decisions" hidden></ul>
-        <button id="review-moves" type="button" hidden disabled>Review selected moves</button>
-        <button id="recover-moves" type="button" hidden>Check move status</button>
-        <p id="move-status" role="status"></p>
-        <ul id="move-results"></ul>
-        <dialog id="confirm-moves" aria-labelledby="confirm-title">
-          <h2 id="confirm-title">Confirm selected moves</h2>
-          <p id="confirm-count"></p>
-          <ul id="confirm-list" class="message-list" role="list"></ul>
+        <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
+      </div>
+      <p id="preview-status" role="status"></p>
+      <div id="preview-filters" hidden>
+        <div class="filters" role="group" aria-label="Filter sorting decisions">
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="proposed" aria-pressed="false">Proposed</button>
+          <button type="button" data-filter="skipped" aria-pressed="false">Skipped</button>
+        </div>
+        <p>Open details to read the full excerpt.</p>
+      </div>
+      <div id="inbox" hidden>
+        <div class="inbox-line inbox-head" aria-hidden="true">
+          <span>Sender</span><span>Subject &amp; excerpt</span><span>Received</span>
+          <span>Suggested folder</span><span>Confidence</span>
+        </div>
+        <ul id="preview-results" class="message-list" role="list" aria-label="Sorting decisions"></ul>
+        <p id="filter-empty" hidden>No messages match this filter.</p>
+        <footer class="selection-bar" role="group" aria-label="Move selection">
+          <strong id="selected-count" aria-live="polite">0 selected</strong>
+          <button id="clear-selection" class="link-button" type="button" disabled>Clear selection</button>
+          <button id="review-moves" class="primary" type="button" disabled>Review selected moves</button>
+        </footer>
+      </div>
+      <button id="recover-moves" type="button" hidden>Check move status</button>
+      <p id="move-status" role="status" tabindex="-1"></p>
+      <ul id="move-results"></ul>
+      <dialog id="confirm-moves" aria-labelledby="confirm-title">
+        <h2 id="confirm-title">Confirm selected moves</h2>
+        <p id="confirm-count"></p>
+        <ul id="confirm-list" class="message-list" role="list" aria-label="Selected messages" tabindex="0"></ul>
+        <footer>
           <button id="cancel-moves" type="button" autofocus>Cancel</button>
-          <button id="apply-moves" type="button">Confirm and move</button>
-        </dialog>
-      </section>
-      <button id="sign-out" type="button">Sign out</button>
+          <button id="apply-moves" class="primary" type="button">Confirm and move</button>
+        </footer>
+      </dialog>
     </section>
   </main>
 </body>

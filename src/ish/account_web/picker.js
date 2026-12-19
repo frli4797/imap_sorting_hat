@@ -12,6 +12,12 @@ const preview = document.querySelector("#preview");
 const previewButton = document.querySelector("#preview-button");
 const previewStatus = document.querySelector("#preview-status");
 const previewResults = document.querySelector("#preview-results");
+const inbox = document.querySelector("#inbox");
+const filterPanel = document.querySelector("#preview-filters");
+const filterButtons = [...filterPanel.querySelectorAll("button[data-filter]")];
+const filterEmpty = document.querySelector("#filter-empty");
+const selectedCount = document.querySelector("#selected-count");
+const clearSelection = document.querySelector("#clear-selection");
 const reviewMoves = document.querySelector("#review-moves");
 const recoverMoves = document.querySelector("#recover-moves");
 const moveStatus = document.querySelector("#move-status");
@@ -25,6 +31,7 @@ let latestPreview = null;
 let confirmation = null;
 let selection = null;
 let pendingPreview = null;
+const selectedProposals = new Set();
 
 const imapSettings = createImapSettings({
   onSessionExpired: () => showSignIn("Your session expired. Sign in again."),
@@ -47,16 +54,18 @@ const reasons = {
 const receivedTime = new Intl.DateTimeFormat(undefined, {
   year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
 });
+const shortTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
 function clearPreview() {
   pendingPreview?.abort();
   pendingPreview = null;
   preview.hidden = true;
   previewButton.disabled = false;
+  previewButton.textContent = "Preview sorting";
+  previewStatus.classList.remove("sr-only");
   previewStatus.textContent = "";
-  previewResults.hidden = true;
-  previewResults.replaceChildren();
-  resetApproval();
+  resetInbox();
   recoverMoves.hidden = true;
   recoverMoves.disabled = false;
   moveStatus.textContent = "";
@@ -93,8 +102,13 @@ async function loadAccounts() {
   account.replaceChildren(new Option("Choose an account", ""));
   account.disabled = accounts.length === 0;
   statusLine.textContent = accounts.length ? "" : "No mail accounts are registered.";
+  const names = new Map();
+  for (const { display_name: name } of accounts) names.set(name, (names.get(name) || 0) + 1);
   for (const summary of accounts) {
-    account.add(new Option(`${summary.display_name} · ${summary.id}`, summary.id));
+    const label = names.get(summary.display_name) > 1
+      ? `${summary.display_name} · ${summary.id}`
+      : summary.display_name;
+    account.add(new Option(label, summary.id));
   }
 }
 
@@ -159,10 +173,9 @@ previewButton.addEventListener("click", async () => {
   const controller = new AbortController();
   pendingPreview = controller;
   previewButton.disabled = true;
+  previewStatus.classList.remove("sr-only");
   previewStatus.textContent = "Running read-only preview…";
-  resetApproval();
-  previewResults.hidden = true;
-  previewResults.replaceChildren();
+  resetInbox();
   try {
     const response = await fetch(`/v1/accounts/${encodeURIComponent(selected)}/sorting-preview?include_review=true`, {
       method: "POST",
@@ -183,32 +196,26 @@ previewButton.addEventListener("click", async () => {
     }
     if (result.account_id !== selected) throw new Error("Unexpected preview account.");
     latestPreview = result;
-    reviewMoves.hidden = !result.decisions.some((decision) => decision.proposal_id);
+    previewButton.textContent = "Refresh preview";
     const { examined, proposed, skipped } = result.counts;
     const summary = examined
       ? `${examined} examined · ${proposed} proposed · ${skipped} skipped.`
       : "No unread messages found in the preview.";
     previewStatus.textContent = summary + (result.limit_reached ? " A preview limit was reached." : "");
-    for (const decision of result.decisions) {
-      const row = messageCard(decision);
-      if (decision.proposal_id) {
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.value = decision.proposal_id;
-        const subject = decision.review?.subject || "message with no subject";
-        const sender = decision.review?.sender;
-        checkbox.setAttribute("aria-label", `Select ${subject}${sender ? ` by ${sender}` : ""} from ${decision.source_folder} to ${decision.destination}`);
-        checkbox.addEventListener("change", updateReviewButton);
-        const label = document.createElement("label");
-        label.className = "message-select";
-        label.append(checkbox, "Select move");
-        row.append(label);
-      }
-      previewResults.append(row);
+    previewStatus.classList.toggle("sr-only", Boolean(examined && !result.limit_reached));
+    previewResults.replaceChildren(...result.decisions.map(messageRow));
+    for (const button of filterButtons) {
+      const label = { all: "All", proposed: "Proposed", skipped: "Skipped" }[button.dataset.filter];
+      const count = { all: examined, proposed, skipped }[button.dataset.filter];
+      button.textContent = `${label} (${count})`;
     }
-    previewResults.hidden = result.decisions.length === 0;
+    inbox.hidden = filterPanel.hidden = !result.decisions.length;
   } catch {
-    if (pendingPreview === controller) previewStatus.textContent = "Could not run the sorting preview.";
+    if (pendingPreview === controller) {
+      resetInbox();
+      previewStatus.classList.remove("sr-only");
+      previewStatus.textContent = "Could not run the sorting preview.";
+    }
   } finally {
     if (pendingPreview === controller) {
       pendingPreview = null;
@@ -236,40 +243,144 @@ function messageDetails(title, text) {
   return details;
 }
 
-function messageCard(item) {
-  const row = document.createElement("li");
+function messageContext(item, date) {
   const review = item.review || {};
-  const identity = document.createElement("div");
-  const subject = messageLine("h3", review.subject || "(No subject)", "message-subject");
-  subject.dir = "auto";
+  const context = document.createElement("div");
   const sender = messageLine("p", review.sender || "Sender unavailable");
   sender.dir = "auto";
-  const received = messageLine("p", "Received ");
-  const date = new Date(review.received_at || "");
-  if (Number.isNaN(date.getTime())) {
-    received.append("time unavailable");
-  } else {
-    const time = messageLine("time", receivedTime.format(date));
-    time.dateTime = review.received_at;
-    received.append(time);
-  }
-  identity.append(subject, sender, received, messageLine("p", `Source: ${item.source_folder}`));
-
-  const decision = document.createElement("div");
-  const confidence = item.confidence === null ? "unavailable" : `${Math.round(item.confidence * 100)}%`;
-  decision.append(
-    messageLine("p", item.destination ? `Move to ${item.destination}` : "Skip", "message-decision"),
-    messageLine("p", `Confidence: ${confidence}`),
+  context.append(
+    sender,
+    messageLine("p", `Received: ${date ? receivedTime.format(date) : "time unavailable"}`),
   );
-  if (!item.destination) decision.append(messageLine("p", reasons[item.reason] || item.reason));
+  return context;
+}
 
-  row.append(identity, decision);
-  const details = document.createElement("div");
-  details.className = "message-details";
-  if (review.excerpt) details.append(messageDetails("Show excerpt", review.excerpt));
-  else details.append(messageLine("p", "Excerpt unavailable"));
-  details.append(messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`));
-  row.append(details);
+function messageExcerpt(item) {
+  const excerpt = messageLine("p", item.review?.excerpt || "Excerpt unavailable", "full-excerpt");
+  excerpt.dir = "auto";
+  return excerpt;
+}
+
+function messageDate(item) {
+  const date = new Date(item.review?.received_at || "");
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function confidenceText(item) {
+  return Number.isFinite(item.confidence) ? `${Math.round(item.confidence * 100)}%` : "Unavailable";
+}
+
+function messageRow(item, index) {
+  const row = document.createElement("li");
+  const line = document.createElement("div");
+  line.className = "inbox-line";
+  row.className = item.proposal_id ? "inbox-row" : "inbox-row skipped";
+  row.dataset.result = item.proposal_id ? "proposed" : "skipped";
+  const review = item.review || {};
+  const subject = review.subject || "(No subject)";
+  const sender = review.sender || "Sender unavailable";
+  const address = sender.match(/^(.+?)\s*<([^<>]+)>$/);
+  const date = messageDate(item);
+
+  const selectionCell = document.createElement("div");
+  selectionCell.className = "row-select";
+  if (item.proposal_id) {
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = item.proposal_id;
+    checkbox.setAttribute("aria-label", `Select ${subject} by ${sender} from ${item.source_folder} to ${item.destination}`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedProposals.add(item.proposal_id);
+      else selectedProposals.delete(item.proposal_id);
+      row.classList.toggle("selected", checkbox.checked);
+      updateSelection();
+    });
+    const label = document.createElement("label");
+    label.append(checkbox);
+    selectionCell.append(label);
+  }
+
+  const from = document.createElement("div");
+  from.className = "row-sender";
+  const shortSender = messageLine("strong", address ? address[1] : sender, "truncate");
+  shortSender.dir = "auto";
+  from.append(shortSender);
+  if (address) from.append(messageLine("span", address[2], "sender-address truncate"));
+
+  const subjectCell = document.createElement("div");
+  subjectCell.className = "row-subject";
+  const title = messageLine("h2", subject);
+  title.dir = "auto";
+  const snippet = messageLine("p", review.excerpt || "Excerpt unavailable", "row-snippet truncate");
+  snippet.dir = "auto";
+  subjectCell.append(title, snippet);
+
+  const received = document.createElement("div");
+  received.className = "row-time";
+  if (date) {
+    const time = document.createElement("time");
+    time.dateTime = review.received_at;
+    time.setAttribute("aria-label", `Received ${receivedTime.format(date)}`);
+    time.append(messageLine("strong", shortTime.format(date)), messageLine("span", shortDate.format(date), "received-date"));
+    received.append(time);
+  } else {
+    received.append("Time unavailable");
+  }
+
+  const destination = document.createElement("div");
+  destination.className = "row-destination";
+  destination.append(messageLine("strong", item.destination || "Skip"));
+  if (!item.destination) destination.append(messageLine("p", reasons[item.reason] || item.reason, "skip-reason"));
+  destination.append(messageLine("p", `From ${item.source_folder}`, "truncate"));
+
+  const confidence = document.createElement("div");
+  confidence.className = "row-score";
+  confidence.append(messageLine("strong", confidenceText(item)), messageLine("span", " confidence", "confidence-label"));
+  if (Number.isFinite(item.confidence)) {
+    const meter = document.createElement("meter");
+    meter.min = 0;
+    meter.max = 1;
+    meter.value = item.confidence;
+    meter.setAttribute("aria-hidden", "true");
+    confidence.append(meter);
+  }
+
+  const toggle = messageLine("button", "Details", "row-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-label", `Details for ${subject}`);
+  const extra = messageContext(item, date);
+  extra.className = "row-details";
+  extra.id = `message-details-${index}`;
+  extra.hidden = true;
+  extra.append(messageLine("p", `Source: ${item.source_folder}`));
+  if (item.destination) extra.append(messageLine("p", `Move to ${item.destination}`));
+  extra.append(
+    messageExcerpt(item),
+    messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`),
+  );
+  toggle.setAttribute("aria-controls", extra.id);
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", () => {
+    extra.hidden = !extra.hidden;
+    toggle.setAttribute("aria-expanded", String(!extra.hidden));
+  });
+
+  line.append(selectionCell, from, subjectCell, received, destination, confidence, toggle);
+  row.append(line, extra);
+  return row;
+}
+
+function confirmationItem(item) {
+  const row = document.createElement("li");
+  row.append(
+    messageLine("h3", item.review?.subject || "(No subject)"),
+    messageContext(item, messageDate(item)),
+    messageLine("p", `${item.source_folder} → ${item.destination}`, "confirm-destination"),
+    messageLine("p", `Confidence: ${confidenceText(item)}`),
+  );
+  if (item.review?.excerpt) row.append(messageDetails("Show excerpt", item.review.excerpt));
+  else row.append(messageExcerpt(item));
+  row.append(messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`));
   return row;
 }
 
@@ -280,16 +391,46 @@ function dismissConfirmation() {
   confirmList.replaceChildren();
 }
 
-function resetApproval() {
+function resetInbox() {
   latestPreview = null;
   dismissConfirmation();
-  reviewMoves.hidden = true;
-  reviewMoves.disabled = true;
+  selectedProposals.clear();
+  inbox.hidden = filterPanel.hidden = true;
+  previewResults.replaceChildren();
+  showFilter("all");
+  updateSelection();
 }
 
-function updateReviewButton() {
-  reviewMoves.disabled = !latestPreview || !previewResults.querySelector("input:checked");
+function updateSelection() {
+  selectedCount.textContent = `${selectedProposals.size} selected`;
+  reviewMoves.disabled = clearSelection.disabled = selectedProposals.size === 0;
 }
+
+function showFilter(filter) {
+  for (const button of filterButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.filter === filter));
+  }
+  let visible = 0;
+  for (const row of previewResults.children) {
+    row.hidden = filter !== "all" && row.dataset.result !== filter;
+    if (!row.hidden) visible += 1;
+  }
+  filterEmpty.hidden = filter === "all" || visible > 0;
+}
+
+for (const button of filterButtons) {
+  button.addEventListener("click", () => showFilter(button.dataset.filter));
+}
+
+clearSelection.addEventListener("click", () => {
+  selectedProposals.clear();
+  for (const box of previewResults.querySelectorAll("input:checked")) {
+    box.checked = false;
+    box.closest(".inbox-row").classList.remove("selected");
+  }
+  updateSelection();
+  filterPanel.querySelector('[aria-pressed="true"]').focus();
+});
 
 function describeMove(item) {
   return `${item.source_folder} UID ${item.uid} → ${item.destination}`;
@@ -297,12 +438,11 @@ function describeMove(item) {
 
 reviewMoves.addEventListener("click", () => {
   if (!latestPreview || !selection) return;
-  const ids = Array.from(previewResults.querySelectorAll("input:checked"), (box) => box.value);
-  const items = latestPreview.decisions.filter((item) => ids.includes(item.proposal_id));
+  const items = latestPreview.decisions.filter((item) => selectedProposals.has(item.proposal_id));
   if (!items.length) return;
-  confirmation = { selection, previewId: latestPreview.preview_id, ids };
+  confirmation = { selection, previewId: latestPreview.preview_id, ids: items.map((item) => item.proposal_id) };
   confirmCount.textContent = `Move ${items.length} selected message(s) in ${displayName.textContent}?`;
-  confirmList.replaceChildren(...items.map(messageCard));
+  confirmList.replaceChildren(...items.map(confirmationItem));
   confirmMoves.showModal();
 });
 
@@ -350,12 +490,12 @@ async function submitMoves() {
   const previous = sessionStorage.getItem(storageKey);
   const key = crypto.randomUUID();
   sessionStorage.setItem(storageKey, key);
-  for (const box of previewResults.querySelectorAll("input")) box.disabled = true;
-  resetApproval();
+  resetInbox();
   previewButton.disabled = true;
   recoverMoves.hidden = false;
   recoverMoves.disabled = true;
   moveStatus.textContent = "Applying selected moves…";
+  moveStatus.focus();
   moveResults.replaceChildren();
   try {
     const response = await fetch(

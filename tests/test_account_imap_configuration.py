@@ -677,7 +677,7 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             page.get_by_role("button", name="Sign in").click()
             picker = page.get_by_label("Select an account")
             picker.select_option(entries[0].id)
-            edit = page.get_by_role("button", name="Edit IMAP settings")
+            edit = page.get_by_role("button", name="Account details")
             edit.click()
             host = page.get_by_label("IMAP host")
             username = page.get_by_label("IMAP username")
