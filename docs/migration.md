@@ -342,7 +342,7 @@ Choose one registration per mailbox before you restore live permission.
 **Caution** Login and folder checks contact IMAP. A preview can send message excerpts to
 OpenAI and incur charges. Use these checks only with permission.
 
-1. Open **Edit IMAP settings**.
+1. Open **Account details**.
 2. Test the login.
 3. List the folders.
 4. Check the sources, ignored folders and destination leaves.

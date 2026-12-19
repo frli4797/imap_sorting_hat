@@ -43,7 +43,7 @@ The login test and folder search contact IMAP. They do not fetch messages, chang
 or call OpenAI.
 
 1. Select the account.
-2. Choose **Edit IMAP settings**.
+2. Choose **Account details**.
 3. Enter the new settings.
 4. Test the login.
 5. Check the folders that the server returns.
@@ -103,7 +103,7 @@ These controls apply to imported accounts. Ask your operator to start the
 charges. Allow live moves only after the [operator cutover](migration.md#switch-to-registry-automatic-sorting).
 
 1. Select the imported account.
-2. Choose **Edit IMAP settings**.
+2. Choose **Account details**.
 3. In **Automatic sorting**, select **Enable scheduled passes**.
 4. Keep the 30-second interval or enter a value from 30 to 86400.
 5. Keep **Dry-run mode** on.
@@ -144,6 +144,17 @@ ish accounts preview "$ACCOUNT_ID"
 Each preview trains a model in memory. The [sample limits](api.md#preview-limits) can
 change the scores compared with the standalone sorter.
 
+In the web interface, check the sender, subject and received time for each message.
+Check the source folder, decision and confidence. Use **All**, **Proposed** or
+**Skipped** to filter the list. Open **Details** for the full sender, received date,
+folder paths and excerpt. Open **IMAP details** to see the UID and UIDVALIDITY.
+
+Choose **Refresh preview** to scan again. A new preview clears the selection.
+Changing accounts, signing out or saving settings also clears the selection.
+
+The received time uses the browser's time zone. Some messages have no excerpt in the
+sample. The account CLI shows mailbox identifiers and decisions.
+
 An empty list means the scan succeeded. If no source folder is available, check the
 folder names and repeat the folder search.
 
@@ -157,12 +168,15 @@ Proposals expire after ten minutes. Run a new preview after any settings change.
 
 ### Confirm in the web interface
 
-1. Select the proposals.
-2. Choose **Review selected moves**.
-3. Check each source folder, message UID and destination.
-4. Choose **Confirm and move** to move the selected messages.
+1. Select the checkbox for each message you want to move.
+2. Check the selection count at the bottom of the list.
+3. Choose **Review selected moves**.
+4. Check the message details and destination for each selected move.
+5. Choose **Confirm and move** to move the selected messages.
 
-If you cancel before confirmation, the messages stay in place.
+Filters keep earlier selections. The confirmation includes every selected message.
+Choose **Clear selection** to clear all checkboxes. If you cancel before confirmation,
+the messages stay in place.
 
 ### Confirm from the CLI
 

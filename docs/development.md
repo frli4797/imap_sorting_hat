@@ -48,11 +48,12 @@ python -m pytest -q tests
 
 ## Browser regressions
 
-The six browser tests use temporary registries and local HTTP. They check these tasks.
+The seven browser tests use temporary registries and local HTTP. They check these tasks.
 
 - Select an account.
-- Run a preview and switch accounts while it runs.
-- Confirm, cancel and recover approvals.
+- Review email details and switch accounts while a preview runs.
+- Expand excerpts, confirm selected moves, cancel and recover approvals.
+- Filter and review selections at desktop, tablet and phone widths.
 - Edit, test and discover IMAP settings.
 - Save an imported account's automatic schedule.
 - Check manual dry-run protection and automatic move permissions in the same account.
@@ -70,7 +71,7 @@ executable.
 
 For the full suite with browser tests, run
 `ISH_TEST_BROWSER=1 python -m pytest -ra tests`. The
-[CI workflow](../.github/workflows/main.yaml) requires all six browser tests to pass.
+[CI workflow](../.github/workflows/main.yaml) requires all seven browser tests to pass.
 
 ## Live simulation
 

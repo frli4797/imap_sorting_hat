@@ -446,25 +446,59 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
 
     fixture = approval_fixture
     account = fixture.accounts[0].id
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"][1].body = '<img src="https://tracking.example.test/pixel"> literal preview text'
+    snapshot = deepcopy(mailbox.folders)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
-        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page = browser.new_page(viewport={"width": 320, "height": 720})
         page.goto(approval_url)
         page.get_by_label("Account credential").fill(fixture.tokens[0])
         page.get_by_role("button", name="Sign in").click()
         picker = page.get_by_label("Select an account")
         picker.select_option(account)
         page.get_by_role("button", name="Preview sorting").click()
-        page.get_by_role("checkbox", name="Select UID 1 from INBOX to INBOX/Work/A").check()
+        checkbox = page.get_by_role(
+            "checkbox", name="Select Invoice by private@example.test from INBOX to INBOX/Work/A",
+        )
+        checkbox.check()
+        invoice = page.locator("#preview-results li").filter(has_text="Invoice")
+        expect(invoice.locator(".row-sender")).to_have_text("private@example.test")
+        expect(invoice.locator("time")).to_have_attribute("datetime", "2026-12-19T09:30:00+00:00")
+        details = invoice.locator(".row-details")
+        expect(details).to_be_hidden()
+        invoice.get_by_role("button", name="Details for Invoice").click()
+        expect(details.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        expect(invoice.locator("img")).to_have_count(0)
+        identifiers = invoice.get_by_text("UID 1 · UIDVALIDITY 31", exact=True)
+        expect(identifiers).to_have_count(1)
+        expect(identifiers).to_be_hidden()
+        invoice.get_by_text("IMAP details").click()
+        expect(identifiers).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert mailbox.folders == snapshot
         assert not fixture.mailboxes[0].native_moves
         review = page.get_by_role("button", name="Review selected moves")
         review.click()
         dialog = page.get_by_role("dialog")
         expect(dialog).to_contain_text("Move 1 selected message(s) in Work?")
-        expect(dialog).to_contain_text("INBOX UID 1 → INBOX/Work/A")
+        expect(dialog).to_contain_text("Invoice")
+        expect(dialog).to_contain_text("INBOX → INBOX/Work/A")
+        expect(dialog.get_by_text("Memo", exact=True)).to_have_count(0)
+        assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
+        dialog.get_by_text("Show excerpt").click()
+        expect(dialog.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        assert mailbox.folders == snapshot
+        assert page.evaluate("localStorage.length + sessionStorage.length") == 0
         dialog.get_by_role("button", name="Cancel").click()
         expect(dialog).to_be_hidden()
+        expect(page.locator("#confirm-list")).to_be_empty()
+        expect(checkbox).to_be_checked()
         assert not fixture.mailboxes[0].native_moves
+        review.click()
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(page.locator("#confirm-list")).to_be_empty()
 
         path = fixture.root / "alice" / "settings.yaml"
         original_config = path.read_text()
@@ -475,8 +509,8 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         assert not fixture.mailboxes[0].native_moves
         path.write_text(original_config)
 
-        page.get_by_role("button", name="Preview sorting").click()
-        page.get_by_role("checkbox", name="Select UID 1 from INBOX to INBOX/Work/A").check()
+        page.get_by_role("button", name="Refresh preview").click()
+        checkbox.check()
         review.click()
         # Forward the request to the server, then drop the response to the page.
         def lose_response(route):
@@ -491,9 +525,184 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
 
         page.reload()
         picker.select_option(account)
-        page.get_by_role("button", name="Check move status").click()
+        with page.expect_response(lambda response: "/operations/" in response.url) as recovered:
+            page.get_by_role("button", name="Check move status").click()
+        operation = recovered.value.json()
+        assert all("review" not in item for item in operation["items"])
+        assert [(item["uid"], item["destination"]) for item in operation["items"]] == [(1, "INBOX/Work/A")]
+        for text in ("private@example.test", "Invoice", "literal preview text"):
+            assert text not in recovered.value.text()
         expect(page.locator("#move-results")).to_contain_text("INBOX UID 1 → INBOX/Work/A — Moved")
+        expect(page.locator("#move-results")).not_to_contain_text("literal preview text")
+        assert page.evaluate("Object.values(sessionStorage).every(value => !value.includes('Invoice'))")
         assert len(fixture.mailboxes[0].native_moves) == 1
+        browser.close()
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, approval_url, monkeypatch, tmp_path):
+    """Keep row details independent of move selection at desktop, tablet and phone widths."""
+    from cryptography.fernet import Fernet
+    from playwright.sync_api import expect, sync_playwright
+
+    key = tmp_path / "imap.key"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    source = mailbox.folders["INBOX"]
+    source[1].subject = "Invoice from the station"
+    source[1].from_addr = "Nordic Rail <tickets@rail.example.test>"
+    source[1].body = "Your return journey is booked. The train departs from platform 8."
+    source[9] = source.pop(1)
+    source[2].subject = "Memo about the library"
+    source[2].from_addr = "City Library <news@library.example.test>"
+    source[2].body = "Join us on Saturday for a book swap and a short talk on local history."
+    long_address = "dispatch@" + "long-subdomain." * 7 + "example.test"
+    destination = "INBOX/Work/" + "QuarterlyStatements" * 6
+    mailbox.folders[destination] = mailbox.folders.pop("INBOX/Work/B")
+    mailbox.generations[destination] = mailbox.generations.pop("INBOX/Work/B")
+    source[2].from_addr = f"City Library <{long_address}>"
+    for uid, subject, sender, excerpt in (
+        (4, "Invoice for December supplies", "North Supply <orders@supply.example.test>",
+         "We received your monthly payment. Your next invoice is due in January."),
+        (5, "Ambiguous lunch invitation", "Alex Lind <alex@friends.example.test>",
+         "I will be in town on Thursday. Do you have time for lunch?"),
+        (6, "Invoice for the return journey", "Nordic Rail <tickets@rail.example.test>",
+         "We reserved a window seat on the 17:20 train. You can change your seat."),
+        (7, "Invoice for our winter workshop", "Studio North <team@studio.example.test>",
+         "The design workshop opens on Wednesday. Please confirm your travel dates."),
+        (8, "Memo with the weekend forecast", "City Library <news@library.example.test>",
+         "Thanks for your RSVP. Bring a jacket for the outdoor session."),
+    ):
+        source[uid] = message(subject)
+        source[uid].from_addr = sender
+        source[uid].body = excerpt
+    snapshot = deepcopy(mailbox.folders)
+    screenshot_dir = os.environ.get("ISH_TEST_SCREENSHOTS")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+        page = browser.new_page(viewport={"width": 1366, "height": 860}, locale="en-GB", timezone_id="Europe/Stockholm")
+        page.goto(approval_url)
+        page.get_by_label("Account credential").fill(fixture.tokens[0])
+        page.get_by_role("button", name="Sign in").click()
+        page.get_by_label("Select an account").select_option(fixture.accounts[0].id)
+        page.get_by_role("button", name="Preview sorting").click()
+        rows = page.locator("#preview-results > li")
+        invoice = rows.filter(has_text=source[9].subject)
+        memo = rows.filter(has_text=source[2].subject)
+        skipped = rows.filter(has_text=source[5].subject)
+        all_messages = page.get_by_role("button", name="All (7)")
+        proposed = page.get_by_role("button", name="Proposed (6)")
+        skips = page.get_by_role("button", name="Skipped (1)")
+        count = page.locator("#selected-count")
+        review = page.get_by_role("button", name="Review selected moves")
+        expect(all_messages).to_have_attribute("aria-pressed", "true")
+        expect(skipped.get_by_role("checkbox")).to_have_count(0)
+        expect(skipped.get_by_text("Low confidence")).to_be_visible()
+        expect(invoice.locator("meter")).to_have_count(1)
+        expect(review).to_be_disabled()
+        toggle = memo.get_by_role("button", name=f"Details for {source[2].subject}")
+        toggle.focus()
+        page.keyboard.press("Enter")
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(memo.get_by_text(source[2].from_addr, exact=True)).to_be_visible()
+        expect(memo.get_by_text(destination, exact=True)).to_be_visible()
+        expect(memo.get_by_text(f"Move to {destination}", exact=True)).to_be_visible()
+        expect(memo.get_by_text("Received:", exact=False)).to_contain_text("10:30")
+        expect(count).to_have_text("0 selected")
+        page.keyboard.press("Space")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        invoice.get_by_role("checkbox").focus()
+        page.keyboard.press("Space")
+        memo.get_by_role("checkbox").check()
+
+        for width, layout_columns in ((1366, 7), (790, 5), (390, 3), (320, 3)):
+            page.set_viewport_size({"width": width, "height": 860})
+            all_messages.click()
+            page.evaluate("window.scrollTo(0, 0)")
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            columns = rows.first.locator(".inbox-line").evaluate(
+                "row => getComputedStyle(row).gridTemplateColumns.split(' ').length"
+            )
+            assert columns == layout_columns
+            expect(page.locator(".inbox-head")).to_be_visible(visible=width == 1366)
+            expect(review).to_be_in_viewport(ratio=1)
+            expect(page.get_by_role("button", name="Clear selection")).to_be_in_viewport(ratio=1)
+            expect(count).to_have_text("2 selected")
+            expect(invoice.get_by_role("checkbox")).to_be_checked()
+            if screenshot_dir:
+                page.screenshot(path=Path(screenshot_dir) / f"inbox-{width}.png", animations="disabled")
+            proposed.click()
+            expect(skipped).to_be_hidden()
+            expect(proposed).to_have_attribute("aria-pressed", "true")
+            skips.click()
+            expect(invoice).to_be_hidden()
+            expect(memo).to_be_hidden()
+            expect(skips).to_have_attribute("aria-pressed", "true")
+            expect(count).to_have_text("2 selected")
+            review.click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog).to_contain_text("Move 2 selected message(s) in Work?")
+            expect(dialog.locator("#confirm-list > li")).to_have_count(2)
+            expect(dialog).to_contain_text(source[2].subject)
+            expect(dialog).to_contain_text(destination)
+            expect(dialog).to_contain_text(source[2].from_addr)
+            expect(dialog.get_by_role("button", name="Confirm and move")).to_be_in_viewport(ratio=1)
+            assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
+            if screenshot_dir and width == 320:
+                page.screenshot(path=Path(screenshot_dir) / "confirmation-320.png", animations="disabled")
+            dialog.get_by_role("button", name="Cancel").click()
+            expect(review).to_be_focused()
+            expect(count).to_have_text("2 selected")
+            expect(page.locator("#confirm-list")).to_be_empty()
+            assert mailbox.folders == snapshot
+
+        page.emulate_media(color_scheme="dark")
+        all_messages.click()
+        if screenshot_dir:
+            page.screenshot(path=Path(screenshot_dir) / "inbox-320-dark.png", animations="disabled")
+        skips.click()
+        page.get_by_role("button", name="Clear selection").click()
+        expect(skips).to_be_focused()
+        expect(count).to_have_text("0 selected")
+        all_messages.click()
+        expect(invoice.get_by_role("checkbox")).not_to_be_checked()
+        expect(memo.get_by_role("checkbox")).not_to_be_checked()
+        invoice.get_by_role("checkbox").check()
+        page.get_by_role("button", name="Refresh preview").click()
+        expect(all_messages).to_have_attribute("aria-pressed", "true")
+        expect(count).to_have_text("0 selected")
+        expect(invoice.get_by_role("checkbox")).not_to_be_checked()
+
+        invoice.get_by_role("checkbox").check()
+        page.get_by_role("button", name="Account details").click()
+        expect(page.get_by_label("IMAP host")).to_be_focused()
+        page.get_by_label("New IMAP password").fill("synthetic-browser-password")
+        page.get_by_role("button", name="Save IMAP settings").click()
+        expect(page.locator("#preview-status")).to_have_text("Settings changed. Run a new preview.")
+        expect(rows).to_have_count(0)
+        expect(count).to_have_text("0 selected")
+        fixture.apply.assert_not_called()
+        page.get_by_role("button", name="Cancel IMAP edits").click()
+        page.get_by_role("button", name="Preview sorting").click()
+        invoice_box = invoice.get_by_role("checkbox")
+        memo_box = memo.get_by_role("checkbox")
+        invoice_box.check()
+        memo_box.check()
+        selected_ids = {invoice_box.input_value(), memo_box.input_value()}
+        skips.click()
+        review.click()
+        with page.expect_request(lambda request: request.url.endswith("/apply")) as submitted:
+            page.get_by_role("button", name="Confirm and move").click()
+        payload = submitted.value.post_data_json
+        assert payload["confirm"] is True
+        assert len(payload["proposal_ids"]) == 2 and set(payload["proposal_ids"]) == selected_ids
+        expect(page.locator("#move-status")).to_contain_text("Dry-run mode blocked")
+        assert mailbox.folders == snapshot
         browser.close()
 
 

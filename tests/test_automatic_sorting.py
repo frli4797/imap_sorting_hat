@@ -336,7 +336,7 @@ def test_picker_saves_automatic_sorting_for_selected_imported_account(automatic_
         page.get_by_label("Account credential").fill(fixture.tokens[0])
         page.get_by_role("button", name="Sign in").click()
         page.get_by_label("Select an account").select_option(fixture.accounts[0].id)
-        page.get_by_role("button", name="Edit IMAP settings").click()
+        page.get_by_role("button", name="Account details").click()
 
         enabled = page.get_by_label("Enable scheduled passes")
         live = page.get_by_label("Allow automatic moves")
@@ -521,7 +521,7 @@ def test_picker_distinguishes_manual_dry_run_from_automatic_moves(automatic_fixt
         page.get_by_label("Account credential").fill(fixture.tokens[0])
         page.get_by_role("button", name="Sign in").click()
         page.get_by_label("Select an account").select_option(fixture.accounts[0].id)
-        page.get_by_role("button", name="Edit IMAP settings").click()
+        page.get_by_role("button", name="Account details").click()
         expect(page.get_by_text("Manual approvals are blocked by dry-run.")).to_be_visible(timeout=2000)
         expect(page.get_by_text("Automatic moves are possible", exact=False)).to_be_visible(timeout=2000)
         expect(page.get_by_label("Allow automatic moves")).to_be_checked()

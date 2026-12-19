@@ -188,14 +188,15 @@ function createImapSettings({ onSessionExpired, onSave }) {
       }
       const result = await response.json();
       if (active !== controller) return;
-      if (response.ok) onSuccess(result);
-      else {
-        if (result.code === "configuration_changed" || result.code === "revision_conflict") {
-          password.value = "";
-          clearDiscovery();
-        }
-        status.textContent = result.error || "IMAP request failed.";
+      if (response.ok) {
+        onSuccess(result);
+        return true;
       }
+      if (result.code === "configuration_changed" || result.code === "revision_conflict") {
+        password.value = "";
+        clearDiscovery();
+      }
+      status.textContent = result.error || "IMAP request failed.";
     } catch {
       if (active === controller) status.textContent = "Could not reach the account API.";
     } finally {
@@ -206,14 +207,14 @@ function createImapSettings({ onSessionExpired, onSave }) {
     }
   }
 
-  edit.addEventListener("click", () => {
+  edit.addEventListener("click", async () => {
     cancel();
     panel.hidden = false;
-    request("", "GET", null, (settings) => {
+    const opened = await request("", "GET", null, (settings) => {
       render(settings);
       status.textContent = "";
-      host.focus();
     });
+    if (opened) host.focus();
   });
   document.querySelector("#cancel-imap").addEventListener("click", () => {
     cancel();

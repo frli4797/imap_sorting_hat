@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -56,11 +57,15 @@ class PreviewMailbox(FakeImapClient):
 
     def fetch(self, uids, data):
         self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
-        if not self.readonly or any(not item.startswith(b"BODY.PEEK[") for item in data):
+        if not self.readonly or any(item != b"INTERNALDATE" and not item.startswith(b"BODY.PEEK[") for item in data):
             self.add_flags(uids, [b"\\Seen"])
         parts = super().fetch(uids, data)
         return {
-            uid: {key + b"<0>": message[key] for key in (HEADER_KEY, BODY_KEY)}
+            uid: {
+                **{key + b"<0>": message[key] for key in (HEADER_KEY, BODY_KEY)},
+                **({b"INTERNALDATE": datetime(2026, 12, 19, 10, 30, tzinfo=timezone(timedelta(hours=1)))}
+                   if b"INTERNALDATE" in data else {}),
+            }
             for uid, message in parts.items()
         }
 
@@ -140,10 +145,105 @@ def preview_fixture(tmp_path, monkeypatch):
                            imap_factory=imap_factory)
 
 
-def request_preview(client, account, token=None):
+def request_preview(client, account, token=None, *, include_review=False):
     """Invoke the authenticated preview route as an HTTP client would."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return client.post(f"/v1/accounts/{account}/sorting-preview", headers=headers, json={})
+    query = {"include_review": "true"} if include_review else {}
+    return client.post(f"/v1/accounts/{account}/sorting-preview", headers=headers, json={}, query_string=query)
+
+
+def test_review_context_stays_in_the_authorized_preview(preview_fixture, caplog):
+    """Review overlapping UIDs with the right mailbox data and no stored text."""
+    fixture = preview_fixture
+    alice, bob = fixture.accounts
+    fixture.mailboxes[1].folders["INBOX"][1].body = "second mailbox only"
+    snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
+    with fixture.app.test_client() as client:
+        assert request_preview(client, bob.id, fixture.tokens[0], include_review=True).status_code == 404
+        fixture.runner.assert_not_called()
+        for index, (account, token) in enumerate(zip((alice, bob), fixture.tokens)):
+            response = request_preview(client, account.id, token, include_review=True)
+            assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+            rows = {row["uid"]: row for row in response.json["decisions"]}
+            assert rows[1]["review"] == {
+                "sender": "private@example.test", "subject": "Invoice",
+                "received_at": "2026-12-19T09:30:00+00:00",
+                "excerpt": ("private mail body", "second mailbox only")[index],
+            }
+            assert rows[2]["review"]["subject"] == "Ambiguous" and not rows[2].get("proposal_id")
+            history = client.get(
+                f"/v1/accounts/{account.id}/previews/{response.json['preview_id']}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert history.status_code == 200
+            assert history.json["proposals"][0]["proposal_id"] == rows[1]["proposal_id"]
+            assert "review" not in history.json["proposals"][0]
+            mailbox = fixture.mailboxes[index]
+            assert len(mailbox.fetches) == 3
+            assert all(readonly for _, readonly in mailbox.selections)
+            source, uids, fields = mailbox.fetches[0]
+            assert source == "INBOX" and set(uids) == {1, 2}
+            assert fields == (
+                b"BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC BCC)]<0.4096>",
+                b"BODY.PEEK[]<0.65536>", b"INTERNALDATE",
+            )
+            assert all(b"INTERNALDATE" not in fields for _, _, fields in mailbox.fetches[1:])
+    with fixture.registry._connect() as db:
+        persisted = "\n".join(db.iterdump())
+    for text in ("private@example.test", "private mail body", "second mailbox only", "Invoice"):
+        assert text not in persisted and text not in caplog.text
+    assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots
+
+
+def test_review_handles_partial_mime_and_leaves_scoring_input_unchanged(preview_fixture):
+    """Decode bounded plain text and leave unusable display fields empty."""
+    fixture = preview_fixture
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    mailbox = fixture.mailboxes[0]
+    headers = (
+        b"From: =?utf-8?Q?Jos=C3=A9?= <sender@example.test>\r\n"
+        b"Subject: =?utf-8?Q?Invoice_=E2=9C=93?= " + b"S" * 700 + b"\r\n"
+        b"Date: Sat, 01 Jan 2000 01:00:00 +0000\r\n"
+    )
+    multipart = (
+        b"Content-Type: multipart/alternative; boundary=example\r\n\r\n"
+        b"--example\r\nContent-Type: text/html\r\n\r\n<img src='https://invalid.test'>\r\n"
+        b"--example\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf=C3=A9 " + b"X" * 70000
+    )
+
+    def fetch(uids, fields):
+        messages = mailbox.fetch(uids, fields)
+        if mailbox.selected_folder == "INBOX":
+            # Simulate oversized literals, a truncated multipart and invalid metadata.
+            messages[1][HEADER_KEY + b"<0>"] = headers
+            messages[1][BODY_KEY + b"<0>"] = multipart
+            messages[2][HEADER_KEY + b"<0>"] = b"Subject: =?bogus?Q?Bad=FF?=\r\n"
+            messages[2][BODY_KEY + b"<0>"] = (
+                b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+                b"<script>hidden</script><p>Caf&eacute; HTML only</p><img src='https://invalid.test'>"
+            )
+            messages[2][b"INTERNALDATE"] = b"invalid date"
+        return messages
+
+    fixture.clients["alice.example.test"].fetch.side_effect = fetch
+    with fixture.app.test_client() as client:
+        default = request_preview(client, account, token)
+        assert default.status_code == 200
+        embedding_inputs = fixture.embeddings.call_args_list
+        fixture.embeddings.reset_mock()
+        reviewed = request_preview(client, account, token, include_review=True)
+    assert reviewed.status_code == 200
+    assert fixture.embeddings.call_args_list
+    assert [entry.kwargs["input"] for entry in fixture.embeddings.call_args_list] == [
+        entry.kwargs["input"] for entry in embedding_inputs
+    ]
+    rows = {row["uid"]: row["review"] for row in reviewed.json["decisions"]}
+    assert rows[1]["sender"] == "José <sender@example.test>"
+    assert rows[1]["subject"] == "Invoice ✓ " + "S" * 229 + "…"
+    assert rows[1]["excerpt"] == "Café " + "X" * 314 + "…"
+    assert rows[1]["received_at"] == "2026-12-19T09:30:00+00:00"
+    assert rows[2] == {"sender": None, "subject": "Bad�", "received_at": None, "excerpt": "Café HTML only"}
 
 
 def test_preview_preserves_mailbox_and_legacy_data_with_overlapping_uids(preview_fixture, caplog):
@@ -163,6 +263,7 @@ def test_preview_preserves_mailbox_and_legacy_data_with_overlapping_uids(preview
             for decision in decisions.values():
                 assert decision["source_folder"] == "INBOX"
                 assert decision["uidvalidity"] == (31, 82)[index]
+                assert "review" not in decision
             assert decisions[1]["destination"] == ("INBOX/Work/A", "INBOX/Work/B")[index]
             assert decisions[1]["reason"] == "confident"
             assert decisions[1]["confidence"] > 0.65
@@ -508,6 +609,8 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
 
     fixture = preview_fixture
     first = fixture.accounts[0]
+    fixture.mailboxes[0].folders["INBOX"][1].from_addr = "first-account@example.test"
+    fixture.mailboxes[1].folders["INBOX"][1].from_addr = "second-account@example.test"
     # Give Alice a second account with a separate path and a distinguishable mailbox.
     second_config = fixture.root / "settings-second.yaml"
     second_config.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
@@ -518,16 +621,16 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
     from ish.preview_runner import ERRORS, MAX_DESTINATIONS
     from ish.sorting_preview import preview_account
 
-    def slow_preview(registry, owner, account):
+    def slow_preview(registry, owner, account, **kwargs):
         if account == first.id:
             waiting.set()
             if not release.wait(timeout=15):
                 raise TimeoutError("test did not release first preview")
             try:
-                return preview_account(registry, owner, account)
+                return preview_account(registry, owner, account, **kwargs)
             finally:
                 completed.set()
-        return preview_account(registry, owner, account)
+        return preview_account(registry, owner, account, **kwargs)
 
     fixture.runner.side_effect = slow_preview
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
@@ -541,7 +644,7 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             page.get_by_label("Account credential").fill(fixture.tokens[0])
             page.get_by_role("button", name="Sign in").click()
             picker = page.get_by_label("Select an account")
-            preview = page.get_by_role("button", name="Preview sorting")
+            preview = page.locator("#preview-button")
             status = page.locator("#preview-status")
             picker.select_option(first.id)
             expect(page.get_by_text("Preview may send message text", exact=False)).to_be_visible()
@@ -553,15 +656,27 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             expect(page.locator("#account-id")).to_have_text(second.id)
             preview.click()
             expect(status).to_have_text("2 examined · 1 proposed · 1 skipped.")
-            expect(page.get_by_role("cell", name="Move to INBOX/Work/B")).to_be_visible()
-            expect(page.get_by_role("cell", name="Skip", exact=True)).to_be_visible()
-            assert page.locator("#preview-results").get_by_role("cell", name="82").count() == 2
+            expect(page.get_by_text("INBOX/Work/B", exact=True)).to_be_visible()
+            expect(page.get_by_text("Skip", exact=True)).to_be_visible()
+            expect(page.get_by_text("Invoice", exact=True)).to_be_visible()
+            expect(page.get_by_text("UIDVALIDITY 82", exact=False).first).to_be_hidden()
 
             release.set()
             assert completed.wait(timeout=8)
-            assert f"{preview_url}/v1/accounts/{first.id}/sorting-preview" in cancelled
-            expect(page.get_by_role("cell", name="Move to INBOX/Work/B")).to_be_visible()
-            expect(page.get_by_role("cell", name="Move to INBOX/Work/A")).to_have_count(0)
+            assert f"{preview_url}/v1/accounts/{first.id}/sorting-preview?include_review=true" in cancelled
+            expect(page.get_by_text("INBOX/Work/B", exact=True)).to_be_visible()
+            expect(page.get_by_text("INBOX/Work/A", exact=True)).to_have_count(0)
+            expect(page.locator(".row-sender").filter(has_text="first-account@example.test")).to_have_count(0)
+            expect(page.locator(".row-sender").filter(has_text="second-account@example.test")).to_be_visible()
+            page.get_by_role("checkbox", name="Select Invoice by second-account@example.test", exact=False).check()
+            page.get_by_role("button", name="Review selected moves").click()
+            expect(page.get_by_role("dialog")).to_contain_text("second-account@example.test")
+            # A selection change must clear even the open confirmation.
+            picker.evaluate("(select, id) => { select.value = id; select.dispatchEvent(new Event('change')); }", first.id)
+            expect(page.locator("#confirm-list")).to_be_empty()
+            expect(page.locator("#confirm-moves")).to_be_hidden()
+            expect(page.locator("#preview-results")).to_be_empty()
+            picker.select_option(second.id)
 
             folders = fixture.mailboxes[1].folders
             original_flags = {uid: item.flags.copy() for uid, item in folders["INBOX"].items()}
@@ -570,6 +685,7 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
                     item.flags.add(b"\\Seen")
                 preview.click()
                 expect(status).to_have_text("No unread messages found in the preview.")
+                expect(page.locator("#preview-results")).to_be_empty()
                 folders["Renamed"] = folders.pop("INBOX")
                 preview.click()
                 expect(status).to_have_text("No configured source folders are available to scan.")
@@ -586,6 +702,11 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             finally:
                 for folder in added:
                     del folders[folder]
+            preview.click()
+            expect(page.locator(".row-sender").filter(has_text="second-account@example.test")).to_be_visible()
+            page.get_by_role("button", name="Sign out").click()
+            expect(page.locator("#preview-results")).to_be_empty()
+            expect(page.locator("#confirm-list")).to_be_empty()
             browser.close()
     finally:
         release.set()
