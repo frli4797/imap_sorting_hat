@@ -20,6 +20,7 @@ COPY pyproject.toml ./
 COPY README.md .
 COPY LICENSE .
 COPY src/ src/
+COPY web/ web/
 RUN pip install --no-deps . && pip check
 
 # ============================

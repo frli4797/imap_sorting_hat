@@ -27,11 +27,15 @@ ish = "ish.cli:main"
 requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["ish", "ish.account_web"]
+
+[tool.setuptools.package-dir]
+ish = "src/ish"
+"ish.account_web" = "web"
 
 [tool.setuptools.package-data]
-ish = ["account_web/*.html", "account_web/*.css", "account_web/*.js"]
+"ish.account_web" = ["*.html", "*.css", "*.js"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

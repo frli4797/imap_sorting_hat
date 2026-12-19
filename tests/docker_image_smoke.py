@@ -29,7 +29,7 @@ def wait_for_picker(server):
     while server.poll() is None and time.monotonic() < deadline:
         try:
             status, body = request("/")
-            assert status == 200 and b"picker.js" in body
+            assert status == 200 and b'<script type="module" src="/assets/picker.js">' in body
             return
         except OSError:
             time.sleep(0.2)
@@ -63,7 +63,10 @@ def main():
         with subprocess.Popen(command, env=env) as server:
             try:
                 wait_for_picker(server)
-                for asset in ("picker.css", "picker.js", "imap-settings.js"):
+                for asset in (
+                    "picker.html", "picker.css", "picker.js", "account-api.js",
+                    "imap-settings.js", "sorting-review.js", "message-review.js",
+                ):
                     status, body = request(f"/assets/{asset}")
                     assert status == 200 and body, asset
                 assert request("/v1/accounts")[0] == 401

@@ -1,0 +1,57 @@
+const accountsPath = "/v1/accounts";
+
+function accountPath(id) {
+  return `${accountsPath}/${encodeURIComponent(id)}`;
+}
+
+function jsonRequest(method, payload, signal) {
+  return {
+    method,
+    signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+}
+
+/** Send same-origin requests. Views handle responses in their account context. */
+export const accountApi = {
+  signIn(token) {
+    return fetch("/session", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  },
+
+  signOut() {
+    return fetch("/session", { method: "DELETE" });
+  },
+
+  listAccounts() {
+    return fetch(accountsPath);
+  },
+
+  getAccount(id) {
+    return fetch(accountPath(id));
+  },
+
+  preview(id, signal) {
+    return fetch(`${accountPath(id)}/sorting-preview?include_review=true`, jsonRequest("POST", {}, signal));
+  },
+
+  applyMoves(id, previewId, proposalIds, key) {
+    return fetch(`${accountPath(id)}/previews/${encodeURIComponent(previewId)}/apply`, jsonRequest("POST", {
+      confirm: true,
+      proposal_ids: proposalIds,
+      idempotency_key: key,
+    }));
+  },
+
+  operation(id, key) {
+    return fetch(`${accountPath(id)}/operations/${encodeURIComponent(key)}`);
+  },
+
+  imap(id, path, method, payload, signal) {
+    const options = payload ? jsonRequest(method, payload, signal) : { method, signal };
+    return fetch(`${accountPath(id)}/imap${path}`, options);
+  },
+};

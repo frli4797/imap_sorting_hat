@@ -90,8 +90,9 @@ classification.
 
 ## Account API
 
-The [WSGI app](../src/ish/account_api.py) serves the
-[web interface](../src/ish/account_web/) and [account CLI](../src/ish/account_cli.py).
+The [WSGI app](../src/ish/account_api.py) serves the [web picker](../web/).
+The picker and [account CLI](../src/ish/account_cli.py) use the same
+[versioned account API](api.md).
 The [registry](../src/ish/account_registry.py) identifies the owner from a bearer token
 or browser session. List and detail requests return only that owner's summaries. They
 need no IMAP, OpenAI or sorter connection.

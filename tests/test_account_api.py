@@ -96,10 +96,20 @@ def test_browser_session_over_http(url, accounts):
         page = browser.get(url, timeout=5)
         assert page.status_code == 200
         assert 'id="account"' in page.text
-        script = browser.get(f"{url}/assets/picker.js", timeout=5)
-        assert script.status_code == 200
-        assert 'fetch("/v1/accounts")' in script.text
-        assert 'fetch(`/v1/accounts/' in script.text
+        assert '<script type="module" src="/assets/picker.js">' in page.text
+        assets = {
+            "picker.js": "javascript",
+            "account-api.js": "javascript",
+            "imap-settings.js": "javascript",
+            "sorting-review.js": "javascript",
+            "message-review.js": "javascript",
+            "picker.css": "text/css",
+        }
+        for asset, mime in assets.items():
+            response = browser.get(f"{url}/assets/{asset}", timeout=5)
+            assert response.status_code == 200 and response.content, asset
+            assert mime in response.headers["Content-Type"], asset
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
         assert browser.get(f"{url}/v1/accounts", timeout=5).status_code == 401
         assert browser.post(f"{url}/session", headers=auth("invalid"), timeout=5).status_code == 401
 
@@ -123,6 +133,47 @@ def test_browser_session_over_http(url, accounts):
         assert browser.delete(f"{url}/session", timeout=5).status_code == 204
         assert registry.owner_for_session(session) is None
         assert browser.get(f"{url}/v1/accounts", timeout=5).status_code == 401
+
+
+def test_picker_prefers_checkout_over_legacy_assets(accounts, monkeypatch, tmp_path):
+    """Keep the picker available after an editable upgrade leaves a legacy directory."""
+    registry, _, _ = accounts
+    package = tmp_path / "src" / "ish"
+    legacy = package / "account_web"
+    legacy.mkdir(parents=True)
+    (legacy / ".DS_Store").write_bytes(b"ignored legacy file")
+    (tmp_path / "pyproject.toml").touch()
+    web = tmp_path / "web"
+    web.mkdir()
+    assets = {
+        "/": ("picker.html", b'<script type="module" src="/assets/picker.js"></script>'),
+        "/assets/picker.js": ("picker.js", b'import "./account-api.js";'),
+        "/assets/account-api.js": ("account-api.js", b'export const accountsPath = "/v1/accounts";'),
+    }
+    for name, body in assets.values():
+        (web / name).write_bytes(body)
+    monkeypatch.setattr("ish.account_api.__file__", str(package / "account_api.py"))
+
+    with create_app(registry.path).test_client() as browser:
+        for url, (_, body) in assets.items():
+            response = browser.get(url)
+            assert response.status_code == 200, url
+            assert response.data == body
+        assert browser.get("/assets/.DS_Store").status_code == 404
+
+
+def test_installed_picker_does_not_serve_neighboring_web_directory(accounts, monkeypatch, tmp_path):
+    """Keep an install with missing assets from serving an unrelated web directory."""
+    registry, _, _ = accounts
+    package = tmp_path / "site-packages" / "ish"
+    package.mkdir(parents=True)
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "picker.html").write_text("unrelated page")
+    monkeypatch.setattr("ish.account_api.__file__", str(package / "account_api.py"))
+
+    with create_app(registry.path).test_client() as browser:
+        assert browser.get("/").status_code == 404
 
 
 def test_session_expiry_and_credential_rotation(accounts, monkeypatch):
