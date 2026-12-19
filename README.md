@@ -18,6 +18,8 @@ The standalone sorter reads `settings.yaml` and can move mail automatically.
 The account API supports multiple users and accounts. Its web UI and CLI
 share settings and require explicit move approval. **Changes in the UI do
 not reconfigure a running standalone sorter.** Use only one writer per mailbox.
+After import, the API and the one-pass worker can run without the YAML file.
+The worker only simulates sorting.
 
 ## First run
 
@@ -41,6 +43,7 @@ can be wrong, and restoring a local backup cannot undo a server-side move.
 
 - [HTTP API](docs/api.md) covers authentication, endpoints, errors and retries.
 - [Architecture](docs/architecture.md) explains runtimes, storage and safety boundaries.
+- The [decision record](docs/architecture-decisions.md) explains why the runtimes share some settings and keep separate state.
 - [Development and testing](docs/development.md) covers setup, fixtures and browser checks.
 
 Based on [@kenseehart's IMAP Sorting Hat](https://github.com/kenseehart/imap_sorting_hat).

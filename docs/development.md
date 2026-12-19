@@ -13,6 +13,7 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 ISH_METRICS_PORT= python -m ish.app --help
 ish accounts --help
+ish worker --help
 ```
 
 To build a local image for development, run `docker build -t ish:local .`.
@@ -34,6 +35,8 @@ python -m pytest -q tests
 | Configuration, logging and metrics | `test_settings.py`, `test_metrics.py`, `test_sorter_diagnostics.py` |
 | Storage and Docker upgrades | `test_cache_migration.py`, `test_docker_upgrade.py` |
 | Ownership, picker and managed credentials | `test_account_api.py`, `test_account_imap_configuration.py` |
+| Registry import, credential rotation and worker simulation | `test_registry_worker.py` |
+| Compose mounts and [staging refresh](docker.md#automated-staging-refresh) | `test_docker_compose.py`, `test_staging_refresh.py` |
 | Preview, approval and retry safety | `test_sorting_preview.py`, `test_move_approval.py` |
 
 ## Browser regressions

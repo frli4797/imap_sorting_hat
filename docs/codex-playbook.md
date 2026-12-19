@@ -78,8 +78,9 @@ feature, fix, refactor, docs, test, or chore change.
 
 ## Repo-Specific Reminders
 
-- Ask Codex to use `python -m ish.app` if you want runtime command examples.
-- Ask for `--dry-run` unless you explicitly want live mailbox operations.
+- Use `ish` or `python -m ish.app` for standalone sorting, `ish accounts` for account commands and `ish worker` for one imported account simulation.
+- Use offline fixtures by default. A dry run can still contact IMAP and OpenAI.
+- [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
 - Ask for focused tests first, then the full suite if the change grows.
 - Mention `AGENTS.md` if you want Codex to follow the repo conventions strictly.
 - Ask explicitly for architecture feedback if you want Codex to surface design pressure, not just deliver the patch.
