@@ -105,18 +105,25 @@ charges. Allow live moves only after the [operator cutover](migration.md#switch-
 1. Select the imported account.
 2. Choose **Edit IMAP settings**.
 3. In **Automatic sorting**, select **Enable scheduled passes**.
-4. Set **Poll interval in seconds** from 30 to 86400.
+4. Keep the 30-second interval or enter a value from 30 to 86400.
 5. Keep **Dry-run mode** on.
 6. Choose **Save IMAP settings**.
 
 Use the CLI to make the same change.
 
 ```sh
-ish accounts imap configure "$ACCOUNT_ID" --automatic-sorting --poll-interval-seconds 300 --dry-run
+ish accounts imap configure "$ACCOUNT_ID" --automatic-sorting --dry-run
 ```
 
 After the cutover, turn off **Dry-run mode**. Select **Allow automatic moves**.
 Save the settings. For the CLI, use `--no-dry-run --automatic-live-moves`.
+
+The **Dry-run mode** checkbox applies to both manual and automatic moves. The message
+about blocked manual approvals also reflects the API service's environment.
+If the picker says automatic moves are possible, check the daemon's startup controls.
+
+One registration per mailbox can allow automatic moves. To switch registrations,
+disable automatic moves on the first account before you enable them on the second.
 
 To stop future passes, clear **Enable scheduled passes** or use
 `--no-automatic-sorting`. If a move is active, wait for the worker and retry the save.

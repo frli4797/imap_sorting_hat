@@ -133,6 +133,14 @@ The [scheduler](../src/ish/automatic_sorting.py) reads due times from the regist
 A process lock prevents two passes for one account. A SQLite transaction advances the
 due time before provider calls. A restart waits until the next due time.
 
+The registry grants one automatic live permission per canonical mailbox identity.
+The settings transaction acquires or releases it. Dispatch checks the saved
+permission again before claiming a UID. Manual approvals share the mailbox lock.
+
+The scan rotates through the current source folders. It saves the last folder and
+each visited folder's next UID ceiling with the snapshot. A UIDVALIDITY change
+resets the folder's sweep. Each pass reports partial coverage.
+
 The scheduler shares prediction and dispatch with previews and approvals. It checks
 the current revision before it publishes work. Automatic proposals are internal.
 Both move paths use the same durable claims, writer locks and operation results.

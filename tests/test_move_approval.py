@@ -375,7 +375,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
     assert registry.list_accounts("alice") == [account]
     assert registry.owner_for_token(token) == registry.owner_for_session(session) == "alice"
     with sqlite3.connect(registry.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 

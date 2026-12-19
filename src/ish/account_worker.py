@@ -27,7 +27,7 @@ def simulate_account(registry, account):
         if row is None:
             raise PreviewError("account_not_found")
         owner, = row
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (5, REGISTRY_SCHEMA_VERSION):
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (5, 6, REGISTRY_SCHEMA_VERSION):
             raise PreviewError("import_required")
     config, revision = sorting_account_config(registry, owner, account, require_imported=True)
     config["dry_run"] = True

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+from collections import Counter
 from base64 import urlsafe_b64decode
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -26,7 +27,7 @@ IMPORT_RECEIPT_IDENTITY = ("yaml-import",)
 PUBLIC_FIELDS = ("host", "username", *FOLDER_FIELDS, "dry_run")
 PROPOSED_FIELDS = frozenset((*PUBLIC_FIELDS, "password"))
 AUTOMATION_DEFAULTS = {
-    "automatic_sorting": False, "automatic_live_moves": False, "poll_interval_seconds": 300,
+    "automatic_sorting": False, "automatic_live_moves": False, "poll_interval_seconds": 30,
 }
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -43,7 +44,7 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (5, 6):
+    if version in (5, 6, 7):
         return
     if version == 4:
         _migrate_imports(db)
@@ -112,6 +113,34 @@ def _migrate_imports(db):
         sealed_embedding_key BLOB NOT NULL
     )""")
     db.execute("PRAGMA user_version = 5")
+
+
+def migrate_automatic_bindings(db):
+    """Preserve valid exclusive live opt-ins and revoke ambiguous v6 permissions."""
+    db.execute("ALTER TABLE account_automation ADD COLUMN live_binding TEXT")
+    db.execute("CREATE UNIQUE INDEX account_automation_live_binding ON account_automation(live_binding)")
+    bindings = {}
+    for account, settings, credential in db.execute(
+        """SELECT a.account_id, c.settings, c.sealed_credential FROM account_automation a
+           LEFT JOIN account_imap_configuration c ON c.account_id = a.account_id
+           WHERE a.live_moves = 1"""
+    ):
+        binding = None
+        try:
+            values = _settings(json.loads(settings))
+            if credential is not None and not values["dry_run"]:
+                binding = mailbox_binding(values)
+        except (ConfigurationError, ValueError, TypeError, KeyError):
+            pass
+        bindings[account] = binding
+
+    counts = Counter(bindings.values())
+    for account, binding in bindings.items():
+        if binding is not None and counts[binding] == 1:
+            db.execute("UPDATE account_automation SET live_binding = ? WHERE account_id = ?", (binding, account))
+        else:
+            db.execute("UPDATE account_automation SET live_moves = 0 WHERE account_id = ?", (account,))
+            db.execute("UPDATE account_imap_configuration SET version = version + 1 WHERE account_id = ?", (account,))
 
 
 def _invalid(message="Enter valid IMAP settings."):
@@ -276,6 +305,7 @@ class EffectiveConfiguration:
     legacy_credential_bound: bool
     sealed_embedding_key: bytes | None = field(default=None, repr=False)
 
+    live_binding: str | None = field(default=None, repr=False)
     automation: dict = field(default_factory=lambda: AUTOMATION_DEFAULTS.copy())
 
     @property
@@ -290,6 +320,12 @@ class EffectiveConfiguration:
     def effective_dry_run(self):
         return self.values["dry_run"] or "ISH_DRY_RUN" in os.environ
 
+    @property
+    def automatic_live_moves_possible(self):
+        """Check saved gates and ownership without assuming the daemon's environment."""
+        return (self.automation["automatic_sorting"] and self.automation["automatic_live_moves"]
+                and not self.values["dry_run"] and self.live_binding == mailbox_binding(self.values))
+
     def public(self):
         """Return the sole sanitized IMAP settings representation."""
         configured = (self.sealed_credential is not None if self.managed else
@@ -297,7 +333,9 @@ class EffectiveConfiguration:
         return {
             **self.values, "revision": self.revision, "mode": "managed" if self.managed else "legacy",
             "credential_configured": configured, "effective_dry_run": self.effective_dry_run,
-            **({"imported": True, **self.automation} if self.imported else {}),
+            "manual_effective_dry_run": self.effective_dry_run,
+            **({"imported": True, **self.automation,
+                "automatic_live_moves_possible": self.automatic_live_moves_possible} if self.imported else {}),
         }
 
 
@@ -349,16 +387,17 @@ class AccountConfigurationService:
         managed = settings is not None
         bound = not managed and _bound_legacy_identity(db, account) == (values["host"], values["username"])
         automation = AUTOMATION_DEFAULTS.copy()
-        if embedding is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+        live_binding = None
+        if embedding is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 7:
             row = db.execute(
-                "SELECT enabled, live_moves, interval_seconds FROM account_automation WHERE account_id = ?",
+                "SELECT enabled, live_moves, interval_seconds, live_binding FROM account_automation WHERE account_id = ?",
                 (account,),
             ).fetchone()
             if row:
-                enabled, live, interval = row
+                enabled, live, interval, live_binding = row
                 automation = {"automatic_sorting": bool(enabled), "automatic_live_moves": bool(live),
                               "poll_interval_seconds": interval}
-        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding, automation)
+        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding, live_binding, automation)
 
     def resolve(self, owner, account, db=None, *, require_imported=False):
         """Resolve the current snapshot without decrypting credentials."""
@@ -461,13 +500,19 @@ class AccountConfigurationService:
         if identity_changed or not enabled or imap_values["dry_run"]:
             live = False
         options["automatic_live_moves"] = live
-        if options != existing.automation or (identity_changed and enabled):
+        binding = mailbox_binding(imap_values) if live else None
+        if binding is not None and db.execute(
+            "SELECT 1 FROM account_automation WHERE live_binding = ? AND account_id != ?", (binding, account),
+        ).fetchone():
+            raise ConfigurationError(409, "automatic_mailbox_conflict",
+                                     "Automatic moves are already configured for this mailbox.")
+        if options != existing.automation or binding != existing.live_binding or (identity_changed and enabled):
             db.execute(
-                """INSERT INTO account_automation (account_id, enabled, live_moves, interval_seconds)
-                   VALUES (?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET
+                """INSERT INTO account_automation (account_id, enabled, live_moves, interval_seconds, live_binding)
+                   VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET
                    enabled = excluded.enabled, live_moves = excluded.live_moves,
-                   interval_seconds = excluded.interval_seconds, next_at = 0""",
-                (account, enabled, live, interval),
+                   interval_seconds = excluded.interval_seconds, live_binding = excluded.live_binding, next_at = 0""",
+                (account, enabled, live, interval, binding),
             )
 
     def rotate_embedding_key(self, owner, account, key_file):

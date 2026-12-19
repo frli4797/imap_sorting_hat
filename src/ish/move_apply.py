@@ -143,8 +143,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
         """Check effective settings without decrypting at each write boundary."""
         latest = service.resolve(owner, account, db, require_imported=generations is not None)
         if generations is not None and (
-            not allow_automatic or not latest.automation["automatic_sorting"]
-            or not latest.automation["automatic_live_moves"]
+            not allow_automatic or not latest.automatic_live_moves_possible or latest.live_binding != binding
         ):
             raise StaleMove("automatic_moves_disabled")
         if latest.effective_dry_run:

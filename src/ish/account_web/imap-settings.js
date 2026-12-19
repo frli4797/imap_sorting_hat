@@ -12,6 +12,7 @@ function createImapSettings({ onSessionExpired, onSave }) {
   const automatic = document.querySelector("#automatic-settings");
   const automaticEnabled = document.querySelector("#automatic-sorting");
   const automaticInterval = document.querySelector("#automatic-interval");
+  const automaticWarning = document.querySelector("#automatic-live-warning");
   const automaticLive = document.querySelector("#automatic-live-moves");
   const rollback = document.querySelector("#rollback-imap");
   const discoveries = document.querySelector("#imap-discovery");
@@ -40,6 +41,7 @@ function createImapSettings({ onSessionExpired, onSave }) {
     const blocked = !automaticEnabled.checked || dryRun.checked || identityChanged;
     if (blocked) automaticLive.checked = false;
     automaticLive.disabled = Boolean(active || blocked);
+    automaticWarning.hidden = !(snapshot?.automatic_live_moves_possible || automaticLive.checked);
   }
 
   for (const field of [automaticEnabled, dryRun]) {
@@ -128,13 +130,13 @@ function createImapSettings({ onSessionExpired, onSave }) {
     dryRun.checked = settings.mode === "legacy" || settings.dry_run;
     automatic.hidden = !settings.imported;
     automaticEnabled.checked = Boolean(settings.automatic_sorting);
-    automaticInterval.value = settings.poll_interval_seconds ?? 300;
+    automaticInterval.value = settings.poll_interval_seconds ?? 30;
     automaticLive.checked = Boolean(settings.automatic_live_moves);
     updateAutomaticControl();
     const modeMessage = settings.mode === "legacy"
       ? "This account uses legacy YAML. Saving starts managed dry-run mode unless you turn it off."
       : "This account uses managed IMAP settings.";
-    mode.textContent = modeMessage + (settings.effective_dry_run ? " Dry-run is currently enabled." : "");
+    mode.textContent = modeMessage + (settings.manual_effective_dry_run ? " Manual approvals are blocked by dry-run." : "");
     rollback.hidden = settings.mode !== "managed" || settings.imported;
     for (const group of groups) {
       group.querySelector(".folder-entries").replaceChildren();

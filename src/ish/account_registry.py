@@ -15,12 +15,12 @@ from uuid import uuid4
 import yaml
 
 from .account_configuration import (
-    ConfigurationError, migrate_imap_configuration, normalize_host,
+    ConfigurationError, migrate_automatic_bindings, migrate_imap_configuration, normalize_host,
 )
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
-REGISTRY_SCHEMA_VERSION = 6
+REGISTRY_SCHEMA_VERSION = 7
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -135,6 +135,9 @@ class AccountRegistry:
                 preview_id TEXT PRIMARY KEY NOT NULL REFERENCES sorting_previews(id) ON DELETE CASCADE,
                 training_generations TEXT NOT NULL
             )""")
+            db.execute("PRAGMA user_version = 6")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+            migrate_automatic_bindings(db)
             db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:

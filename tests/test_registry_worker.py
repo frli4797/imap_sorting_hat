@@ -222,7 +222,7 @@ def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, m
     create_app(registry.path)
     create_app(registry.path)
     with registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall() == prior
         assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
     read_yaml.assert_not_called()

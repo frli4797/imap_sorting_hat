@@ -62,17 +62,19 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
         if b"UIDNOTSTICKY" in selected:
             raise PreviewError("uidvalidity_unavailable")
         next_uid = uid_field(selected, b"UIDNEXT", "mailbox_read_failed")
-        first = max(1, next_uid - UID_WINDOW)
+        newest = next_uid - 1
+        highest = state.source_ceiling(folder, validity, newest) if unread and state is not None else newest
+        first = max(1, highest - UID_WINDOW + 1)
         found = []
-        if next_uid > 1:
-            criteria = ["UID", f"{first}:{next_uid - 1}"]
+        if highest >= first:
+            criteria = ["UID", f"{first}:{highest}"]
             if unread:
                 criteria.append("UNSEEN")
             if unread or state is not None:
                 criteria.append("UNDELETED")
             time_remaining(deadline)
             found = sorted(
-                {uid for uid in imap.search(criteria) if first <= uid < next_uid}, reverse=True
+                {uid for uid in imap.search(criteria) if first <= uid <= highest}, reverse=True
             )
         uids = found[:cap]
         time_remaining(deadline)
@@ -95,7 +97,10 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
     texts.update({uid: _message_text(messages[uid]) for uid in missing if uid in messages})
     if state is not None:
         state.remember_texts(folder, validity, texts)
-    return validity, uids, texts, (first > 1 or len(found) > cap)
+        if unread:
+            remaining_ceiling = uids[-1] - 1 if len(found) > cap else first - 1
+            state.advance_source(folder, validity, remaining_ceiling)
+    return validity, uids, texts, (highest < newest or first > 1 or len(found) > cap)
 
 
 def _embed(client, model: str, texts: list[str], deadline: float) -> list:
@@ -134,8 +139,9 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
     if not folders.scan_folders:
         raise PreviewError("sources_unavailable")
     sources = []
-    limited = len(folders.scan_folders) > MAX_SOURCE_FOLDERS
-    for folder in folders.scan_folders[:MAX_SOURCE_FOLDERS]:
+    source_folders = folders.scan_folders if state is None else state.ordered_sources(folders.scan_folders)
+    limited = len(source_folders) > MAX_SOURCE_FOLDERS
+    for folder in source_folders[:MAX_SOURCE_FOLDERS]:
         remaining = MAX_SOURCE_MESSAGES - len(sources)
         if not remaining:
             limited = True
@@ -146,6 +152,7 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
         limited |= truncated
         sources.extend((folder, validity, uid, texts.get(uid)) for uid in uids)
 
+    source_truncated = limited
     decisions = []
     training_count = 0
     destination_generations = {}
@@ -230,6 +237,7 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
         "counts": {"examined": len(decisions), "proposed": proposed,
                    "skipped": len(decisions) - proposed, "training": training_count},
         "limit_reached": limited,
+        **({"source_coverage_truncated": source_truncated} if state is not None else {}),
         "decisions": decisions,
         "_mailbox_binding": mailbox_binding(config),
         "_destination_generations": destination_generations,

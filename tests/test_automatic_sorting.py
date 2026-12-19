@@ -308,6 +308,8 @@ def test_cli_saves_automation_through_account_api(automatic_fixture, automatic_u
     monkeypatch.setenv("ISH_ACCOUNT_API_URL", automatic_url)
     monkeypatch.setenv("ISH_ACCOUNT_TOKEN", fixture.tokens[0])
     capsys.readouterr()
+    assert main(["imap", "configure", account, "--automatic-sorting"]) == 0
+    assert json.loads(capsys.readouterr().out)["poll_interval_seconds"] == 30
     assert main(["imap", "configure", account, "--automatic-sorting", "--poll-interval-seconds", "75"]) == 0
     saved = json.loads(capsys.readouterr().out)
     assert saved["automatic_sorting"] and saved["poll_interval_seconds"] == 75
@@ -337,6 +339,7 @@ def test_picker_saves_automatic_sorting_for_selected_imported_account(automatic_
         dry_run = page.get_by_label("Dry-run mode")
         save = page.get_by_role("button", name="Save IMAP settings")
         expect(enabled).not_to_be_checked()
+        expect(interval).to_have_value("30")
         expect(live).to_be_disabled()
         enabled.check()
         interval.fill("95")
@@ -407,10 +410,8 @@ def test_second_owner_cannot_dispatch_to_mailbox_held_by_another_writer(automati
     from ish.account_mailbox import mailbox_binding
 
     fixture = automatic_fixture
-    enable_live(fixture)
     settings(fixture, 1, host="alice.example.test", username="alice", password="test-password")
     enable_live(fixture, 1)
-    settings(fixture, 0, automatic_sorting=False)
     service = AccountConfigurationService(fixture.registry)
     binding = mailbox_binding({"host": "alice.example.test", "username": "alice"})
     with service.write_lock("alice", fixture.accounts[0].id), service.operation_lock("mailbox", binding):
@@ -430,3 +431,252 @@ def test_invalid_threshold_and_uidvalidity_fail_before_dispatch(automatic_fixtur
     fixture.mailboxes[0].generations["INBOX"] = 0
     assert tick(fixture, 1030, live=True)[account]["status"] == "uidvalidity_unavailable"
     assert not fixture.mailboxes[0].native_moves
+
+
+def test_conflicting_live_schedules_are_rejected_and_can_handoff(automatic_fixture):
+    from ish.automatic_sorting import run_account
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    work = ["INBOX/Work/A", "INBOX/Work/B"]
+    final = ["Final/C", "Final/D"]
+    for folder, subject in zip(final, ("Invoice", "Memo")):
+        mailbox.folders[folder] = {uid: message(subject, [b"\\Seen"]) for uid in (1, 2)}
+        mailbox.generations[folder] = 31
+    for folder in work:
+        for msg in mailbox.folders[folder].values():
+            msg.flags.add(b"\\Seen")
+
+    next_uids = {folder: max(entries) + 1 for folder, entries in mailbox.folders.items()}
+
+    def move(uids, destination):
+        source = mailbox.selected_folder
+        uid, = uids
+        destination_uid = next_uids[destination]
+        next_uids[destination] += 1
+        mailbox.native_moves.append((source, uid, destination))
+        mailbox.folders[destination][destination_uid] = mailbox.folders[source].pop(uid)
+        mailbox.ack = f"{mailbox.generations[destination]} {uid} {destination_uid}".encode()
+        return b"Completed"
+
+    fixture.clients["alice.example.test"].move.side_effect = move
+    settings(fixture, 0, source_folders=["INBOX", *final])
+    bob = settings(fixture, 1, host="ALICE.example.test", username="alice", password="test-password",
+                   source_folders=work, destination_folders=final, automatic_sorting=True, poll_interval_seconds=30)
+    enable_live(fixture, 0)
+    with fixture.app.test_client() as client:
+        blocked = client.patch(
+            f"/v1/accounts/{fixture.accounts[1].id}/imap",
+            headers={"Authorization": f"Bearer {fixture.tokens[1]}"},
+            json={"revision": bob["revision"], "automatic_live_moves": True, "dry_run": False},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json["code"] == "automatic_mailbox_conflict"
+        assert fixture.accounts[0].id not in blocked.get_data(as_text=True)
+
+    for now in (1000, 1030):
+        for index, owner in enumerate(("alice", "bob")):
+            run_account(fixture.registry, owner, fixture.accounts[index].id, now=now, allow_live=True)
+    assert len(mailbox.native_moves) == 2
+
+    settings(fixture, 0, automatic_sorting=False)
+    enable_live(fixture, 1)
+    tick(fixture, 1060, live=True)
+    assert len(mailbox.native_moves) == 4
+    assert {move[2] for move in mailbox.native_moves[-2:]} == set(final)
+
+
+def test_api_dry_run_reports_manual_protection_when_daemon_can_move(automatic_fixture, monkeypatch):
+    fixture = automatic_fixture
+    monkeypatch.setenv("ISH_DRY_RUN", "1")
+    saved = settings(fixture, 0, automatic_sorting=True, automatic_live_moves=True, dry_run=False)
+    assert saved["effective_dry_run"] is True
+    assert saved["manual_effective_dry_run"] is True
+    assert saved["automatic_live_moves_possible"] is True
+    assert tick(fixture, 1000, live=True)[fixture.accounts[0].id]["status"] == "dry_run"
+
+    monkeypatch.delenv("ISH_DRY_RUN")
+    settings(fixture, 0, poll_interval_seconds=30)
+    tick(fixture, 1030, live=True)
+    assert fixture.mailboxes[0].native_moves
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_distinguishes_manual_dry_run_from_automatic_moves(automatic_fixture, automatic_url, monkeypatch):
+    from playwright.sync_api import expect, sync_playwright
+
+    fixture = automatic_fixture
+    monkeypatch.setenv("ISH_DRY_RUN", "1")
+    enable_live(fixture)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+        page = browser.new_page()
+        page.goto(automatic_url)
+        page.get_by_label("Account credential").fill(fixture.tokens[0])
+        page.get_by_role("button", name="Sign in").click()
+        page.get_by_label("Select an account").select_option(fixture.accounts[0].id)
+        page.get_by_role("button", name="Edit IMAP settings").click()
+        expect(page.get_by_text("Manual approvals are blocked by dry-run.")).to_be_visible(timeout=2000)
+        expect(page.get_by_text("Automatic moves are possible", exact=False)).to_be_visible(timeout=2000)
+        expect(page.get_by_label("Allow automatic moves")).to_be_checked()
+        page.get_by_label("Allow automatic moves").uncheck()
+        page.get_by_role("button", name="Save IMAP settings").click()
+        expect(page.locator("#imap-status")).to_have_text("IMAP settings saved.")
+        expect(page.get_by_text("Automatic moves are possible", exact=False)).to_be_hidden()
+        browser.close()
+
+
+@pytest.mark.parametrize("first_queue_full", [False, True])
+def test_automatic_scan_reaches_later_folders_after_restart(automatic_fixture, monkeypatch, first_queue_full):
+    from ish.account_registry import AccountRegistry
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    sources = [f"Queue{index:02d}" for index in range(2 if first_queue_full else 13)]
+    for name in sources:
+        mailbox.folders[name] = {}
+        mailbox.generations[name] = 31
+    if first_queue_full:
+        mailbox.folders[sources[0]] = {uid: message("Ambiguous") for uid in range(1, 41)}
+    mailbox.folders[sources[-1]][1] = message("Invoice")
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.65")
+    settings(fixture, 0, source_folders=sources)
+    enable_live(fixture)
+    first = tick(fixture, 1000, live=True)[fixture.accounts[0].id]
+    assert not mailbox.native_moves
+    fixture.registry = AccountRegistry(fixture.registry.path)
+    tick(fixture, 1030, live=True)
+    assert mailbox.native_moves == [(sources[-1], 1, "INBOX/Work/A")]
+    assert first["source_coverage_truncated"] is True
+
+
+def test_source_uid_cursor_reaches_older_mail_and_resets_on_uidvalidity_change(automatic_fixture, monkeypatch):
+    from ish.account_registry import AccountRegistry
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"] = {1: message("Invoice"), **{
+        uid: message("Ambiguous") for uid in range(1001, 1041)
+    }}
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.65")
+    enable_live(fixture)
+    tick(fixture, 1000, live=True)
+    assert not mailbox.native_moves
+    fixture.registry = AccountRegistry(fixture.registry.path)
+    tick(fixture, 1030, live=True)
+    assert mailbox.native_moves == [("INBOX", 1, "INBOX/Work/A")]
+
+    # A new source generation must restart at the newest UID.
+    tick(fixture, 1060, live=True)
+    mailbox.generations["INBOX"] += 1
+    mailbox.folders["INBOX"][1040] = message("Memo", [b"\\Flagged"])
+    tick(fixture, 1090, live=True)
+    assert mailbox.native_moves[-1] == ("INBOX", 1040, "INBOX/Work/B")
+
+
+def test_concurrent_live_opt_ins_allow_exactly_one_registration(automatic_fixture):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    fixture = automatic_fixture
+    settings(fixture, 0, automatic_sorting=True)
+    settings(fixture, 1, automatic_sorting=True, host="alice.example.test.", username="alice",
+             password="test-password")
+    both_ready = Barrier(2, timeout=5)
+
+    def opt_in(index):
+        url = f"/v1/accounts/{fixture.accounts[index].id}/imap"
+        headers = {"Authorization": f"Bearer {fixture.tokens[index]}"}
+        with fixture.app.test_client() as client:
+            revision = client.get(url, headers=headers).json["revision"]
+            both_ready.wait()
+            response = client.patch(url, headers=headers, json={
+                "revision": revision, "dry_run": False, "automatic_live_moves": True,
+            })
+            return index, response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(opt_in, (0, 1)))
+    assert sorted(results.values()) == [200, 409]
+    winner = next(index for index, code in results.items() if code == 200)
+    loser = 1 - winner
+    fixture.registry.check_schema()
+    assert settings(fixture, winner, dry_run=False)["automatic_live_moves_possible"] is True
+    assert settings(fixture, loser, dry_run=False)["automatic_live_moves_possible"] is False
+    settings(fixture, winner, host="bob.example.test", username="another-login", password="new-test-password")
+    enable_live(fixture, loser)
+    assert settings(fixture, loser, dry_run=False)["automatic_live_moves_possible"] is True
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_v6_upgrade_preserves_interval_and_revokes_ambiguous_live_claims(automatic_fixture, conflict):
+    from ish.account_api import create_app
+
+    fixture = automatic_fixture
+    if conflict:
+        settings(fixture, 1, host="alice.example.test", username="alice", password="test-password")
+    settings(fixture, 0, automatic_sorting=True, poll_interval_seconds=300, dry_run=False)
+    settings(fixture, 1, automatic_sorting=True, poll_interval_seconds=90, dry_run=False)
+    with fixture.registry._connect() as db:
+        db.execute("DROP INDEX account_automation_live_binding")
+        db.execute("ALTER TABLE account_automation DROP COLUMN live_binding")
+        db.execute("UPDATE account_automation SET live_moves = 1")
+        db.execute("PRAGMA user_version = 6")
+    fixture.app = create_app(fixture.registry.path, secure_cookie=False)
+    fixture.registry.check_schema()
+    for index, interval in enumerate((300, 90)):
+        url = f"/v1/accounts/{fixture.accounts[index].id}/imap"
+        with fixture.app.test_client() as client:
+            result = client.get(url, headers={"Authorization": f"Bearer {fixture.tokens[index]}"}).json
+        assert result["automatic_sorting"] is True
+        assert result["poll_interval_seconds"] == interval
+        assert result["automatic_live_moves"] is (not conflict)
+        assert result["automatic_live_moves_possible"] is (not conflict)
+    results = tick(fixture, 1000, live=True)
+    assert {result["status"] for result in results.values()} == ({"dry_run"} if conflict else {"complete"})
+
+
+def test_default_schedule_is_30_seconds_and_custom_interval_survives_edits(automatic_fixture):
+    from ish.account_registry import AccountRegistry
+
+    fixture = automatic_fixture
+    alice, bob = (account.id for account in fixture.accounts)
+    assert settings(fixture, 0, automatic_sorting=True)["poll_interval_seconds"] == 30
+    assert settings(fixture, 1, automatic_sorting=True, poll_interval_seconds=300)["poll_interval_seconds"] == 300
+    assert set(tick(fixture, 1000)) == {alice, bob}
+    assert settings(fixture, 1, dry_run=True)["poll_interval_seconds"] == 300
+    fixture.registry = AccountRegistry(fixture.registry.path)
+    fixture.registry.check_schema()
+    assert tick(fixture, 1029) == {}
+    assert set(tick(fixture, 1030)) == {alice}
+    assert set(tick(fixture, 1299)) == {alice}
+    assert set(tick(fixture, 1300)) == {bob}
+
+
+def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_fixture):
+    from test_sorting_preview import message, request_preview
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    sources = [f"Queue{index:02d}" for index in range(13)]
+    for name in sources:
+        mailbox.folders[name] = {}
+        mailbox.generations[name] = 31
+    mailbox.folders[sources[-1]][1] = message("Invoice")
+    settings(fixture, 0, source_folders=sources)
+    enable_live(fixture)
+    account = fixture.accounts[0].id
+    assert tick(fixture, 1000)[account]["proposed"] == 0
+    assert tick(fixture, 1030)[account]["proposed"] == 1
+    assert tick(fixture, 1060, live=True)[account]["proposed"] == 0
+    with fixture.app.test_client() as client:
+        for _ in range(2):
+            preview = request_preview(client, account, fixture.tokens[0]).json
+            assert preview["limit_reached"] and preview["counts"]["proposed"] == 0
+            assert "source_coverage_truncated" not in preview
+    assert not mailbox.native_moves
+    assert tick(fixture, 1090, live=True)[account]["proposed"] == 1
+    assert mailbox.native_moves == [(sources[-1], 1, "INBOX/Work/A")]

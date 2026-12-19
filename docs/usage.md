@@ -84,7 +84,8 @@ cache files or model files.
 ## Run registry automatic sorting
 
 Use this daemon to poll [imported accounts](migration.md#import-settings-into-the-account-registry).
-Import and registry upgrade leave scheduled passes off. The daemon starts in dry-run mode.
+New imports start with scheduled passes off. The daemon starts in dry-run mode.
+An account with no saved interval becomes due 30 seconds after each pass starts.
 
 **Caution** Each enabled pass can read mail and send excerpts to OpenAI. Embedding
 requests can incur charges. Keep the registry directory private. It holds cached text.
@@ -102,16 +103,22 @@ operator key and IMAP host policy as the API. Use the same registry directory an
 database filename across processes. Start one scheduler per registry. Use the
 one-pass worker for separate simulations. Imported accounts need no YAML mount.
 
-The daemon checks settings, folders and UIDVALIDITY on each pass. It uses the
-[preview sample limits](api.md#preview-limits). Older unread messages can fall
-outside the sample. Up to four accounts can run in parallel. One account's
-pass remains separate from its next pass. After a delayed pass, the daemon
-checks whether that account is due again.
+The daemon checks settings, folders and UIDVALIDITY on each pass. It checks up to
+12 source folders and 40 unread messages per pass. It rotates through folders and
+bounded UID ranges across passes and restarts. A new UIDVALIDITY starts a fresh scan
+of that folder. Each UID sweep returns to new mail after it reaches the oldest range.
+
+Check `source_coverage_truncated` in the log to see if a pass covered only part of the
+source folders or UID ranges. `limit_reached` includes training sample limits.
+
+Up to four accounts can run in parallel. After a delayed pass, the daemon checks
+whether that account is due again.
 
 Only start with `--allow-live-moves` after the
 [cutover checks](migration.md#switch-to-registry-automatic-sorting).
 An account also needs **Allow automatic moves** and dry-run mode off.
-Any value of `ISH_DRY_RUN` in the daemon environment blocks moves.
+Any value of `ISH_DRY_RUN` in the daemon environment blocks automatic moves.
+The API service applies its own environment to manual approvals.
 
 Check automatic operation IDs in the daemon log. Use
 `ish accounts operation "$ACCOUNT_ID" "$OPERATION_ID"` to recover an interrupted pass.

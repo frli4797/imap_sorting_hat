@@ -52,7 +52,7 @@ def _sort_account(registry, service, owner, account, snapshot, allow_live):
     from .sorting_preview import simulate_sorting
 
     deadline = time.monotonic() + DEADLINE_SECONDS
-    dry_run = snapshot.effective_dry_run or not allow_live or not snapshot.automation["automatic_live_moves"]
+    dry_run = snapshot.effective_dry_run or not allow_live or not snapshot.automatic_live_moves_possible
     config, revision = service.network_config(
         owner, account, require_imported=True, expected_revision=snapshot.revision,
         include_embeddings=True, require_writable=not dry_run,
@@ -62,10 +62,14 @@ def _sort_account(registry, service, owner, account, snapshot, allow_live):
     latest = service.resolve(owner, account, require_imported=True)
     if latest.revision != revision or not latest.automation["automatic_sorting"]:
         raise PreviewError("configuration_changed")
-    if result["counts"]["training"]:
-        state.save()
+    state.save()
     time_remaining(deadline)
-    summary = {"status": "dry_run" if dry_run else "complete", **result["counts"]}
+    summary = {
+        "status": "dry_run" if dry_run else "complete",
+        "source_coverage_truncated": result["source_coverage_truncated"],
+        "limit_reached": result["limit_reached"],
+        **result["counts"],
+    }
     if dry_run or not result["counts"]["proposed"]:
         return summary
 

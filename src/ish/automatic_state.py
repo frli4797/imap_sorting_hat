@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import stat
+from bisect import bisect_right
 
 import numpy as np
 import sklearn
@@ -27,14 +28,15 @@ class AutomaticState:
         scope = json.dumps([account, mailbox_binding(config), dry_run])
         digest = hashlib.sha256(scope.encode()).hexdigest()
         self.path = registry.path.with_name(f".{registry.path.name}.automatic-state-{digest}")
-        self.previous_texts, self.previous_vectors, self.previous_model = self._load()
+        self.previous_texts, self.previous_vectors, self.previous_model, coverage = self._load()
+        self.last_source, self.source_positions = coverage
         self.texts = {}
         self.vectors = {}
         self.model = None
 
     def _load(self):
         """Read only a private operator-owned snapshot from the current profile."""
-        empty = ({}, {}, None)
+        empty = ({}, {}, None, ("", {}))
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -47,12 +49,42 @@ class AutomaticState:
             if info.st_size > MAX_STATE_BYTES:
                 return empty
             try:
-                profile, texts, vectors, model = pickle.load(file)
-                if profile == self.profile and isinstance(texts, dict) and isinstance(vectors, dict):
-                    return texts, vectors, model
+                profile, texts, vectors, model, *extra = pickle.load(file)
+                coverage = extra[0] if extra else ("", {})
+                last_source, positions = coverage
+                if isinstance(last_source, str) and isinstance(positions, dict):
+                    if profile == self.profile and isinstance(texts, dict) and isinstance(vectors, dict):
+                        return texts, vectors, model, coverage
+                    return (*empty[:3], coverage)
             except Exception:
                 pass  # The snapshot is discretionary and can be rebuilt.
         return empty
+
+    def ordered_sources(self, folders):
+        """Resume after the last visited folder, even when LIST order changes."""
+        ordered = sorted(set(folders))
+        start = bisect_right(ordered, self.last_source)
+        self.source_positions = {
+            folder: self.source_positions[folder] for folder in ordered if folder in self.source_positions
+        }
+        return ordered[start:] + ordered[:start]
+
+    def source_ceiling(self, folder, validity, newest):
+        """Resume a bounded UID sweep only in the same generation."""
+        position = self.source_positions.get(folder)
+        if isinstance(position, tuple) and len(position) == 2:
+            generation, ceiling = position
+            if generation == validity and type(ceiling) is int and 1 <= ceiling <= newest:
+                return ceiling
+        return newest
+
+    def advance_source(self, folder, validity, remaining_ceiling):
+        """Save the next UID range or wrap to the newest messages on the next visit."""
+        self.last_source = folder
+        if remaining_ceiling > 0:
+            self.source_positions[folder] = (validity, remaining_ceiling)
+        else:
+            self.source_positions.pop(folder, None)
 
     def cached_text(self, folder, validity, uid):
         """Reuse only parsed text from the current UID namespace."""
@@ -121,9 +153,15 @@ class AutomaticState:
         fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             with os.fdopen(fd, "wb") as file:
-                pickle.dump((self.profile, self.texts, self.vectors, self.model), file)
+                coverage = (self.last_source, self.source_positions)
+                texts = self.texts if self.model is not None else self.previous_texts
+                vectors = self.vectors if self.model is not None else self.previous_vectors
+                model = self.model if self.model is not None else self.previous_model
+                pickle.dump((self.profile, texts, vectors, model, coverage), file)
                 if file.tell() > MAX_STATE_BYTES:
-                    return
+                    file.seek(0)
+                    file.truncate()
+                    pickle.dump((self.profile, {}, {}, None, coverage), file)
             os.replace(pending, self.path)
         finally:
             pending.unlink(missing_ok=True)

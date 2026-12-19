@@ -329,9 +329,13 @@ Keep the public Host header when you configure the HTTPS reverse proxy.
 3. If an account or its history is missing, stop here.
    Check the mounts before you continue.
 
-The current image upgrades a v1 registry to schema 6. Valid registered files
-establish the legacy host and login. For a missing identity, follow
+The current image upgrades the registry to schema 7. Valid registered files
+establish the legacy host and login for v1 upgrades. For a missing identity, follow
 [identity recovery](#resolve-an-import-conflict).
+
+Stop existing registry writers before you upgrade from schema 6. The upgrade
+keeps saved poll intervals. It clears conflicting automatic move permissions.
+Choose one registration per mailbox before you restore live permission.
 
 ### Check the folders and preview
 
@@ -368,7 +372,7 @@ docker run --rm -e ISH_ACCOUNT_API_URL -e ISH_ACCOUNT_TOKEN "$ISH_IMAGE" \
 ```
 
 Repeat the last command with `ish accounts imap show "$ACCOUNT_ID"` in place of
-`ish accounts show "$ACCOUNT_ID"`. Verify that `effective_dry_run` is true. For hidden
+`ish accounts show "$ACCOUNT_ID"`. Verify that `manual_effective_dry_run` is true. For hidden
 password prompts, add `-it` to `docker run`.
 
 ## 6. Cut over or roll back
@@ -406,7 +410,8 @@ docker logs --tail 50 ish-automatic-dry-run
 For step 8, run `docker stop -t 60 ish-automatic-dry-run`.
 
 For step 9, remove `ISH_DRY_RUN` from the daemon's environment only if the
-cutover checks passed. This command leaves the running API's environment intact.
+cutover checks passed. The API can still block manual approvals through its own
+environment. The daemon uses its own environment and can move mail.
 
 ```sh
 docker compose run -d --no-deps --name ish-automatic api \
