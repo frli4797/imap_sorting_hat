@@ -1,50 +1,54 @@
 # ish · IMAP Sorting Hat
 
-**ish learns where you file email.** It trains a classifier on messages
-you've already sorted into IMAP folders and suggests a destination for
-incoming mail. You can review individual moves or run an unattended sorter.
+ish learns from email you have sorted into IMAP folders. It can suggest where to file
+unread mail or move it automatically.
 
 ## Choose how to sort
 
-| I want to… | Start here |
+| Task | Use |
 | --- | --- |
-| Try sorting on one mailbox | [Usage and features](docs/usage.md) · [Configure folders and thresholds](docs/configuration.md) |
-| Run a sorter in Docker or a simulation with Compose | [Docker guide](docs/docker.md) |
-| Sign in, switch accounts and approve moves | [Web UI and account CLI](docs/accounts.md) |
-| Import an account and run a simulation | [Registry import](docs/migration.md#import-settings-into-the-account-registry) · [Account worker](docs/usage.md#run-an-account-worker) |
-| Upgrade an existing installation | [Standalone sorter upgrade](docs/sorter-upgrade/README.md) · [Migration and rollback](docs/migration.md) |
+| Move unread mail automatically | [Standalone sorter](docs/usage.md#enable-automatic-sorting) |
+| Review each move before you approve it | [Web interface or account CLI](docs/accounts.md) |
+| Test an [imported account](docs/migration.md#import-settings-into-the-account-registry) without moving mail | [Account worker](docs/usage.md#run-an-account-worker) |
 
-The standalone sorter reads `settings.yaml` and can move mail automatically.
-The account API supports multiple users and accounts. Its web UI and CLI
-share settings and require explicit move approval. **Changes in the UI do
-not reconfigure a running standalone sorter.** Use only one writer per mailbox.
-After import, the API and the one-pass worker can run without the YAML file.
-The worker only simulates sorting.
+The standalone sorter reads `settings.yaml`. The web interface and account CLI share
+settings through the API. Each user can manage multiple accounts. The standalone sorter
+keeps its own settings.
+
+**Use only one method to move mail in each mailbox.**
 
 ## First run
 
-Use Python 3.13 or later in a [virtual environment](docs/usage.md#try-a-read-only-pass).
-[Prepare a private settings file](docs/configuration.md#create-the-settings-file)
-and put at least two examples in each of two destination folders.
+You need an IMAP account and an OpenAI API key.
 
-A dry run reads real mail and may send message text to OpenAI for paid
-embeddings. It leaves mailbox flags and folders unchanged. For a test with
-no external services, use the [offline fixtures](docs/development.md#offline-tests).
+1. Choose [Docker](docs/docker.md) or
+   [Python 3.13 or later](docs/usage.md#try-a-read-only-pass).
+2. [Configure the mailbox](docs/configuration.md#create-the-settings-file).
+3. Put at least two example messages in each of two destination folders.
+4. Leave some unread messages in a source folder.
+
+**Caution** A dry run reads real mail. It can send message text to OpenAI and incur
+charges. It leaves folders and message flags unchanged.
+
+Follow the [Docker test procedure](docs/docker.md#production-in-docker) or run this
+command after you install ish with Python.
 
 ```sh
-python -m pip install .
 ISH_METRICS_PORT= ish --dry-run --learn-folders
 ```
 
-Back up your mail and inspect the results before enabling moves. Predictions
-can be wrong, and restoring a local backup cannot undo a server-side move.
+Check the proposed moves. Back up your mailbox before you enable automatic sorting.
 
 ## Reference
 
-- [HTTP API](docs/api.md) covers authentication, endpoints, errors and retries.
-- [Architecture](docs/architecture.md) explains runtimes, storage and safety boundaries.
-- The [decision record](docs/architecture-decisions.md) explains why the runtimes share some settings and keep separate state.
-- [Development and testing](docs/development.md) covers setup, fixtures and browser checks.
+- [Usage and features](docs/usage.md)
+- [Standalone sorter upgrade](docs/sorter-upgrade/README.md)
+- [Account migration and rollback](docs/migration.md)
+- [HTTP API](docs/api.md)
+- [Architecture](docs/architecture.md) and
+  [design decisions](docs/architecture-decisions.md)
+- [Development and offline tests](docs/development.md#offline-tests)
 
-Based on [@kenseehart's IMAP Sorting Hat](https://github.com/kenseehart/imap_sorting_hat).
-See the [MIT license](LICENSE).
+Based on
+[@kenseehart's IMAP Sorting Hat](https://github.com/kenseehart/imap_sorting_hat).
+[MIT license](LICENSE).

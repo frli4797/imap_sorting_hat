@@ -2,14 +2,12 @@
 
 [Home](../README.md) · [Settings](configuration.md) · [Docker](docker.md) · [Web UI and account CLI](accounts.md)
 
-Use the standalone sorter to train on folders you maintain and classify
-messages from one mailbox. If you have an account token and want to review
-a list of proposals, start with the [account picker](accounts.md#sign-in).
+Use the standalone sorter for one mailbox. To review moves with an account token,
+[sign in](accounts.md#sign-in).
 
 ## Try a read-only pass
 
-From the repository root, use Python 3.13 or later. These examples use a
-POSIX shell.
+Use Python 3.13 or later. Run these commands in a POSIX shell from the repository root.
 
 ```sh
 python3 -m venv .venv
@@ -18,29 +16,34 @@ python -m pip install .
 ISH_METRICS_PORT= ish --help
 ```
 
-1. [Create a settings file](configuration.md#create-the-settings-file) for a
-   test mailbox. Choose at least two destination folders with two usable
-   messages each. Leave some unread messages in a source folder.
-2. Run the command below. It reads real IMAP data, indexes messages locally
-   and can send text to OpenAI. Use the [offline test](development.md#offline-tests)
-   if you want to avoid network access.
-3. Check for `Dry run enabled`, a `Learning folder` line for each expected
-   destination and `Saved classifier.` Review the proposed moves in the log.
-   If a folder is missing, check its [selection rules](configuration.md#folder-selection).
+1. [Create a settings file](configuration.md#create-the-settings-file) for a test mailbox.
+2. Select at least two destination folders with two usable messages each.
+3. Leave unread messages in a source folder.
+
+**Caution** A dry run reads real mail and stores message data locally. It can send text
+to OpenAI and incur charges. For a test without network access, use the
+[offline fixtures](development.md#offline-tests).
+
+Start the test.
 
 ```sh
 ISH_METRICS_PORT= ish --dry-run --learn-folders
 ```
 
-The dry run opens folders read-only and fetches without marking messages read.
-It stores its own cache and classifier under `data/simulation/` by default.
-The first live run may need to request the same embeddings again.
+Check the log for `Dry run enabled`, `Learning folder` for each destination and
+`Saved classifier.` Review the proposed moves. If a folder is missing, check its
+[selection rules](configuration.md#folder-selection).
+
+The sorter opens folders read-only. It leaves message flags unchanged. By default, it
+stores the simulation cache and model in `data/simulation/`. The first live pass may
+request the same embeddings again.
 
 ## Choose a mode
 
-`ish` and `python -m ish.app` accept the same sorter options. Without
-`--daemon` the process runs a single pass. **A plain `ish` invocation can
-move unread mail.** Use `--dry-run` until you are ready for real moves.
+**Caution** The command `ish` can move unread mail. Use `--dry-run` to test your settings.
+
+`ish` and `python -m ish.app` accept the same sorter options. Without `--daemon`, the
+sorter runs once.
 
 | Option | Effect |
 | --- | --- |
@@ -52,55 +55,63 @@ move unread mail.** Use `--dry-run` until you are ready for real moves.
 | `-v`, `--verbose` | Enable debug output, which can include senders and message excerpts. |
 | `-h`, `--help` | Show available flags. |
 
-A pass examines up to 160 messages per source folder, newest UIDs first.
-Training samples up to 1,600 messages per destination. Even without
-`--learn-folders`, the sorter trains if there is no compatible model.
-After filing more examples by hand, use `--learn-folders` to refresh it.
+The sorter checks up to 160 messages per source folder, newest UIDs first. It trains on
+up to 1,600 messages per destination. If no compatible model exists, it trains one
+automatically.
+
+After you sort more examples by hand, use `--learn-folders` to train the model again.
 
 ## Run an account worker
 
-As the registry operator, select an [imported account](migration.md#import-settings-into-the-account-registry)
-and run a single simulation.
+The registry operator can simulate sorting for one
+[imported account](migration.md#import-settings-into-the-account-registry). The worker
+can send excerpts to OpenAI and incur charges.
+
+Replace `ACCOUNT_ID` with the ID from the import. If `ISH_ACCOUNT_REGISTRY` points to
+the database, omit `--registry`.
 
 ```sh
 ish worker --registry /var/lib/ish/accounts/registry.sqlite --account ACCOUNT_ID
 ```
 
-You can omit `--registry` when `ISH_ACCOUNT_REGISTRY` points to the database.
-Each invocation refreshes the account revision and mailbox hierarchy. It uses
-read-only selection and PEEK, and trains a fresh classifier in memory using
-the [preview limits](api.md#preview-limits). The worker returns decisions as
-JSON. It creates no approval proposals, dispatch claims, caches or model files.
-Simulation can send excerpts to the configured embedding service.
+The worker reads the current settings and folder list. It opens folders read-only and
+uses `BODY.PEEK`. It trains a model in memory within the
+[preview limits](api.md#preview-limits).
 
-Use the standalone sorter below for automatic sorting from a YAML file.
+The worker returns its decisions as JSON. It creates no proposals, dispatch claims,
+cache files or model files.
 
 ## Enable automatic sorting
 
-Back up your mailbox, review a simulation and stop any other writer for this
-account. Unset `ISH_DRY_RUN` and ensure the YAML has `dry_run: false`.
-This command starts **live** automatic sorting with daily retraining.
+**Caution** The live sorter can mark messages as read even when it skips them. A local
+restore cannot undo an IMAP move.
+
+1. Review the results of a dry run.
+2. Back up the mailbox.
+3. Stop other processes that move mail in this mailbox.
+4. Unset `ISH_DRY_RUN`.
+5. Set `dry_run: false` in `settings.yaml`.
+6. Start the standalone daemon with daily training.
 
 ```sh
 ISH_METRICS_ADDR=127.0.0.1 ish --daemon --learn-folders
 ```
 
-Live fetches can mark mail read even if the classifier skips it.
-Unattended moves clear the read flag. Interactive moves add the flagged
-marker. The standalone sorter can use copy, mark deleted and UID expunge
-when native MOVE is unavailable. The [account approval workflow](accounts.md#approve-moves)
-has separate move and verification rules.
+Unattended moves clear the read flag. Interactive moves set the `\Flagged` flag. If the
+server lacks native MOVE, the sorter can copy the message, mark the original deleted and
+use UID EXPUNGE.
+
+[Approved moves](accounts.md#approve-moves) use separate checks.
 
 ## Compare live and simulated results
 
-If the live daemon is already running, start this in a separate terminal.
-It can use the same settings file and a different metrics port.
+If the live daemon is running, start the simulation in another terminal. This example
+uses the same settings and a separate metrics port.
 
 ```sh
 ISH_METRICS_ADDR=127.0.0.1 ISH_METRICS_PORT=9101 ish --daemon --dry-run
 ```
 
-Each process sees the mailbox at the time of its poll. Live sorting can move
-a message before simulation sees it, and simulation can propose the same move
-more than once. For repeatable checks, use a dedicated test mailbox or
+The live sorter can move a message before the simulation sees it. The simulation can
+suggest the same move more than once. For repeatable checks, use a test mailbox or
 [Compose simulation](docker.md#simulation-with-docker-compose).

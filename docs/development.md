@@ -16,13 +16,13 @@ ish accounts --help
 ish worker --help
 ```
 
-To build a local image for development, run `docker build -t ish:local .`.
-See [Docker](docker.md) for running an existing published sorter image.
+For a local development image, run `docker build -t ish:local .`. For deployment, use a
+[published image](docker.md).
 
 ## Offline tests
 
-The mailbox fixtures use simulated IMAP and embeddings. Start with the
-relevant tests before running the suite.
+The fixtures simulate IMAP and embeddings. Run the tests for your change first. Then run
+the full suite.
 
 ```sh
 python -m pytest -q tests/test_local_mailbox_workflow.py
@@ -41,9 +41,10 @@ python -m pytest -q tests
 
 ## Browser regressions
 
-The four picker tests are opt-in locally. They exercise account selection,
-previews during account switches, approval recovery and IMAP configuration
-using temporary registries and loopback HTTP.
+The four browser tests use temporary registries and local HTTP. They check account
+selection, previews during account changes, approval recovery and IMAP settings.
+
+To run these tests locally, install Chromium and enable the browser tests.
 
 ```sh
 python -m pip install pytest==9.0.1 playwright==1.66.0
@@ -51,18 +52,18 @@ python -m playwright install chromium
 ISH_TEST_BROWSER=1 python -m pytest -q tests -k "chromium or picker"
 ```
 
-Set `ISH_TEST_BROWSER_EXECUTABLE` to an installed Chrome or Chromium executable
-to use it in place of Playwright's downloaded browser.
+To use an existing browser, set `ISH_TEST_BROWSER_EXECUTABLE` to the Chrome or Chromium
+executable.
 
-For CI parity, run `ISH_TEST_BROWSER=1 python -m pytest -ra tests`.
-The [CI workflow](../.github/workflows/main.yaml) checks that all four
-browser tests actually ran.
+For the full suite with browser tests, run
+`ISH_TEST_BROWSER=1 python -m pytest -ra tests`. The
+[CI workflow](../.github/workflows/main.yaml) requires all four browser tests to pass.
 
 ## Live simulation
 
-[Compose simulation](docker.md#simulation-with-docker-compose) uses a real
-mailbox and can incur embedding charges. Use only a designated test mailbox
-with explicit authorization for both providers.
+**Caution** [Compose simulation](docker.md#simulation-with-docker-compose) reads real
+mail and can incur OpenAI charges. Use a dedicated test mailbox. Get permission for both
+services first.
 
 For agent-assisted work see the [repository guidance](../AGENTS.md) and
 [Codex playbook](codex-playbook.md).

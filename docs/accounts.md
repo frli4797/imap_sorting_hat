@@ -2,24 +2,32 @@
 
 [Home](../README.md) · [HTTP API](api.md) · [Docker deployment](migration.md)
 
-One person can have several IMAP accounts. Each person signs in with an
-owner token and sees only their own accounts. For example, Alice can have
-Work and Personal while Bob has his own Work account. Account IDs distinguish
-identical display names. An [operator registers each account](#operator-setup).
+You can have several IMAP accounts. Your owner token gives you access only to your
+accounts. An [operator](#operator-setup) registers each account. Two accounts can have
+the same name. Use the account ID to tell them apart.
 
 [Sign in](#sign-in) · [IMAP settings](#edit-imap-settings) · [Preview](#preview-sorting) · [Approve](#approve-moves) · [Check status](#recover-an-interrupted-approval)
 
 ## Sign in
 
-Open the address supplied by your operator and sign in with your token.
-The local development address is [http://127.0.0.1:8000](http://127.0.0.1:8000).
-Select an account to see its name and ID. Browser sessions last eight hours.
-Sign out to revoke the current session.
+### Web interface
 
-For the CLI, [install ish](usage.md#try-a-read-only-pass), set
-`ISH_ACCOUNT_TOKEN` through your shell or secret manager and use the same
-server. `ISH_ACCOUNT_API_URL` defaults to the local address above. For a
-remote server, set it to the HTTPS origin, for example `https://ish.example.com`.
+1. Open the address from your operator.
+2. Sign in with your token.
+3. Select an account to see its name and ID.
+
+A browser session lasts eight hours. Sign out to end it early. The local development
+address is [http://127.0.0.1:8000](http://127.0.0.1:8000).
+
+### Command line
+
+1. [Install ish](usage.md#try-a-read-only-pass).
+2. Set `ISH_ACCOUNT_TOKEN` through your shell or secret manager.
+3. For a remote server, set `ISH_ACCOUNT_API_URL` to its HTTPS address, such as
+   `https://ish.example.com`.
+4. Replace the example account ID with an ID from the list.
+
+The CLI uses the local development address by default.
 
 ```sh
 ish accounts list
@@ -31,15 +39,24 @@ These commands read account summaries without connecting to IMAP or OpenAI.
 
 ## Edit IMAP settings
 
-Select an account and choose **Edit IMAP settings** in the picker. You can
-test a proposed login and discover its folders before saving. Configuration
-changes only when you choose **Save IMAP settings**. Cancelling or switching
-accounts discards unsaved edits and clears the password input. Editing the
-host or username also clears the typed password, test result, and discovered
-folders, even if you return to the original identity. Folder discovery
-shows selectable names and resolves the proposed destination roots to leaf
-move targets. These checks contact IMAP without fetching messages,
-changing flags or requesting embeddings.
+The login test and folder search contact IMAP. They do not fetch messages, change flags
+or call OpenAI.
+
+1. Select the account.
+2. Choose **Edit IMAP settings**.
+3. Enter the new settings.
+4. Test the login.
+5. Check the folders that the server returns.
+6. Choose **Save IMAP settings** to apply your changes.
+
+If you cancel or switch accounts, the interface removes unsaved changes and the
+password. A host or username change clears the password, test result and folder list.
+This also applies if you restore the original value.
+
+The folder search shows selectable folders and the destination
+[leaves](configuration.md#folder-selection).
+
+Use these CLI commands to check the current settings.
 
 ```sh
 ish accounts imap show "$ACCOUNT_ID"
@@ -47,8 +64,9 @@ ish accounts imap test "$ACCOUNT_ID"
 ish accounts imap folders "$ACCOUNT_ID"
 ```
 
-To switch to managed IMAP settings, review the [folder selections](configuration.md#folder-selection)
-and supply a fresh password. This example saves a change with dry-run enabled.
+To save managed settings, check the
+[folder selections](configuration.md#folder-selection) first. This example prompts for a
+new password and enables dry-run mode.
 
 ```sh
 ish accounts imap configure "$ACCOUNT_ID" --password --dry-run \
@@ -56,49 +74,65 @@ ish accounts imap configure "$ACCOUNT_ID" --password --dry-run \
   --destination-folders '[{"name":"Archive","include_subfolders":true}]'
 ```
 
-Use `--host` and `--username` to propose a different identity.
-`--password` prompts in a terminal with hidden input.
-The CLI reads the settings revision before prompting. If the account changes
-while you type, reload the settings and enter the password again.
-Changing either identity field also requires a fresh password for a save,
-test, or discovery request. The service won't send the saved password to
-a changed identity. Use `--ignore-folders` for ignored selections. Managed
-settings start in dry-run mode unless you explicitly turn it off. A
-server-enforced `ISH_DRY_RUN` still blocks moves regardless of the account setting.
+| Option | Use |
+| --- | --- |
+| `--host`, `--username` | Change the server or login. |
+| `--password` | Enter a password at a hidden terminal prompt. |
+| `--ignore-folders` | Exclude folders. |
 
-These edits affect API previews and approved moves. Imported accounts also
-use the saved settings in the [account worker](usage.md#run-an-account-worker).
-Accounts with YAML fallback keep the registered file for embedding settings.
-The standalone sorter reads its own YAML. See [returning to legacy IMAP settings](migration.md#return-to-legacy-imap-settings).
+A new host or username requires a fresh password for a test, folder search or save. The
+API never sends the saved password to a new host or login.
+
+The CLI reads the settings revision before the password prompt. If the settings change
+while you type, reload them. Enter the password again.
+
+Managed settings default to dry-run mode. If the server sets `ISH_DRY_RUN`, the API
+blocks moves for every account.
+
+The API uses these settings for previews and moves. The
+[account worker](usage.md#run-an-account-worker) uses them for imported accounts.
+Accounts with [YAML fallback](migration.md#return-to-legacy-imap-settings) still need
+the file for embeddings and thresholds. The standalone sorter reads its own YAML.
 
 ## Preview sorting
 
-Choose **Preview sorting** or run the following command.
+**Caution** A preview can send message excerpts to OpenAI and incur charges. It checks
+unread mail without changing flags.
+
+Choose **Preview sorting** or run this command.
 
 ```sh
 ish accounts preview "$ACCOUNT_ID"
 ```
 
-The preview examines unread mail without changing its flags and may send
-message excerpts to OpenAI. It uses a fresh in-memory classifier and a
-[bounded sample](api.md#preview-limits), so scores can differ from the
-standalone sorter. An empty decision list is a successful scan. If no source
-folder is available, check folder names and discovery instead.
+Each preview trains a model in memory. The [sample limits](api.md#preview-limits) can
+change the scores compared with the standalone sorter.
+
+An empty list means the scan succeeded. If no source folder is available, check the
+folder names and repeat the folder search.
 
 ## Approve moves
 
-**This can move real mail.** First follow the [cutover checklist](migration.md#6-cut-over-or-roll-back)
-to stop competing writers and check both account and server dry-run settings.
-Approved moves require native IMAP MOVE and COPYUID support. Run a fresh
-preview after any configuration change. Proposals expire after ten minutes.
+**Caution** Approval can move real mail. Follow the
+[cutover checklist](migration.md#6-cut-over-or-roll-back) first. The server must support
+native IMAP MOVE and COPYUID.
 
-In the picker, select the proposals, choose **Review selected moves** and
-verify the source, UID and destination. Choose **Confirm and move** to apply
-the selection. Cancelling leaves mail unchanged.
+Proposals expire after ten minutes. Run a new preview after any settings change.
 
-The CLI accepts one or more proposal IDs from the same preview. It displays
-the server's proposal details and prompts you to type `yes`. Keep the operation
-ID printed before submission.
+### Confirm in the web interface
+
+1. Select the proposals.
+2. Choose **Review selected moves**.
+3. Check each source folder, message UID and destination.
+4. Choose **Confirm and move** to move the selected messages.
+
+If you cancel before confirmation, the messages stay in place.
+
+### Confirm from the CLI
+
+Supply one or more proposal IDs from one preview. Check the details that the CLI
+displays. Keep the operation ID that the CLI prints before submission. Type `yes` to
+confirm the moves.
 
 ```sh
 ish accounts apply "$ACCOUNT_ID" PREVIEW_ID PROPOSAL_ID
@@ -112,18 +146,24 @@ Choose **Check move status** or query the original operation ID.
 ish accounts operation "$ACCOUNT_ID" OPERATION_ID
 ```
 
-Read each item's [outcome](api.md#operation-results). Earlier moves can
-succeed even when the batch stops. For `outcome_unknown` or `flags_unverified`,
-inspect the source, destination and flags in the mailbox before acting.
-Never submit an uncertain move under a new ID.
+Check each [result](api.md#operation-results). Earlier moves can succeed before a
+failure stops the batch.
+
+For `outcome_unknown` or `flags_unverified`, check both folders and the message flags.
+**Never submit an uncertain move under a new ID.**
 
 ## Operator setup
 
-For Docker, [select a published image with Gunicorn](docker.md#select-and-promote-one-image)
-and follow the [migration guide](migration.md). For local development,
-install ish, use a private directory and register an existing
-[settings file](configuration.md#create-the-settings-file). Run the following
-as the API service user in a private terminal.
+For Docker, follow the [migration guide](migration.md). The API requires a
+[published image with Gunicorn](docker.md#select-and-promote-one-image).
+
+For local development, [install ish](usage.md#try-a-read-only-pass) first. Use a regular
+UTF-8 [settings file](configuration.md#create-the-settings-file) with one hard link.
+Supply nonempty `host` and `username` values.
+
+**Caution** A new token revokes the owner's previous token and browser sessions. The
+command displays the new token once. Run these commands as the API service user in a
+private terminal. Store the token securely.
 
 ```sh
 mkdir -p -m 700 "$HOME/.ish-accounts"
@@ -133,40 +173,34 @@ ish accounts bootstrap --registry "$REGISTRY" \
 ish accounts issue-token --registry "$REGISTRY" --owner alice
 ```
 
-Bootstrap prints an account summary. Repeating it with the same owner and the
-same canonical settings path retains the account ID and updates its display
-name. Register additional settings files for additional accounts. Display names
-can repeat. A registered file can belong to only one owner. Use a regular UTF-8 YAML file
-with a single hard link and nonempty `host` and `username` fields. The
-registry stores its path without copying credentials or changing the file.
+`bootstrap` registers the file path and prints the account summary. It leaves the file
+and credentials in place. For the same owner and path, it keeps the ID and updates the
+display name.
 
-Use the [operator import](migration.md#import-settings-into-the-account-registry)
-to move settings and credentials into the registry. A registered path retains
-its owner and account ID. New paths require an explicit owner and display name.
-Owner tokens and browser sessions work the same way after import.
+Register one file per account. Each file can have only one owner.
 
-The registry must be owned by the account API service user and have mode
-`0600`. New files use this mode automatically. For an existing registry,
-take ownership as the intended service user and run `chmod 600` on the file
-before starting the API. Keep the registry in a private directory.
+To store settings and encrypted credentials in the registry,
+[import the account](migration.md#import-settings-into-the-account-registry). Import
+keeps the owner, account ID, tokens and sessions. For a new path, specify the owner and
+display name.
 
-The token command prints the owner's credential once. Store it privately.
-Issuing a new token replaces the existing token and revokes that owner's browser
-sessions. The registry stores hashes of credentials and session tokens.
+Keep the registry in a private directory. The API service user must own the file. New
+registries use mode `0600`. For an existing registry, verify ownership before startup.
+Use `chmod 600` on the registry file.
+
+The registry stores hashes of owner tokens and session tokens.
 
 ### Allow IMAP connections
 
-Account management is available for registered accounts. The API permits
-verified TLS on port 993 only, and the operator must set
-`ISH_ALLOWED_IMAP_HOSTS` to an exact comma-separated list of permitted IMAP
-hostnames or IP addresses on the API server. An empty list blocks account
-IMAP connections. Use names or addresses that match the server
-certificate and are controlled by your operator. The service uses the
-system trust store. The standalone sorter and daemon still read their
-legacy YAML and do not use the account API configuration or its allowlist.
+Set `ISH_ALLOWED_IMAP_HOSTS` on the API server. Use a comma-separated list of exact
+hostnames or IP addresses under your control. Each entry must match the server
+certificate. An empty list blocks IMAP connections.
 
-For managed passwords, generate a key once as the API service user.
-If a key already exists, keep using it. The example refuses to overwrite a file.
+The API requires verified TLS on port 993 and uses the system trust store. The
+standalone sorter uses its own YAML and ignores this list.
+
+For managed passwords, generate the operator key once as the API service user. If a key
+exists, keep it. This example refuses to replace an existing file.
 
 ```sh
 python - <<'PY'
@@ -180,40 +214,39 @@ with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 PY
 ```
 
-Keep the key separate from registry backups. The API encrypts managed
-passwords and binds them to the account, host and login. Imported accounts
-also use this key to protect their embedding credential and import receipt.
-Recover the original key from backup for these accounts. The API never
-returns saved passwords. Legacy passwords remain in the operator-managed
-YAML. The API pins the
-legacy host and login at registration or when upgrading a v1 registry with
-a valid registered YAML file. An external identity edit or an unverified
-legacy identity requires a fresh password for a test or a managed save
-before the API can connect.
+Back up the operator key separately from the registry. Imported accounts need the
+original key for the embedding credential and import receipt.
+
+The API encrypts managed passwords for a specific account, host and login. It never
+returns a saved password. Legacy passwords remain in YAML.
+
+The API records the legacy host and login at registration. It also records them during a
+v1 upgrade if the YAML is valid. If the identity changes or lacks verification, supply a
+fresh password for a test or managed save.
 
 ### Rotate an imported embedding key
 
-Run this as the account registry service user. Supply the registered owner,
-account ID, and a private regular file owned by the service user with mode
-`0600`. Store the new provider key as a single line in that file. Pass the
-path on the command line and use your secret manager to populate the file.
+1. Sign in as the registry service user.
+2. Set `ISH_IMAP_KEY_FILE` to the original operator key file.
+3. Use your secret manager to write the new provider key on one line in a private file.
+4. Check that the service user owns the file.
+5. Set the file mode to `0600`.
+6. Supply the owner, account ID and file path to the command.
 
 ```sh
 ish accounts rotate-embedding-key --registry "$REGISTRY" \
   --owner alice --account "$ACCOUNT_ID" --key-file /run/ish-keys/embedding-new.key
 ```
 
-The command rejects the registry encryption key as an embedding credential,
-including a copy with different line endings. It verifies the configured
-operator key against the account's original import record before saving.
-If verification fails, restore the original `ISH_IMAP_KEY_FILE` mount and
-retry. A failed rotation preserves the previous credential and revision.
+The command rejects the registry key as an embedding key, even with different line
+endings. It checks the operator key against the original import receipt. A failure
+leaves the credential and revision unchanged.
 
-This updates the encrypted credential for one imported account and advances
-its configuration revision. The first subsequent preview or worker run uses
-the new key. Run a fresh preview before approving moves. Existing completed
-operations retain their status and can still be recovered by their original
-operation IDs.
+If verification fails, restore the original `ISH_IMAP_KEY_FILE` mount. Retry the command.
+
+A successful rotation advances the account revision. The next preview or worker pass
+uses the new key. Run a new preview before you approve moves. Use the original operation
+IDs to check completed moves.
 
 ### Start the local service
 
@@ -227,8 +260,12 @@ export ISH_DRY_RUN=1
 ish accounts serve --registry "$REGISTRY"
 ```
 
-`ish accounts serve` is a loopback development server. To host remotely, serve
-`ish.account_api:create_app()` with a production WSGI server behind HTTPS. Set
-`ISH_ACCOUNT_REGISTRY` to the initialized database and `ISH_ACCOUNT_HOSTS` to
-the comma-separated hostnames allowed to reach the app. The WSGI factory uses
-HTTPS-only session cookies by default.
+`ish accounts serve` listens on the local loopback address for development.
+
+For remote access, use a production WSGI server behind HTTPS.
+
+1. Serve `ish.account_api:create_app()`.
+2. Set `ISH_ACCOUNT_REGISTRY` to the initialized database.
+3. Set `ISH_ACCOUNT_HOSTS` to a comma-separated list of permitted web hostnames.
+
+The WSGI app uses HTTPS-only session cookies by default.
