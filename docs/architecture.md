@@ -4,7 +4,7 @@
 
 ## Runtime boundaries
 
-The [CLI dispatcher](../src/ish/cli.py) selects one of two paths.
+The [CLI dispatcher](../src/ish/cli.py) selects the runtime for each command.
 The standalone sorter can run independently. The account API serves
 multiple owners, each with one or more registered IMAP accounts.
 
@@ -14,15 +14,18 @@ ish / python -m ish.app
        └─ IMAP and OpenAI
 
 Web picker / ish accounts client commands
-  └─ Account HTTP API ── registry.sqlite, registered YAML, operator key
+  └─ Account HTTP API ── registry.sqlite, operator key, YAML fallback
        ├─ IMAP probe ── login and folder discovery
        ├─ Preview worker ── read-only IMAP and OpenAI
        └─ Approval worker ── verified UID MOVE
+
+ish worker --account ACCOUNT_ID
+  └─ Registry-backed simulation ── read-only IMAP and OpenAI
 ```
 
-Operator commands for bootstrap, token issuance and serving the API work
+Operator commands for YAML import, bootstrap, token issuance and serving the API work
 directly with the registry. The web UI and account client commands use
-HTTP. Managed IMAP edits affect the API path only. The standalone
+HTTP. Managed edits affect the API and the worker for imported accounts. The standalone
 daemon reads YAML at startup and refreshes the mailbox hierarchy on each
 poll. Do not run competing writers for one mailbox.
 
@@ -60,8 +63,8 @@ and resolve to an allowed destination different from the source.
 | `data/cache.sqlite` | Standalone message and embedding cache in the configured data directory. |
 | `data/model.pkl` | Saved classifier and compatibility metadata. Only load trusted model and cache files. |
 | `data/simulation/` | Separate persistent cache and model for standalone dry runs. |
-| Account registry | Shared private SQLite database for owners, account IDs, paths, sessions, managed IMAP settings, proposals and move history. |
-| Operator key | Stored separately from the registry. Required to decrypt managed IMAP passwords. |
+| Account registry | Shared private SQLite database for owners, account IDs, paths, sessions, revisioned settings, encrypted credentials, proposals and move history. |
+| Operator key | Stored separately from the registry. Required to decrypt managed IMAP passwords and imported embedding keys. |
 
 The [cache](../src/ish/db.py) stores canonical message fields in
 `messages_content`. [Message.hash()](../src/ish/message.py) excludes the UID.
@@ -87,9 +90,9 @@ use owner-scoped queries and expose only account summaries. They do not
 initialize IMAP, OpenAI or the sorter.
 
 [AccountConfigurationService](../src/ish/account_configuration.py) checks
-ownership before touching files or credentials. It combines registered YAML
-with versioned managed IMAP settings. The YAML remains required for embedding
-settings and thresholds. Managed passwords are encrypted and bound to the
+ownership before touching files or credentials. Imported accounts resolve all
+sorter settings in the registry. Other accounts combine registered YAML with
+versioned managed IMAP settings and keep YAML for embeddings and thresholds. Managed passwords are encrypted and bound to the
 account, host and login. A per-account lock serializes changes with approvals.
 [Probes](../src/ish/imap_configuration_probe.py) validate password-bearing
 requests against the revision before login. Probes, previews and approvals
@@ -100,6 +103,21 @@ It refreshes the hierarchy, verifies UIDVALIDITY, fetches with read-only
 selection and `BODY.PEEK`, and trains in memory. Its [sample limits](api.md#preview-limits)
 can produce different scores from a full sorter pass. The API persists
 expiring proposal metadata. It leaves local caches and models untouched.
+
+## Registry import and account worker
+
+The [import command](../src/ish/yaml_import.py) commits one account at a time.
+An additive schema upgrade preserves ownership and move history. Import stores
+the embedding settings and encrypted credential alongside managed IMAP settings
+and advances the account revision. A protected receipt detects changes to
+the original import on retry.
+
+The [account worker](../src/ish/account_worker.py) shares the preview fitting,
+ranking and folder resolution code. It reads a registry snapshot for one
+imported account and checks its revision again before reporting decisions.
+Each pass keeps UID mappings, embeddings and its classifier in memory. Preview
+publishes proposals through the API. The worker returns simulation decisions
+directly to the operator.
 
 ## Move safeguards
 
@@ -124,9 +142,8 @@ IPv6 spelling aliases, but cannot infer arbitrary aliases for a server.
 
 ## Planned direction
 
-- Make account configuration authoritative for both API and sorter, with
-  an explicit migration from existing YAML files.
-- Isolate automatic workers, caches, models and schedules per account.
+- Extend registry-backed configuration to automatic sorting.
+- Isolate persistent caches, models and schedules per account.
 - Add user controls for retraining, re-indexing and operational visibility.
 - Explore development containers and alternative embedding providers.
   Earlier Ollama experiments gave lower precision on multilingual mail.

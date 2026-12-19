@@ -29,7 +29,7 @@ def time_remaining(deadline: float) -> float:
     return remaining
 
 
-def read_legacy(path: Path) -> tuple[dict, bytes]:
+def read_legacy(path: Path, *, for_import=False) -> tuple[dict, bytes]:
     """Read the registered settings file without initializing legacy state."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -40,6 +40,8 @@ def read_legacy(path: Path) -> tuple[dict, bytes]:
                 or path != path.resolve(strict=True)
                 or not os.path.samestat(identity, path.stat())
             ):
+                raise ValueError
+            if for_import and (identity.st_uid != os.geteuid() or identity.st_mode & 0o022):
                 raise ValueError
             raw = file.read(MAX_SETTINGS_BYTES + 1)
         if len(raw) > MAX_SETTINGS_BYTES:
@@ -53,7 +55,7 @@ def read_legacy(path: Path) -> tuple[dict, bytes]:
         for key in ("source_folders", "destination_folders", "ignore_folders"):
             if not isinstance(config.get(key, []), list):
                 raise ValueError
-    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+    except Exception:
         raise PreviewError("configuration_invalid") from None
     return config, raw
 

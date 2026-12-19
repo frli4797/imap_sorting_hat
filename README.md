@@ -11,6 +11,7 @@ incoming mail. You can review individual moves or run an unattended sorter.
 | Try sorting on one mailbox | [Usage and features](docs/usage.md) · [Configure folders and thresholds](docs/configuration.md) |
 | Run a sorter in Docker or a simulation with Compose | [Docker guide](docs/docker.md) |
 | Sign in, switch accounts and approve moves | [Web UI and account CLI](docs/accounts.md) |
+| Import an account and run a simulation | [Registry import](docs/migration.md#import-settings-into-the-account-registry) · [Account worker](docs/usage.md#run-an-account-worker) |
 | Upgrade an existing installation | [Standalone sorter upgrade](docs/sorter-upgrade/README.md) · [Migration and rollback](docs/migration.md) |
 
 The standalone sorter reads `settings.yaml` and can move mail automatically.
@@ -39,7 +40,7 @@ can be wrong, and restoring a local backup cannot undo a server-side move.
 ## Reference
 
 - [HTTP API](docs/api.md) covers authentication, endpoints, errors and retries.
-- [Architecture](docs/architecture.md) explains the two runtimes, storage and safety boundaries.
+- [Architecture](docs/architecture.md) explains runtimes, storage and safety boundaries.
 - [Development and testing](docs/development.md) covers setup, fixtures and browser checks.
 
 Based on [@kenseehart's IMAP Sorting Hat](https://github.com/kenseehart/imap_sorting_hat).

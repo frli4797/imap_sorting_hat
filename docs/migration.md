@@ -23,7 +23,7 @@ settings in the web UI.
 1. [Check for exposed credentials](#review-existing-debug-logs) and [back up the installation](#1-find-the-existing-mounts-and-back-up).
 2. [Check image compatibility](#2-check-image-compatibility).
 3. [Set up storage, host restrictions and the encryption key](#3-prepare-the-mounts-and-environment).
-4. [Register new accounts or upgrade the registry](#4-register-or-upgrade-using-one-deployment-method).
+4. [Register new accounts or upgrade the registry](#4-register-or-upgrade-using-one-deployment-method). For registry-only settings, follow the [YAML import](#import-settings-into-the-account-registry).
 5. [Verify account isolation and preview in dry-run](#5-verify-in-dry-run).
 6. [Choose a writer or roll back](#6-cut-over-or-roll-back).
 
@@ -235,7 +235,7 @@ destinations and requires two usable examples in each. It allocates up to
 eight examples per destination within a total budget of 64. Verify the
 resolved hierarchy before cutover, especially with recursive selections.
 The preview fails if any class lacks examples or the leaf count exceeds
-the limit. These caps apply to previews only.
+the limit. These caps apply to previews and account worker simulations.
 
 ```sh
 docker compose config --quiet
@@ -294,7 +294,7 @@ proxy container's loopback address.
 1. Sign in at `https://ish.example.com` with the owner token. Check
    account IDs, owner isolation and previous move status. Stop if an
    existing account or its history is missing. Recheck the mounts.
-2. The API upgrades a #33 registry from schema 1 to 4. Valid registered
+2. The API upgrades a #33 registry from schema 1 to 5 in an image that supports YAML import. Valid registered
    YAML files establish the legacy host and login during upgrade. If a
    file was unavailable or unsafe, restore it at the same path and supply
    a fresh managed password, or verify its identity and repeat bootstrap
@@ -303,7 +303,8 @@ proxy container's loopback address.
    These contact IMAP without fetching bodies or changing flags. Verify
    sources, ignored folders and selectable leaf destinations. To switch
    from legacy mode, enter a fresh password, keep dry-run checked and save.
-   Keep the YAML mounted for embedding credentials, model and thresholds.
+   Accounts with YAML fallback keep the file mounted for embeddings and
+   thresholds. For imported accounts, follow the [registry cutover](#import-settings-into-the-account-registry).
 4. When authorized to send message excerpts to the embedding provider,
    run **Preview sorting**. Verify that mailbox flags and folders stay
    unchanged. Preview uses a limited sample and may differ from the daemon.
@@ -360,7 +361,8 @@ old backup. Restoring local files cannot undo IMAP moves.
 
 Use **Return to legacy settings** or
 `ish accounts imap configure ACCOUNT_ID --use-legacy` to restore same-identity
-YAML fallback for a verified legacy binding. If the identities differ, first
+YAML fallback for a verified legacy binding. Imported accounts use registry
+settings. If the identities differ on a YAML-backed account, first
 save the verified legacy host and login as a managed change with a fresh
 password, then explicitly roll back.
 
@@ -372,3 +374,77 @@ When upgrading a v1 registry, keep the old move history. Matching historical
 IPv6 spellings protect the same host and login across registrations.
 Unresolved claims still block dispatch for the same source folder,
 UIDVALIDITY and UID in the originating account. See [move safeguards](architecture.md#move-safeguards).
+
+## Import settings into the account registry
+
+For an image containing the registry import and worker commands, add the
+existing settings file as a read-only mount for the import step. The service
+user must own a regular YAML file with no symlink or extra hard link and no
+group or other write permission. Keep the private registry and the protected
+`ISH_IMAP_KEY_FILE` on their persistent mounts. Retain the exact source path
+for existing registrations. The API upgrades its registry schema in one
+transaction on startup. YAML import requires the explicit operator command below.
+
+Using the example Compose service, import an existing registration in one
+noninteractive command.
+
+```sh
+docker compose run --rm --no-deps -T api ish accounts import-yaml \
+  --registry /var/lib/ish/accounts/registry.sqlite --config /config/work/settings.yaml
+```
+
+Run one command per account and supply a single `--config` path. For a
+new registration, add `--owner your-owner-id --display-name Work`. The
+command rejects multiple `--config` options before opening the registry.
+The effective configuration needs at least one source and one destination
+selection. A recursive root can satisfy either requirement. The importer
+validates the saved selections when retaining managed IMAP settings.
+Review the resolved leaf destinations before cutover.
+
+For a legacy registration with an unverified identity, verify the mailbox
+owner, IMAP host and login against your account inventory. Restore the correct
+settings at the registered path and repeat `ish accounts bootstrap` with
+the registered owner and display name to establish the missing binding.
+Another recovery path is to save a fresh IMAP credential through the
+[account settings](accounts.md#edit-imap-settings). Retry the import after
+verification. The command keeps any existing legacy binding.
+If the registered account has a managed IMAP identity that differs from the
+YAML, review the target and add `--keep-managed-imap` to explicitly preserve
+that managed identity, credential and folder selections. The importer takes
+the embedding settings from YAML. The command keeps a stable account ID,
+existing browser sessions and move history. A new account starts in dry-run.
+An existing managed account keeps its explicit dry-run setting. Automatic
+sorting stays off.
+
+The optional `--dry-run` switch prints a read-only plan. A successful import or
+an unchanged repeat exits 0 and prints its status and account ID as JSON.
+A conflict exits 3 with a redacted explanation. A validation or access error
+exits 1, and invalid command syntax exits 2. A failed import writes no partial
+account or credentials. Correct the reported problem and retry the same
+command. Re-importing the same file preserves subsequent account edits.
+An edited source conflicts with the original import. Use the existing managed
+IMAP settings UI or CLI for supported edits.
+
+To verify the cutover, keep the YAML backed up and remove only its mount from
+the API and worker containers after all accounts using that mount are imported.
+Restart the API with the same registry, key and host allowlist. Open the account
+picker and verify its settings and read-only preview. Run one simulation from
+the same container environment.
+
+```sh
+docker compose run --rm --no-deps -T api ish worker --account ACCOUNT_ID
+```
+
+See [run an account worker](usage.md#run-an-account-worker) for the simulation limits and output.
+
+### Recover or restore an installation
+
+Keep the registry and key together for recovery, with the key backed up
+separately. Recover a missing operator key from that backup before retrying.
+To replace a provider credential, use [embedding key rotation](accounts.md#rotate-an-imported-embedding-key).
+Imported accounts stay registry-only. The standalone sorter can resume independently
+using its retained YAML and data. For an older API rollback, preserve the
+current registry and its operation history. Only use a pre-upgrade snapshot
+if you can account for every later move and durable claim. Unconverted accounts
+still use their mounted YAML. The import leaves source files, caches and models
+on disk.

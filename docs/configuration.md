@@ -80,7 +80,7 @@ For example, scores of 0.56 and 0.44 pass the first check but the gap of
 preview accept numeric environment overrides
 `ISH_CLASSIFICATION_PROBABILITY_THRESHOLD` and
 `ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD`. Valid overrides take precedence
-over the YAML in each process.
+over the YAML or registry defaults in each process.
 
 ## Environment and storage
 
@@ -97,3 +97,19 @@ The live cache and model are `cache.sqlite` and `model.pkl` under the data
 directory. Dry runs use its `simulation/` subdirectory. Protect these files
 like mail. Keep each mailbox's data separate, especially when changing
 accounts or restoring backups. See [storage and model compatibility](architecture.md#storage-and-model-compatibility).
+
+## Registry-backed settings
+
+The [operator import](migration.md#import-settings-into-the-account-registry)
+preserves recursive source, destination and ignored folder selections, the
+embedding model, and confidence thresholds. It seals both credentials to
+the account using the private `ISH_IMAP_KEY_FILE`. The API and account worker
+load imported settings from the registry. Replace a provider key through the
+[operator rotation command](accounts.md#rotate-an-imported-embedding-key).
+The standalone sorter continues to read its own YAML.
+
+The registry and key must be owned by the service user and have mode `0600`.
+Use `ISH_ACCOUNT_REGISTRY` to point the worker or API at the registry, and
+`ISH_ALLOWED_IMAP_HOSTS` to allow exact IMAP hosts on verified TLS port 993.
+`ISH_DRY_RUN` blocks approved moves whenever it is present. The worker always
+simulates, including when a saved account allows manual moves.

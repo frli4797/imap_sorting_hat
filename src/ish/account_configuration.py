@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+from base64 import urlsafe_b64decode
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ from .preview_runner import PreviewError
 from .settings import configured_dry_run
 
 FOLDER_FIELDS = ("source_folders", "destination_folders", "ignore_folders")
+IMPORT_RECEIPT_IDENTITY = ("yaml-import",)
 PUBLIC_FIELDS = ("host", "username", *FOLDER_FIELDS, "dry_run")
 PROPOSED_FIELDS = frozenset((*PUBLIC_FIELDS, "password"))
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -38,7 +40,10 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 5:
+        return
     if version == 4:
+        _migrate_imports(db)
         return
     if version not in (1, 2, 3):
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -92,7 +97,18 @@ def migrate_imap_configuration(db):
         identities.append(values)
     for values in identities:
         learn_ipv6_dispatch_aliases(db, values)
-    db.execute("PRAGMA user_version = 4")
+    _migrate_imports(db)
+
+
+def _migrate_imports(db):
+    """Add registry-only sorter settings without importing anyone's configuration."""
+    db.execute("""CREATE TABLE account_yaml_imports (
+        account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
+        sealed_source BLOB NOT NULL,
+        sorter_settings TEXT NOT NULL,
+        sealed_embedding_key BLOB NOT NULL
+    )""")
+    db.execute("PRAGMA user_version = 5")
 
 
 def _invalid(message="Enter valid IMAP settings."):
@@ -196,48 +212,70 @@ def _legacy_values(legacy):
 class CredentialProvider:
     """Encrypt credentials to their account and identity using an operator key file."""
 
+    def __init__(self, cipher=None):
+        self._cipher = cipher
+
     @staticmethod
-    def _fernet():
+    def _load_operator_key():
+        """Read a single protected key snapshot and validate its format."""
         path = os.environ.get("ISH_IMAP_KEY_FILE")
         if not path:
             raise _credential_error()
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as file:
-                info = os.fstat(file.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600):
-                    raise ValueError
-                token = file.read(128).strip()
-            return Fernet(token)
+            key = _read_private_file(path, 128).strip()
+            return key, Fernet(key)
         except (OSError, ValueError):
             raise _credential_error() from None
 
+    @classmethod
+    def _fernet(cls):
+        return cls._load_operator_key()[1]
+
+    @classmethod
+    def for_embedding_rotation(cls, secret):
+        """Keep validation and sealing on one key and reject its reuse as a provider credential."""
+        key, cipher = cls._load_operator_key()
+        candidate = secret.strip().encode()
+        # Equivalent base64 encodings can represent the same registry key.
+        candidate += b"=" * (-len(candidate) % 4)
+        try:
+            candidate_value = urlsafe_b64decode(candidate)
+        except ValueError:
+            candidate_value = b""
+        if hmac.compare_digest(urlsafe_b64decode(key), candidate_value):
+            raise _invalid("The embedding credential must differ from the registry encryption key.")
+        return cls(cipher)
+
     def seal(self, account, identity, password):
         """Seal a supplied password without copying an existing legacy secret."""
-        return self._fernet().encrypt(json.dumps([account, *identity, password]).encode())
+        return (self._cipher or self._fernet()).encrypt(json.dumps([account, *identity, password]).encode())
 
     def open(self, account, identity, sealed):
         """Open an envelope only for the account and host/login it was saved for."""
         try:
-            owner, host, user, password = json.loads(self._fernet().decrypt(sealed))
+            owner, *binding, password = json.loads((self._cipher or self._fernet()).decrypt(sealed))
         except (InvalidToken, ValueError, TypeError):
             raise _credential_error() from None
-        if owner != account or (host, user) != identity:
+        if owner != account or tuple(binding) != identity or not isinstance(password, str):
             raise _credential_error()
         return password
 
 
 @dataclass(frozen=True)
 class EffectiveConfiguration:
-    """Separate public IMAP settings from legacy-only embedding inputs."""
+    """Hold public IMAP settings and protected sorter inputs at one revision."""
 
     revision: str
     values: dict
-    legacy: dict = field(repr=False)
+    base_settings: dict = field(repr=False)
     sealed_credential: bytes | None = field(repr=False)
     managed: bool
     legacy_credential_bound: bool
+    sealed_embedding_key: bytes | None = field(default=None, repr=False)
+
+    @property
+    def imported(self):
+        return self.sealed_embedding_key is not None
 
     @property
     def identity(self):
@@ -250,10 +288,11 @@ class EffectiveConfiguration:
     def public(self):
         """Return the sole sanitized IMAP settings representation."""
         configured = (self.sealed_credential is not None if self.managed else
-                      self.legacy_credential_bound and bool(self.legacy.get("password")))
+                      self.legacy_credential_bound and bool(self.base_settings.get("password")))
         return {
             **self.values, "revision": self.revision, "mode": "managed" if self.managed else "legacy",
             "credential_configured": configured, "effective_dry_run": self.effective_dry_run,
+            **({"imported": True, "automatic_sorting": False} if self.imported else {}),
         }
 
 
@@ -267,8 +306,10 @@ class AccountConfigurationService:
     @staticmethod
     def _registered(db, owner, account):
         row = db.execute(
-            """SELECT a.config_path, COALESCE(c.version, 0), c.settings, c.sealed_credential
+            """SELECT a.config_path, COALESCE(c.version, 0), c.settings, c.sealed_credential,
+                      i.sorter_settings, i.sealed_embedding_key
                FROM accounts a LEFT JOIN account_imap_configuration c ON c.account_id = a.id
+               LEFT JOIN account_yaml_imports i ON i.account_id = a.id
                WHERE a.owner_id = ? AND a.id = ?""", (owner, account),
         ).fetchone()
         if row is None:
@@ -277,31 +318,39 @@ class AccountConfigurationService:
 
     def authorize(self, owner, account):
         """Check storage ownership without opening settings, keys, or network."""
-        with self.registry._connect() as db:
+        with self.registry._connect(read_only=True) as db:
             self._registered(db, owner, account)
 
-    def _resolve(self, db, owner, account):
-        path, version, settings, sealed = self._registered(db, owner, account)
-        try:
-            legacy, raw = read_legacy(Path(path))
-        except PreviewError:
-            raise _invalid("The registered legacy settings could not be read.") from None
-        # The secret-backed revision covers the entire legacy snapshot, the
-        # managed version (including rollback), and server dry-run precedence.
+    def _resolve(self, db, owner, account, *, require_imported=False):
+        path, version, settings, sealed, sorter_settings, embedding = self._registered(db, owner, account)
+        scope = [account, version, "ISH_DRY_RUN" in os.environ]
+        if sorter_settings is None:
+            if require_imported:
+                raise ConfigurationError(422, "import_required", "Import this account before running the worker.")
+            try:
+                base, raw = read_legacy(Path(path))
+            except PreviewError:
+                raise _invalid("The registered legacy settings could not be read.") from None
+        else:
+            if settings is None or sealed is None:
+                raise _invalid("Imported account settings are incomplete.")
+            base, raw = json.loads(sorter_settings), b""
+            scope.extend(os.environ.get(key) for key in (
+                "ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD",
+            ))
         secret = db.execute("SELECT secret FROM imap_revision_key WHERE id = 1").fetchone()[0]
-        scope = json.dumps([account, version, "ISH_DRY_RUN" in os.environ]).encode()
-        revision = hmac.new(secret, scope + b"\0" + raw, hashlib.sha256).hexdigest()
-        values = _settings(json.loads(settings) if settings is not None else _legacy_values(legacy))
+        revision = hmac.new(secret, json.dumps(scope).encode() + b"\0" + raw, hashlib.sha256).hexdigest()
+        values = _settings(json.loads(settings) if settings is not None else _legacy_values(base))
         managed = settings is not None
         bound = not managed and _bound_legacy_identity(db, account) == (values["host"], values["username"])
-        return EffectiveConfiguration(revision, values, legacy, sealed, managed, bound)
+        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding)
 
-    def resolve(self, owner, account, db=None):
+    def resolve(self, owner, account, db=None, *, require_imported=False):
         """Resolve the current snapshot without decrypting credentials."""
         if db is not None:
-            return self._resolve(db, owner, account)
-        with self.registry._connect() as connection:
-            return self._resolve(connection, owner, account)
+            return self._resolve(db, owner, account, require_imported=require_imported)
+        with self.registry._connect(read_only=True) as connection:
+            return self._resolve(connection, owner, account, require_imported=require_imported)
 
     @contextmanager
     def write_lock(self, owner, account):
@@ -332,7 +381,9 @@ class AccountConfigurationService:
             if existing.revision != revision:
                 raise ConfigurationError(409, "revision_conflict", "Settings changed. Reload them before saving.")
             if changes == {"use_legacy": True}:
-                legacy = _settings(_legacy_values(existing.legacy))
+                if existing.imported:
+                    raise ConfigurationError(409, "registry_only", "Imported accounts are managed by the registry.")
+                legacy = _settings(_legacy_values(existing.base_settings))
                 if (legacy["host"], legacy["username"]) != existing.identity:
                     raise ConfigurationError(409, "legacy_identity_changed", "Restore the legacy identity before rolling back.")
                 if _bound_legacy_identity(db, account) != existing.identity:
@@ -364,9 +415,34 @@ class AccountConfigurationService:
             )
             return self.resolve(owner, account, db).public()
 
-    def network_config(self, owner, account, changes=None, *, expected_revision=None, require_writable=False):
+    def rotate_embedding_key(self, owner, account, key_file):
+        """Replace one imported account's embedding credential and advance its revision."""
+        with self.write_lock(owner, account), self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = self.resolve(owner, account, db, require_imported=True)
+            secret = _read_embedding_key(key_file)
+            credentials = self.credentials.for_embedding_rotation(secret)
+            receipt, = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id = ?",
+                                  (account,)).fetchone()
+            try:
+                credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
+            except ConfigurationError:
+                raise ConfigurationError(
+                    503, "credential_unavailable", "The operator key could not verify this account's import receipt.",
+                ) from None
+            model = existing.base_settings["openai_model"]
+            sealed = credentials.seal(account, embedding_identity(model), secret)
+            db.execute("UPDATE account_yaml_imports SET sealed_embedding_key = ? WHERE account_id = ?",
+                       (sealed, account))
+            db.execute("UPDATE account_imap_configuration SET version = version + 1 WHERE account_id = ?",
+                       (account,))
+
+    def network_config(
+        self, owner, account, changes=None, *, expected_revision=None, require_writable=False,
+        include_embeddings=False, require_imported=False,
+    ):
         """Authorize network use and attach only the credential bound to that login."""
-        existing = self.resolve(owner, account)
+        existing = self.resolve(owner, account, require_imported=require_imported)
         if expected_revision is not None and existing.revision != expected_revision:
             raise ConfigurationError(409, "configuration_changed", "The account settings changed. Run a new preview.")
         changes = changes or {}
@@ -389,7 +465,40 @@ class AccountConfigurationService:
         else:
             if not existing.legacy_credential_bound:
                 raise _credential_required()
-            password = _clean_text(existing.legacy.get("password"), 4096, "password")
-        # Only the preview pipeline uses these original non-IMAP settings.
-        config = existing.legacy | values | {"password": password}
+            password = _clean_text(existing.base_settings.get("password"), 4096, "password")
+        config = existing.base_settings | values | {"password": password}
+        if existing.imported and include_embeddings:
+            config["openai_api_key"] = self.credentials.open(
+                account, embedding_identity(config["openai_model"]), existing.sealed_embedding_key,
+            )
         return config, existing.revision
+
+
+def embedding_identity(model):
+    """Bind the embedding envelope to the account, provider, and model."""
+    return ("embedding", "openai", model)
+
+
+
+def _read_private_file(path, limit):
+    """Read bounded data from a nonsymlink private file owned by the operator."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    return raw
+
+
+def _read_embedding_key(path):
+    """Read one credential followed by at most one line ending."""
+    try:
+        raw = _read_private_file(path, 4098)
+        return _clean_text(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"),
+                           4096, "embedding credential")
+    except (OSError, ValueError):
+        raise _invalid("Supply a readable, operator-owned embedding key file with mode 0600.") from None

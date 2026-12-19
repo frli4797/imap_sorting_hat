@@ -6,6 +6,7 @@
 | --- | --- |
 | Start a new standalone sorter | [Production in Docker](#production-in-docker) |
 | Try a staging mailbox | [Simulation with Docker Compose](#simulation-with-docker-compose) |
+| Simulate an imported registry account | [Registry import](migration.md#import-settings-into-the-account-registry) · [Account worker](usage.md#run-an-account-worker) |
 | Upgrade an existing standalone container | [Three-step upgrade](sorter-upgrade/README.md) |
 | Add the API and web UI, or reuse existing volumes | [Docker migration guide](migration.md) and [Compose example](compose.accounts.example.yaml) |
 
@@ -81,6 +82,11 @@ docker logs -f ish-live
 The live daemon uses its own cache and model and publishes metrics on
 host loopback. Use `docker stop -t 120 ish-live` to stop it. To add the
 account API, follow the [migration guide](migration.md) with the same digest.
+
+For an image containing the account worker, use the account API service's
+registry and key mounts to [import and simulate one account](migration.md#import-settings-into-the-account-registry).
+That one-shot command uses registry settings. The standalone sorter
+and its simulation services use YAML.
 
 ## Simulation with Docker Compose
 

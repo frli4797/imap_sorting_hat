@@ -9,6 +9,8 @@ MAX_DESTINATIONS = 24
 
 ERRORS = {
     "configuration_invalid": (422, "Account settings could not be used for preview."),
+    "import_required": (422, "Import this account before running the worker."),
+    "configuration_changed": (409, "Account settings changed during the simulation. Run it again."),
     "account_not_found": (404, "Account not found."),
     "host_not_allowed": (422, "This IMAP host is not allowed by the server."),
     "host_policy_invalid": (503, "The server's IMAP destination policy is invalid."),
@@ -36,11 +38,15 @@ class PreviewError(Exception):
 
 def run_preview(registry, owner: str, account: str) -> dict:
     """Run one preview and kill the worker if any phase blocks past the deadline."""
+    return run_bounded("ish.sorting_preview", [str(registry.path), owner, account])
+
+
+def run_bounded(module, params):
+    """Run a bounded read-only job without exposing its inputs in arguments."""
     try:
-        # Keep paths and settings out of command arguments and worker output.
         process = subprocess.run(
-            [sys.executable, "-m", "ish.sorting_preview"],
-            input=json.dumps([str(registry.path), owner, account]), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            [sys.executable, "-m", module],
+            input=json.dumps(params), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=DEADLINE_SECONDS, check=True,
         )
         envelope = json.loads(process.stdout)

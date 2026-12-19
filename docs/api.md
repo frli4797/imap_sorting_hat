@@ -35,14 +35,16 @@ picker's origin. The server checks any supplied Origin on those requests.
 ## IMAP configuration
 
 - `GET /v1/accounts/{id}/imap` shows effective IMAP settings, mode,
-  credential presence and an opaque configuration revision.
+  credential presence and an opaque configuration revision. Imported accounts
+  include `imported: true` and `automatic_sorting: false`.
 - `PATCH /v1/accounts/{id}/imap` saves fields using the current `revision`.
   Settings fields are `host`, `username`, `password`, `dry_run`,
   `source_folders`, `destination_folders`, and `ignore_folders`. Use strings
   or objects with `name` and `include_subfolders` for folder selections.
   A stale revision or active account move returns 409. A PATCH with
   `{"revision":"<current>","use_legacy":true}` explicitly restores legacy mode
-  only when the managed host/login matches a verified legacy binding.
+  for YAML-backed accounts when the host/login matches a verified legacy
+  binding. Imported accounts return 409 with `registry_only`.
 - `POST /v1/accounts/{id}/imap/test` and `POST /v1/accounts/{id}/imap/folders`
   accept an empty object for the current settings or proposed IMAP fields
   for a read-only check. Include the current `revision` from GET when you
@@ -58,6 +60,11 @@ change invalidates outstanding proposals.
 The test endpoint returns `{"connected":true}` on success. Discovery also
 returns selectable `folders` and `resolved` source and destination folder
 lists. The 12-second probes do not fetch messages or call OpenAI.
+
+[YAML import](migration.md#import-settings-into-the-account-registry),
+[embedding key rotation](accounts.md#rotate-an-imported-embedding-key) and
+the [dry-run worker](usage.md#run-an-account-worker) are operator CLI commands.
+Embedding key rotation advances the revision and invalidates earlier proposals.
 
 ## Sorting preview
 

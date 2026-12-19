@@ -56,10 +56,11 @@ class AccountRegistry:
             raise ValueError("Account registry permissions must be private. Run chmod 600 on the registry file.")
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, read_only=False):
         """Open a private registry and close it after commit or rollback."""
         self._check_permissions()
-        connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True)
+        mode = "ro" if read_only else "rw"
+        connection = sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
             with connection:
