@@ -20,6 +20,7 @@ from .account_configuration import (
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
+REGISTRY_SCHEMA_VERSION = 6
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -83,8 +84,7 @@ class AccountRegistry:
             db.execute("BEGIN IMMEDIATE")
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
             if application_id == REGISTRY_APPLICATION_ID:
-                migrate_move_registry(db)
-                migrate_imap_configuration(db)
+                self._upgrade(db)
                 return
             if application_id or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 raise ValueError("The specified database is not an ish account registry.")
@@ -108,8 +108,7 @@ class AccountRegistry:
             db.execute("CREATE INDEX sessions_by_owner ON sessions(owner_id)")
             db.execute("CREATE INDEX sessions_by_expiry ON sessions(expires_at)")
             db.execute(f"PRAGMA application_id = {REGISTRY_APPLICATION_ID}")
-            migrate_move_registry(db)
-            migrate_imap_configuration(db)
+            self._upgrade(db)
 
     def check_schema(self) -> None:
         """Verify and upgrade an existing private registry at server startup."""
@@ -117,8 +116,26 @@ class AccountRegistry:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
                 raise ValueError("The specified database is not an ish account registry.")
-            migrate_move_registry(db)
-            migrate_imap_configuration(db)
+            self._upgrade(db)
+
+    @staticmethod
+    def _upgrade(db):
+        """Upgrade settings and move history together in the caller's transaction."""
+        migrate_move_registry(db)
+        migrate_imap_configuration(db)
+        if db.execute("PRAGMA user_version").fetchone()[0] == 5:
+            db.execute("""CREATE TABLE account_automation (
+                account_id TEXT PRIMARY KEY NOT NULL REFERENCES account_yaml_imports(account_id),
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                live_moves INTEGER NOT NULL CHECK (live_moves IN (0, 1) AND live_moves <= enabled),
+                interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 30 AND 86400),
+                next_at REAL NOT NULL DEFAULT 0
+            )""")
+            db.execute("""CREATE TABLE automatic_previews (
+                preview_id TEXT PRIMARY KEY NOT NULL REFERENCES sorting_previews(id) ON DELETE CASCADE,
+                training_generations TEXT NOT NULL
+            )""")
+            db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:
         """Check the legacy YAML account fields without loading sorter settings."""

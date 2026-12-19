@@ -6,7 +6,7 @@ You can have several IMAP accounts. Your owner token gives you access only to yo
 accounts. An [operator](#operator-setup) registers each account. Two accounts can have
 the same name. Use the account ID to tell them apart.
 
-[Sign in](#sign-in) · [IMAP settings](#edit-imap-settings) · [Preview](#preview-sorting) · [Approve](#approve-moves) · [Check status](#recover-an-interrupted-approval)
+[Sign in](#sign-in) · [IMAP settings](#edit-imap-settings) · [Automatic sorting](#schedule-automatic-sorting) · [Preview](#preview-sorting) · [Approve](#approve-moves) · [Check status](#recover-an-interrupted-approval)
 
 ## Sign in
 
@@ -93,6 +93,35 @@ The API uses these settings for previews and moves. The
 [account worker](usage.md#run-an-account-worker) uses them for imported accounts.
 Accounts with [YAML fallback](migration.md#return-to-legacy-imap-settings) still need
 the file for embeddings and thresholds. The standalone sorter reads its own YAML.
+
+## Schedule automatic sorting
+
+These controls apply to imported accounts. Ask your operator to start the
+[registry automatic sorter](usage.md#run-registry-automatic-sorting).
+
+**Caution** A scheduled pass reads mail. It can send excerpts to OpenAI and incur
+charges. Allow live moves only after the [operator cutover](migration.md#switch-to-registry-automatic-sorting).
+
+1. Select the imported account.
+2. Choose **Edit IMAP settings**.
+3. In **Automatic sorting**, select **Enable scheduled passes**.
+4. Set **Poll interval in seconds** from 30 to 86400.
+5. Keep **Dry-run mode** on.
+6. Choose **Save IMAP settings**.
+
+Use the CLI to make the same change.
+
+```sh
+ish accounts imap configure "$ACCOUNT_ID" --automatic-sorting --poll-interval-seconds 300 --dry-run
+```
+
+After the cutover, turn off **Dry-run mode**. Select **Allow automatic moves**.
+Save the settings. For the CLI, use `--no-dry-run --automatic-live-moves`.
+
+To stop future passes, clear **Enable scheduled passes** or use
+`--no-automatic-sorting`. If a move is active, wait for the worker and retry the save.
+Disabling the schedule or enabling dry-run clears permission for automatic moves.
+Changing the IMAP host or username also clears this permission.
 
 ## Preview sorting
 

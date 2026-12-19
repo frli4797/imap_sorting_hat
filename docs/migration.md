@@ -13,6 +13,7 @@ affect it.
 | Task | Procedure |
 | --- | --- |
 | Keep automatic sorting | See the [standalone upgrade](sorter-upgrade/README.md) for a single bind mount and fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) first. Keep the existing paths and command. |
+| Switch to registry automatic sorting | [Import each account](#import-settings-into-the-account-registry). Follow the [cutover procedure](#switch-to-registry-automatic-sorting). |
 | Add the API | Follow steps 1–5. Keep the API in dry-run mode while the daemon moves mail. |
 | Upgrade the API | Back up first. Keep the registry, key, tokens and container paths. Skip registration. |
 | Remove the API's dependency on YAML | [Check the image](#2-check-image-compatibility). [Import each account](#import-settings-into-the-account-registry). Keep the daemon's YAML. |
@@ -328,7 +329,7 @@ Keep the public Host header when you configure the HTTPS reverse proxy.
 3. If an account or its history is missing, stop here.
    Check the mounts before you continue.
 
-An image with YAML import upgrades a v1 registry to schema 5. Valid registered files
+The current image upgrades a v1 registry to schema 6. Valid registered files
 establish the legacy host and login. For a missing identity, follow
 [identity recovery](#resolve-an-import-conflict).
 
@@ -377,6 +378,65 @@ password prompts, add `-it` to `docker run`.
 Leave the original daemon running. Keep `ISH_DRY_RUN=1` on the API. The daemon still
 uses its own YAML.
 
+### Switch to registry automatic sorting
+
+**Caution** Stop all other automatic mail movers for a mailbox before you permit live
+moves. The registry cannot detect the standalone daemon or other mail clients.
+
+1. [Back up the registry and key](#1-find-the-existing-mounts-and-back-up).
+2. [Import each selected account](#import-settings-into-the-account-registry).
+3. [Enable scheduled passes in dry-run mode](accounts.md#schedule-automatic-sorting).
+4. [Start the registry sorter in dry-run mode](usage.md#run-registry-automatic-sorting).
+5. Check the proposed move counts, folders and flags.
+6. Stop the standalone daemon for the selected mailbox.
+7. Check that the IMAP server supports native MOVE and UIDPLUS.
+8. Stop the dry-run registry sorter.
+9. Start the registry sorter with `--allow-live-moves`.
+10. Turn off dry-run and allow automatic moves for the selected account.
+11. Check the first move operation, destination and message flags.
+
+For Compose, use these commands for step 4. Keep the API's registry and key
+mounts. The container uses the same service user and host allowlist as the API.
+
+```sh
+docker compose run -d --no-deps --name ish-automatic-dry-run api ish automatic
+docker logs --tail 50 ish-automatic-dry-run
+```
+
+For step 8, run `docker stop -t 60 ish-automatic-dry-run`.
+
+For step 9, remove `ISH_DRY_RUN` from the daemon's environment only if the
+cutover checks passed. This command leaves the running API's environment intact.
+
+```sh
+docker compose run -d --no-deps --name ish-automatic api \
+  env -u ISH_DRY_RUN ish automatic --allow-live-moves
+```
+
+For plain Docker, use the [launch function](#plain-docker) with a different
+container name. Omit the port mapping. Replace the Gunicorn command with
+`ish automatic` for step 4. Use `env -u ISH_DRY_RUN ish automatic --allow-live-moves`
+for step 9. Use the same registry mount. Omit the YAML mount for the registry sorter.
+
+Start each registry-backed writer with the same registry file and lock directory
+on one host. Use a local filesystem with SQLite and file locking. Use one
+canonical IMAP host and login per mailbox. Alternate hostnames or logins can
+refer to the same mailbox without sharing a lock.
+
+The first pass builds a new cache and model. Keep the standalone files for rollback.
+The daemon stores separate live and dry-run snapshots. A snapshot can contain mail
+excerpts and embeddings. Restrict its directory to the service user.
+
+#### Return to the standalone daemon
+
+1. Disable the selected account's schedule.
+2. Wait for any active registry move to finish.
+3. Check and resolve uncertain outcomes before you switch movers.
+4. Block manual approvals for that mailbox with the account dry-run setting.
+5. Verify the standalone image, YAML and original data mounts.
+6. Start the standalone daemon.
+7. Keep the current registry and its operation history.
+
 ### Enable manual approvals
 
 **Caution** Removing the global block affects every account. In legacy YAML, an absent
@@ -419,9 +479,11 @@ uncertain move under a new ID.
 upgraded registry. Keep newer move history intact.
 
 1. Pause approvals.
-2. Wait for active workers to finish.
-3. Stop the API.
-4. Preserve the current registry and operator key.
+2. Stop the registry automatic sorter if it is running.
+3. Wait for active workers to finish.
+4. Inspect unresolved automatic and manual operations.
+5. Stop the API.
+6. Preserve the current registry and operator key.
 
 For YAML-backed accounts, [restore legacy settings](#return-to-legacy-imap-settings) on
 a compatible API with `ISH_DRY_RUN=1`. For imported accounts, follow

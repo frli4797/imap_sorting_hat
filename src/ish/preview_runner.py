@@ -41,13 +41,13 @@ def run_preview(registry, owner: str, account: str) -> dict:
     return run_bounded("ish.sorting_preview", [str(registry.path), owner, account])
 
 
-def run_bounded(module, params):
-    """Run a bounded read-only job without exposing its inputs in arguments."""
+def run_bounded(module, params, *, timeout=None, forward_stderr=False):
+    """Run a bounded account job without exposing inputs in arguments."""
     try:
         process = subprocess.run(
             [sys.executable, "-m", module],
-            input=json.dumps(params), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=DEADLINE_SECONDS, check=True,
+            input=json.dumps(params), stdout=subprocess.PIPE, stderr=None if forward_stderr else subprocess.DEVNULL,
+            text=True, timeout=DEADLINE_SECONDS if timeout is None else timeout, check=True,
         )
         envelope = json.loads(process.stdout)
     except subprocess.TimeoutExpired:

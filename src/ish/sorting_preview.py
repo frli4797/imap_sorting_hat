@@ -53,26 +53,34 @@ def _message_text(parts: dict) -> str | None:
         return None
 
 
-def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float):
+def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, state=None):
     """Select read-only, read a bounded UID range, and confirm UIDVALIDITY."""
     time_remaining(deadline)
     try:
         selected = imap.select_folder(folder, readonly=True)
         validity = uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable")
+        if b"UIDNOTSTICKY" in selected:
+            raise PreviewError("uidvalidity_unavailable")
         next_uid = uid_field(selected, b"UIDNEXT", "mailbox_read_failed")
         first = max(1, next_uid - UID_WINDOW)
         found = []
         if next_uid > 1:
             criteria = ["UID", f"{first}:{next_uid - 1}"]
             if unread:
-                criteria.extend(("UNSEEN", "UNDELETED"))
+                criteria.append("UNSEEN")
+            if unread or state is not None:
+                criteria.append("UNDELETED")
             time_remaining(deadline)
             found = sorted(
                 {uid for uid in imap.search(criteria) if first <= uid < next_uid}, reverse=True
             )
         uids = found[:cap]
         time_remaining(deadline)
-        messages = imap.fetch(uids, FETCH_FIELDS) if uids else {}
+        texts = {} if state is None else {
+            uid: text for uid in uids if (text := state.cached_text(folder, validity, uid)) is not None
+        }
+        missing = [uid for uid in uids if uid not in texts]
+        messages = imap.fetch(missing, FETCH_FIELDS) if missing else {}
         time_remaining(deadline)
         try:
             current = imap.folder_status(folder, ["UIDVALIDITY"])
@@ -84,7 +92,9 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float):
         raise
     except Exception:
         raise PreviewError("mailbox_read_failed") from None
-    texts = {uid: _message_text(messages[uid]) for uid in uids if uid in messages}
+    texts.update({uid: _message_text(messages[uid]) for uid in missing if uid in messages})
+    if state is not None:
+        state.remember_texts(folder, validity, texts)
     return validity, uids, texts, (first > 1 or len(found) > cap)
 
 
@@ -107,9 +117,11 @@ def _embed(client, model: str, texts: list[str], deadline: float) -> list:
     return vectors
 
 
-def _preview(imap, config: dict, deadline: float) -> dict:
+def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
     """Inspect unread mail, train an ephemeral model, and emit proposals only."""
-    thresholds, _ = resolve_classification_thresholds(config, os.environ)
+    thresholds, invalid_overrides = resolve_classification_thresholds(config, os.environ)
+    if state is not None and invalid_overrides:
+        raise PreviewError("configuration_invalid")
     try:
         probability = float(thresholds["classification_probability_threshold"])
         gap = float(thresholds["classification_runner_up_gap_threshold"])
@@ -129,7 +141,7 @@ def _preview(imap, config: dict, deadline: float) -> dict:
             limited = True
             break
         validity, uids, texts, truncated = _read_folder(
-            imap, folder, unread=True, cap=remaining, deadline=deadline,
+            imap, folder, unread=True, cap=remaining, deadline=deadline, state=state,
         )
         limited |= truncated
         sources.extend((folder, validity, uid, texts.get(uid)) for uid in uids)
@@ -148,7 +160,7 @@ def _preview(imap, config: dict, deadline: float) -> dict:
         training_texts, labels = [], []
         for folder in destinations:
             generation, _, texts, truncated = _read_folder(
-                imap, folder, unread=False, cap=per_destination, deadline=deadline,
+                imap, folder, unread=False, cap=per_destination, deadline=deadline, state=state,
             )
             destination_generations[folder] = generation
             limited |= truncated
@@ -168,17 +180,28 @@ def _preview(imap, config: dict, deadline: float) -> dict:
             client = OpenAI(api_key=key, max_retries=0)
         except Exception:
             raise PreviewError("embedding_failed") from None
+        source_texts = [entry[3] for entry in readable]
         try:
-            training_vectors = _embed(client, model, training_texts, deadline)
-            source_vectors = _embed(client, model, [entry[3] for entry in readable], deadline)
+            if state is None:
+                training_vectors = _embed(client, model, training_texts, deadline)
+                source_vectors = _embed(client, model, source_texts, deadline)
+            else:
+                vectors = state.embed(training_texts + source_texts, lambda texts: _embed(client, model, texts, deadline))
+                training_vectors, source_vectors = vectors[:training_count], vectors[training_count:]
         finally:
             client.close()
 
         time_remaining(deadline)
         try:
-            X_train, _, y_train, _ = split_training_data(np.asarray(training_vectors), np.asarray(labels))
-            classifier = fit_classifier(X_train, y_train)
-            predictions = iter(classifier.predict_proba(source_vectors))
+            if state is None:
+                X_train, _, y_train, _ = split_training_data(np.asarray(training_vectors), np.asarray(labels))
+                classifier = fit_classifier(X_train, y_train)
+                probabilities = classifier.predict_proba(source_vectors)
+            else:
+                classifier, probabilities = state.predict(
+                    training_vectors, labels, destination_generations, source_vectors,
+                )
+            predictions = iter(probabilities)
         except (ValueError, TypeError):
             raise PreviewError("training_unavailable") from None
 
@@ -231,10 +254,10 @@ def sorting_account_config(registry, owner, account, *, require_imported=False):
         raise PreviewError(exc.code) from None
 
 
-def simulate_sorting(config, deadline):
+def simulate_sorting(config, deadline, *, state=None):
     """Fit and rank one bounded read-only pass with fresh mailbox generations."""
     with account_connection(config, deadline) as imap:
-        return _preview(imap, config, deadline)
+        return _preview(imap, config, deadline, state=state)
 
 
 def main() -> None:

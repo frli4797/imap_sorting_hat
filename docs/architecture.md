@@ -20,6 +20,11 @@ Web picker / ish accounts client commands
 
 ish worker --account ACCOUNT_ID
   └─ Registry-backed simulation ── read-only IMAP and OpenAI
+
+ish automatic
+  └─ Registry-backed schedules ── account snapshots and durable move claims
+       ├─ Prediction ── read-only IMAP and OpenAI
+       └─ Shared dispatch ── verified UID MOVE
 ```
 
 The web interface and account CLI use HTTP. Operator commands access the registry
@@ -29,7 +34,7 @@ and API startup.
 The API and one-pass worker share imported settings. The standalone daemon reads YAML at
 startup and checks the folder list on every pass.
 
-Use only one method to move mail in each mailbox.
+Stop the standalone daemon before you allow registry-backed moves for its mailbox.
 
 ## Standalone sorter
 
@@ -122,6 +127,26 @@ reporting results. UID mappings, embeddings and the model stay in memory.
 The API publishes proposals for approval. The worker sends simulation results directly
 to the operator.
 
+## Registry automatic sorting
+
+The [scheduler](../src/ish/automatic_sorting.py) reads due times from the registry.
+A process lock prevents two passes for one account. A SQLite transaction advances the
+due time before provider calls. A restart waits until the next due time.
+
+The scheduler shares prediction and dispatch with previews and approvals. It checks
+the current revision before it publishes work. Automatic proposals are internal.
+Both move paths use the same durable claims, writer locks and operation results.
+
+The [snapshot](../src/ish/automatic_state.py) is scoped to the registry, account ID,
+host and login, and live or dry-run mode. It stores a bounded sample. UID mappings
+include folder name and UIDVALIDITY. The embedding profile includes the model,
+configured endpoint and snapshot version. Model reuse also requires the same
+scikit-learn version, training inputs, folder generations, classes and feature count.
+
+Snapshot files are private and trusted like the registry. A damaged or incompatible
+snapshot can be rebuilt from mail. Never copy a model or cache from another
+installation. Preserve the database and dispatch claims when you rebuild cache state.
+
 ## Move safeguards
 
 The standalone sorter checks the allowed destinations before each move. If native MOVE
@@ -133,8 +158,10 @@ whole selection first. Before each move, it checks eligibility, both folders'
 UIDVALIDITY values, flags and settings.
 
 The [move store](../src/ish/move_store.py) permits one active operation per account and
-mailbox identity. Before dispatch, one transaction checks the revision and dry-run
-settings and records a durable claim.
+mailbox identity. A shared file lock holds that mailbox through dispatch and flag checks.
+Before dispatch, one transaction checks the revision and dry-run settings and records
+a durable claim. Automatic dispatch also checks the live opt-in and all current
+training destinations and generations.
 
 The worker records matching COPYUID evidence before it checks the destination UID and
 persistent flags. It ignores the session flag `\Recent`. An interrupted confirmation or
@@ -147,8 +174,6 @@ arbitrary server aliases.
 
 ## Planned direction
 
-- Extend registry-backed configuration to automatic sorting.
-- Isolate persistent caches, models and schedules per account.
 - Add user controls for retraining, re-indexing and operational visibility.
 - Explore development containers and alternative embedding providers.
   Earlier Ollama experiments gave lower precision on multilingual mail.

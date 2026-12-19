@@ -7,15 +7,15 @@ unread mail or move it automatically.
 
 | Task | Use |
 | --- | --- |
-| Move unread mail automatically | [Standalone sorter](docs/usage.md#enable-automatic-sorting) |
+| Sort imported accounts on a schedule | [Registry automatic sorter](docs/usage.md#run-registry-automatic-sorting) |
+| Sort one mailbox from YAML | [Standalone sorter](docs/usage.md#enable-automatic-sorting) |
 | Review each move before you approve it | [Web interface or account CLI](docs/accounts.md) |
 | Test an [imported account](docs/migration.md#import-settings-into-the-account-registry) without moving mail | [Account worker](docs/usage.md#run-an-account-worker) |
 
 The standalone sorter reads `settings.yaml`. The web interface and account CLI share
-settings through the API. Each user can manage multiple accounts. The standalone sorter
-keeps its own settings.
+settings through the API. Each user can manage multiple accounts.
 
-**Use only one method to move mail in each mailbox.**
+**Stop the standalone sorter before you enable registry moves for the same mailbox.**
 
 ## First run
 

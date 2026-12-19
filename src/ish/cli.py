@@ -16,6 +16,11 @@ def main() -> None:
 
         raise SystemExit(worker_main(args[1:]))
 
+    if args[:1] == ["automatic"]:
+        from .automatic_sorting import main as automatic_main
+
+        raise SystemExit(automatic_main(args[1:]))
+
     from .app import sort_cli
 
     sort_cli(args)

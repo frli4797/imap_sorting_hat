@@ -213,6 +213,8 @@ def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, m
     registry = fixture.registry
     with registry._connect() as db:
         prior = db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall()
+        db.execute("DROP TABLE automatic_previews")
+        db.execute("DROP TABLE account_automation")
         db.execute("DROP TABLE account_yaml_imports")
         db.execute("PRAGMA user_version=4")
     read_yaml = Mock(side_effect=AssertionError("upgrade opened YAML"))
@@ -220,7 +222,7 @@ def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, m
     create_app(registry.path)
     create_app(registry.path)
     with registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
         assert db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall() == prior
         assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
     read_yaml.assert_not_called()
@@ -343,6 +345,8 @@ def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, capsys
     raw = path.read_bytes()
     path.unlink()
     with fixture.registry._connect() as db:
+        db.execute("DROP TABLE automatic_previews")
+        db.execute("DROP TABLE account_automation")
         db.execute("DROP TABLE account_yaml_imports")
         db.execute("DROP TABLE account_imap_configuration")
         db.execute("DROP TABLE legacy_imap_bindings")

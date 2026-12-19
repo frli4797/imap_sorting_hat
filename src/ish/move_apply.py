@@ -65,7 +65,8 @@ def _verify_destination_flags(imap, item, destination_uid, expected, deadline):
     try:
         time_remaining(deadline)
         selected = imap.select_folder(destination, readonly=True)
-        if uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+        if (b"UIDNOTSTICKY" in selected
+                or uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable") != validity):
             return "destination_flags_unavailable"
         time_remaining(deadline)
         flags = imap.fetch([destination_uid], ["FLAGS"]).get(destination_uid, {}).get(b"FLAGS")
@@ -115,20 +116,37 @@ def _reject(store, operation, item, reason, status="stale"):
     store.record(operation, item, status, reason)
 
 
-def apply_operation(registry, operation):
+def _current_training(imap, folders, generations, deadline):
+    """Reject automatic predictions if any training folder or UID namespace changed."""
+    if set(folders.training_folders) != generations.keys():
+        raise StaleMove("training_destinations_changed")
+    for folder, expected in generations.items():
+        time_remaining(deadline)
+        current = imap.folder_status(folder, ["UIDVALIDITY"])
+        if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != expected:
+            raise StaleMove("training_generation_changed")
+
+
+def apply_operation(registry, operation, *, allow_automatic=False):
     """Validate the entire batch before durably claiming and sending any item."""
     store = MoveStore(registry)
     work = store.load_for_execution(operation)
     if work is None:
         return
-    owner, account, binding, expiry, revision, items = work
+    owner, account, binding, expiry, revision, training, items = work
+    generations = json.loads(training) if training is not None else None
     deadline = time.monotonic() + APPLY_SECONDS
     current = items[0]
     service = AccountConfigurationService(registry)
 
     def verify_revision(db=None):
         """Check effective settings without decrypting at each write boundary."""
-        latest = service.resolve(owner, account, db)
+        latest = service.resolve(owner, account, db, require_imported=generations is not None)
+        if generations is not None and (
+            not allow_automatic or not latest.automation["automatic_sorting"]
+            or not latest.automation["automatic_live_moves"]
+        ):
+            raise StaleMove("automatic_moves_disabled")
         if latest.effective_dry_run:
             raise StaleMove("dry_run_enabled")
         if latest.revision != revision:
@@ -137,7 +155,7 @@ def apply_operation(registry, operation):
     try:
         if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
-        with service.write_lock(owner, account):
+        with service.write_lock(owner, account), service.operation_lock("mailbox", binding):
             verify_revision()
             config, _ = service.network_config(
                 owner, account, expected_revision=revision, require_writable=True,
@@ -147,17 +165,22 @@ def apply_operation(registry, operation):
             store.learn_mailbox_binding(config)
 
             with account_connection(config, deadline) as imap:
-                if b"MOVE" not in imap.capabilities():
+                capabilities = imap.capabilities()
+                if b"MOVE" not in capabilities or (generations is not None and b"UIDPLUS" not in capabilities):
                     _reject(store, operation, current, "native_move_required", "unsupported")
                     return
 
                 folders = discover_folders(imap, config, deadline)
+                if generations is not None:
+                    _current_training(imap, folders, generations, deadline)
                 for current in items:
                     _validate_item(imap, folders, current, deadline, readonly=True)
 
                 for current in items:
                     verify_revision()
                     folders = discover_folders(imap, config, deadline)
+                    if generations is not None:
+                        _current_training(imap, folders, generations, deadline)
                     source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
                     time_remaining(deadline)
                     if not store.claim(operation, current, check_revision=verify_revision):

@@ -38,8 +38,9 @@ any `Origin` header on these requests.
 ### Read settings
 
 `GET /v1/accounts/{id}/imap` returns the current settings, mode, credential status and
-opaque `revision`. Imported accounts include `imported: true` and
-`automatic_sorting: false`.
+opaque `revision`. Imported accounts also include `imported: true` and the three
+automatic sorting fields below. `effective_dry_run` reflects the account setting and
+the API process environment.
 
 ### Save settings
 
@@ -51,6 +52,9 @@ active move returns 409.
 | `host`, `username`, `password` | IMAP credentials and server name. The API never returns passwords. |
 | `dry_run` | Boolean that controls the account's dry-run setting. |
 | `source_folders`, `destination_folders`, `ignore_folders` | Strings or objects with `name` and `include_subfolders` in each folder list. |
+| `automatic_sorting` | Imported accounts only. Boolean that enables scheduled passes. Default is false. |
+| `automatic_live_moves` | Imported accounts only. Boolean that permits automatic moves after the operator cutover. Default is false. |
+| `poll_interval_seconds` | Imported accounts only. Integer from 30 through 86400. Default is 300. |
 
 To restore YAML settings, send `{"revision":"<current>","use_legacy":true}` in the PATCH
 request. The host and login must match the verified legacy identity. Imported accounts
@@ -59,6 +63,11 @@ return 409 with `registry_only`.
 A saved configuration includes `credential_configured`, `dry_run` and
 `effective_dry_run`. Supply a fresh password for the first managed save or a change to
 the host or login. Each accepted change invalidates earlier proposals.
+
+To set `automatic_live_moves` to true, enable the schedule and set `dry_run` to false.
+Save a new IMAP identity before you permit automatic moves for that identity.
+Disabling the schedule, enabling dry-run or changing the identity clears live permission.
+The [daemon startup controls](usage.md#run-registry-automatic-sorting) also apply.
 
 ### Check a login or list folders
 
@@ -161,6 +170,9 @@ dispatch. See [move safeguards](architecture.md#move-safeguards) for dispatch cl
 flag checks and concurrent changes.
 
 ## Operation results
+
+`GET /v1/accounts/{id}/operations/{key}` also accepts operation IDs from automatic
+sorting. Use the ID in the daemon log. Access requires the account owner.
 
 Check `status` and each entry in the ordered `items` list. HTTP success can include
 individual failures. Each item reports a status, a reason and the destination UID when

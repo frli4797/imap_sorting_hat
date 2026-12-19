@@ -25,6 +25,9 @@ FOLDER_FIELDS = ("source_folders", "destination_folders", "ignore_folders")
 IMPORT_RECEIPT_IDENTITY = ("yaml-import",)
 PUBLIC_FIELDS = ("host", "username", *FOLDER_FIELDS, "dry_run")
 PROPOSED_FIELDS = frozenset((*PUBLIC_FIELDS, "password"))
+AUTOMATION_DEFAULTS = {
+    "automatic_sorting": False, "automatic_live_moves": False, "poll_interval_seconds": 300,
+}
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
@@ -40,7 +43,7 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 5:
+    if version in (5, 6):
         return
     if version == 4:
         _migrate_imports(db)
@@ -273,6 +276,8 @@ class EffectiveConfiguration:
     legacy_credential_bound: bool
     sealed_embedding_key: bytes | None = field(default=None, repr=False)
 
+    automation: dict = field(default_factory=lambda: AUTOMATION_DEFAULTS.copy())
+
     @property
     def imported(self):
         return self.sealed_embedding_key is not None
@@ -292,7 +297,7 @@ class EffectiveConfiguration:
         return {
             **self.values, "revision": self.revision, "mode": "managed" if self.managed else "legacy",
             "credential_configured": configured, "effective_dry_run": self.effective_dry_run,
-            **({"imported": True, "automatic_sorting": False} if self.imported else {}),
+            **({"imported": True, **self.automation} if self.imported else {}),
         }
 
 
@@ -343,27 +348,46 @@ class AccountConfigurationService:
         values = _settings(json.loads(settings) if settings is not None else _legacy_values(base))
         managed = settings is not None
         bound = not managed and _bound_legacy_identity(db, account) == (values["host"], values["username"])
-        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding)
+        automation = AUTOMATION_DEFAULTS.copy()
+        if embedding is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+            row = db.execute(
+                "SELECT enabled, live_moves, interval_seconds FROM account_automation WHERE account_id = ?",
+                (account,),
+            ).fetchone()
+            if row:
+                enabled, live, interval = row
+                automation = {"automatic_sorting": bool(enabled), "automatic_live_moves": bool(live),
+                              "poll_interval_seconds": interval}
+        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding, automation)
 
     def resolve(self, owner, account, db=None, *, require_imported=False):
         """Resolve the current snapshot without decrypting credentials."""
         if db is not None:
             return self._resolve(db, owner, account, require_imported=require_imported)
         with self.registry._connect(read_only=True) as connection:
+            connection.execute("BEGIN")
             return self._resolve(connection, owner, account, require_imported=require_imported)
 
     @contextmanager
     def write_lock(self, owner, account):
         """Serialize account edits with apply across processes, even during IMAP I/O."""
         self.authorize(owner, account)
-        suffix = hashlib.sha256(account.encode()).hexdigest()
-        path = self.registry.path.with_name(f".{self.registry.path.name}.imap-{suffix}.lock")
+        with self.operation_lock("imap", account):
+            yield
+
+    @contextmanager
+    def operation_lock(self, kind, key):
+        """Hold an OS lock in the shared registry directory until the worker exits."""
+        suffix = hashlib.sha256(key.encode()).hexdigest()
+        path = self.registry.path.with_name(f".{self.registry.path.name}.{kind}-{suffix}.lock")
         try:
+            if self.registry.path.stat().st_nlink != 1:
+                raise OSError
             fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             with os.fdopen(fd, "rb") as file:
                 info = os.fstat(file.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600):
+                        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
                     raise OSError
                 try:
                     fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -390,7 +414,9 @@ class AccountConfigurationService:
                     raise _credential_required()
                 settings = sealed = None
             else:
-                if not changes or not set(changes) <= PROPOSED_FIELDS:
+                automatic = {key: changes[key] for key in AUTOMATION_DEFAULTS if key in changes}
+                changes = {key: value for key, value in changes.items() if key not in AUTOMATION_DEFAULTS}
+                if (not changes and not automatic) or not set(changes) <= PROPOSED_FIELDS:
                     raise _invalid("Choose a supported IMAP setting to update.")
                 values = existing.values | {key: changes[key] for key in PUBLIC_FIELDS if key in changes}
                 if not existing.managed and "dry_run" not in changes:
@@ -407,6 +433,7 @@ class AccountConfigurationService:
                 else:
                     sealed = existing.sealed_credential
                 settings = json.dumps(values)
+                self._save_automation(db, account, existing, automatic, values)
             db.execute(
                 """INSERT INTO account_imap_configuration VALUES (?, 1, ?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET version = version + 1,
@@ -414,6 +441,34 @@ class AccountConfigurationService:
                 (account, settings, sealed),
             )
             return self.resolve(owner, account, db).public()
+
+    @staticmethod
+    def _save_automation(db, account, existing, changes, imap_values):
+        """Validate explicit activation and clear live permission on identity change or disable."""
+        if changes and not existing.imported:
+            raise ConfigurationError(422, "import_required", "Import this account before enabling automatic sorting.")
+        if not existing.imported:
+            return
+        options = existing.automation | changes
+        enabled = options["automatic_sorting"]
+        live = options["automatic_live_moves"]
+        interval = options["poll_interval_seconds"]
+        if type(enabled) is not bool or type(live) is not bool or type(interval) is not int or not 30 <= interval <= 86400:
+            raise _invalid("Choose a poll interval from 30 to 86400 seconds and valid automatic sorting options.")
+        identity_changed = (imap_values["host"], imap_values["username"]) != existing.identity
+        if changes.get("automatic_live_moves") is True and (identity_changed or not enabled or imap_values["dry_run"]):
+            raise _invalid("Save the mailbox identity first. Enable automatic sorting and turn off dry-run before allowing automatic moves.")
+        if identity_changed or not enabled or imap_values["dry_run"]:
+            live = False
+        options["automatic_live_moves"] = live
+        if options != existing.automation or (identity_changed and enabled):
+            db.execute(
+                """INSERT INTO account_automation (account_id, enabled, live_moves, interval_seconds)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET
+                   enabled = excluded.enabled, live_moves = excluded.live_moves,
+                   interval_seconds = excluded.interval_seconds, next_at = 0""",
+                (account, enabled, live, interval),
+            )
 
     def rotate_embedding_key(self, owner, account, key_file):
         """Replace one imported account's embedding credential and advance its revision."""

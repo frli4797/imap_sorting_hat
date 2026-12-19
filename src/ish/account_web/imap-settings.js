@@ -9,6 +9,10 @@ function createImapSettings({ onSessionExpired, onSave }) {
   const username = document.querySelector("#imap-username");
   const password = document.querySelector("#imap-password");
   const dryRun = document.querySelector("#imap-dry-run");
+  const automatic = document.querySelector("#automatic-settings");
+  const automaticEnabled = document.querySelector("#automatic-sorting");
+  const automaticInterval = document.querySelector("#automatic-interval");
+  const automaticLive = document.querySelector("#automatic-live-moves");
   const rollback = document.querySelector("#rollback-imap");
   const discoveries = document.querySelector("#imap-discovery");
   const listed = document.querySelector("#imap-listed-folders");
@@ -22,6 +26,7 @@ function createImapSettings({ onSessionExpired, onSave }) {
   function setBusy(busy) {
     for (const control of form.querySelectorAll("input, button")) control.disabled = busy;
     edit.disabled = busy;
+    if (!busy) updateAutomaticControl();
   }
 
   function clearDiscovery() {
@@ -30,10 +35,22 @@ function createImapSettings({ onSessionExpired, onSave }) {
     targets.textContent = "";
   }
 
+  function updateAutomaticControl() {
+    const identityChanged = snapshot && (host.value !== snapshot.host || username.value !== snapshot.username);
+    const blocked = !automaticEnabled.checked || dryRun.checked || identityChanged;
+    if (blocked) automaticLive.checked = false;
+    automaticLive.disabled = Boolean(active || blocked);
+  }
+
+  for (const field of [automaticEnabled, dryRun]) {
+    field.addEventListener("change", updateAutomaticControl);
+  }
+
   function identityEdited() {
     const identity = JSON.stringify([host.value, username.value]);
     if (identity === editedIdentity) return;
     editedIdentity = identity;
+    updateAutomaticControl();
     if (active) {
       active.abort();
       active = null;
@@ -109,6 +126,11 @@ function createImapSettings({ onSessionExpired, onSave }) {
     password.value = "";
     clearDiscovery();
     dryRun.checked = settings.mode === "legacy" || settings.dry_run;
+    automatic.hidden = !settings.imported;
+    automaticEnabled.checked = Boolean(settings.automatic_sorting);
+    automaticInterval.value = settings.poll_interval_seconds ?? 300;
+    automaticLive.checked = Boolean(settings.automatic_live_moves);
+    updateAutomaticControl();
     const modeMessage = settings.mode === "legacy"
       ? "This account uses legacy YAML. Saving starts managed dry-run mode unless you turn it off."
       : "This account uses managed IMAP settings.";
@@ -221,6 +243,13 @@ function createImapSettings({ onSessionExpired, onSave }) {
   form.addEventListener("submit", (event) => event.preventDefault());
   document.querySelector("#save-imap").addEventListener("click", () => {
     const payload = checkedValues();
+    if (payload && snapshot.imported) {
+      payload.automatic_sorting = automaticEnabled.checked;
+      payload.poll_interval_seconds = automaticInterval.valueAsNumber;
+      if (automaticLive.checked !== snapshot.automatic_live_moves) {
+        payload.automatic_live_moves = automaticLive.checked;
+      }
+    }
     if (payload) request("", "PATCH", payload, (settings) => {
       render(settings);
       status.textContent = "IMAP settings saved.";
