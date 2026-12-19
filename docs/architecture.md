@@ -1,6 +1,6 @@
 # Architecture
 
-[Home](../README.md) · [HTTP API](api.md) · [Development and testing](development.md)
+[Home](../README.md) · [Decision record](architecture-decisions.md) · [HTTP API](api.md) · [Development and testing](development.md)
 
 ## Runtime boundaries
 
@@ -23,11 +23,12 @@ ish worker --account ACCOUNT_ID
   └─ Registry-backed simulation ── read-only IMAP and OpenAI
 ```
 
-Operator commands for YAML import, bootstrap, token issuance and serving the API work
-directly with the registry. The web UI and account client commands use
-HTTP. Managed edits affect the API and the worker for imported accounts. The standalone
-daemon reads YAML at startup and refreshes the mailbox hierarchy on each
-poll. Do not run competing writers for one mailbox.
+Operator commands for bootstrap, YAML import, embedding key rotation,
+token issuance and serving the API work directly with the registry.
+The web UI and account client commands use HTTP. Managed edits affect the
+API and, for imported accounts, the one-pass worker. The standalone daemon
+reads YAML at startup and refreshes the mailbox hierarchy on each poll.
+Do not run competing writers for one mailbox.
 
 ## Standalone sorter
 

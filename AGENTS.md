@@ -4,7 +4,9 @@ This is the main repo guidance for Codex and similar coding agents.
 
 ## Project Summary
 
-`ish` is an IMAP mail sorter that:
+The account API supports multiple owners and IMAP accounts. The web picker and account client share the API for configuration, previews and explicit move approvals. The registry worker simulates one imported account per invocation.
+
+The standalone `ish` sorter:
 
 - reads configuration from `ISH_CONFIG_PATH` or `~/.ish/settings.yaml`
 - fetches message content from IMAP folders
@@ -32,12 +34,12 @@ This is the main repo guidance for Codex and similar coding agents.
   - `pytest tests/test_settings.py tests/test_metrics.py`
   - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
 - With explicit authorization to use the staging mailbox and OpenAI, set the approved image digest and run one pass with `docker compose -f compose.simulation.yaml run --rm -T simulation-check`. See [staging setup](docs/docker.md#simulation-with-docker-compose).
-- Current code entry point: `python -m ish.app`
+- `ish` and `python -m ish` dispatch standalone, `accounts` and `worker` commands. `python -m ish.app` runs the standalone sorter.
 
 Notes:
 
 - GitHub Actions currently runs `pytest tests` on Python `3.13`.
-- The README should stay aligned with the argparse entry point in `src/ish/app.py`.
+- Keep the README as navigation. Update the linked guides alongside changes to the corresponding CLI or API.
 - There is no dedicated formatter config in the repo today. Match the existing style and keep diffs tight.
 
 ## Git and PR Conventions
@@ -71,6 +73,10 @@ Notes:
 
 ## Code Map
 
+- `src/ish/cli.py`: runtime selection
+- `src/ish/account_api.py` and `src/ish/account_cli.py`: HTTP API, account client and operator commands
+- `src/ish/account_registry.py` and `src/ish/yaml_import.py`: account ownership, registry upgrades and explicit settings import
+- `src/ish/account_worker.py`, `src/ish/sorting_preview.py` and `src/ish/move_apply.py`: simulation, preview and approved moves
 - `src/ish/app.py`: application lifecycle, CLI parsing, cache/client wiring, and delegation to service modules
 - `src/ish/classification_service.py`: classification workflow, interactive vs unattended behavior, and IMAP move orchestration
 - `src/ish/training_manager.py`: classifier training, evaluation, and model persistence
@@ -86,6 +92,7 @@ Notes:
 For longer-lived context, see:
 
 - `docs/architecture.md`
+- `docs/architecture-decisions.md`
 - `docs/codex-playbook.md`
 
 ## Change Guidance
@@ -96,11 +103,10 @@ For longer-lived context, see:
 - For mail movement behavior, think through `ClassificationService.move_messages()` and `ImapHandler.move()` together.
 - For fetch and embedding work, preserve the cache-first flow across `MessageRepository` and `EmbeddingStore`.
 - For persistence changes, account for the current SQLite cache schema and the legacy shelve migration path.
-- If you touch classification threshold or polling behavior, note that they are currently fixed in service/runtime code rather than exposed as full runtime options.
+- Preserve YAML, registry and environment threshold handling across sorter and preview paths. The standalone polling interval is fixed in the runtime.
 - If you change behavior that a user will notice, update the related docs in the same change.
-- New business logic should stay reusable outside the CLI so it can later be exposed via API and UI.
-- Keep stateful operations callable from future service layers instead of coupling them tightly to terminal flows.
-- Design with per-user isolation in mind, even if the current implementation is still effectively single-user.
+- Keep business logic and stateful operations in services shared by the CLI, API and UI.
+- Preserve owner and account isolation. Test with overlapping UIDs across mailboxes.
 
 ## Safe Validation
 
@@ -130,9 +136,9 @@ For longer-lived context, see:
 
 These points are intentional product direction, not claims about current implementation.
 
-- Planned interface direction: `ish` is expected to grow a REST API around core operations.
-- Planned deployment direction: `ish` is expected to evolve toward a multi-user, single-tenant application model.
-- Planned UX direction: `ish` is expected to gain a user interface for configuration, retraining, re-indexing, and operational visibility.
+- Extend registry-backed configuration to automatic sorting.
+- Isolate persistent caches, models and schedules by account.
+- Extend the web UI with retraining, re-indexing and operational visibility.
 
 Implications for current changes:
 

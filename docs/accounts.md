@@ -180,10 +180,12 @@ with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 PY
 ```
 
-Keep the key separate from registry backups. The API stores only encrypted
-managed passwords, bound to the account, host, and login. Imported accounts also use this key to protect their embedding credential and
-import receipt. Recover the original key from backup for these accounts. Saved passwords are never returned
-by the API. Legacy passwords remain in their operator-managed YAML. The API pins the
+Keep the key separate from registry backups. The API encrypts managed
+passwords and binds them to the account, host and login. Imported accounts
+also use this key to protect their embedding credential and import receipt.
+Recover the original key from backup for these accounts. The API never
+returns saved passwords. Legacy passwords remain in the operator-managed
+YAML. The API pins the
 legacy host and login at registration or when upgrading a v1 registry with
 a valid registered YAML file. An external identity edit or an unverified
 legacy identity requires a fresh password for a test or a managed save

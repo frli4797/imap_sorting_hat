@@ -17,6 +17,7 @@ settings in the web UI.
 | Daemon only | Use the [sorter upgrade](sorter-upgrade/README.md) for a fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) and retain your existing paths and command. |
 | Adding the API for the first time | Follow steps 1–5. Keep the API in dry-run while the daemon moves mail. |
 | Upgrading an existing API | Back up first. Reuse the registry, key, tokens and exact container paths. Skip first-time registration. |
+| Moving an account off YAML in an existing API | [Check the image](#2-check-image-compatibility), then [import once per account](#import-settings-into-the-account-registry). Keep the daemon's YAML if you still run it. |
 
 ## Migration checklist
 
@@ -59,8 +60,8 @@ docker inspect ish-live --format '{{range .Mounts}}{{println .Type .Name .Source
 ```
 
 Record the old image, Compose files or run command, service UID/GID and
-the host and login for each mailbox. Verify the YAML against that inventory
-before starting any new container that opens the registry. Keep the original
+the host and login for each mailbox. Verify any YAML still in use against
+that inventory before a new container opens the registry. Keep the original
 IMAP host spelling and avoid registering the same mailbox twice.
 
 Pause approvals, record unresolved operation IDs and let active moves
@@ -70,10 +71,10 @@ backup. Use `docker compose stop -t 60 SERVICE` in the original project or
 
 | Back up | Restore or retain |
 | --- | --- |
-| `settings.yaml` for each account | The daemon's `ISH_CONFIG_PATH` is a directory. The API records the absolute **file path inside its container**. |
+| `settings.yaml` for each daemon or YAML-backed account | The daemon's `ISH_CONFIG_PATH` is a directory. The API records the absolute **file path inside its container**. |
 | Entire `data_directory` | Defaults to `data/` beside the YAML. Include `cache.sqlite`, `model.pkl`, `msgs*`, `embd*` and `simulation/`. Keep the original daemon mounts. |
 | Existing registry directory | Include SQLite journals and WAL files. This directory holds owner IDs, token hashes, move history and records that prevent duplicate moves. |
-| Existing managed credential key | Back up separately and reuse the same key. Losing it requires re-entering managed passwords. |
+| Existing managed credential key | Back up separately and reuse the same key. Imported accounts require the original key to unlock credentials and verify import receipts. |
 
 For a bind mount, back up the source directory on the host. If inspection
 shows no mount covering the YAML or data directory, copy those paths out
@@ -99,8 +100,9 @@ dry-run. Never run `docker compose down -v` during migration.
 
 ## 2. Check image compatibility
 
-The shared setup requires the first published release that includes Gunicorn,
-or a later compatible release. The published v0.2.1 image lacks Gunicorn.
+The shared setup needs a published image with Gunicorn. For registry-only
+accounts, also check for the import, key rotation and worker commands.
+The published v0.2.1 image lacks Gunicorn and the registry worker.
 Use v0.2.1 for the [standalone sorter upgrade](sorter-upgrade/README.md).
 
 Follow [Select and promote one image](docker.md#select-and-promote-one-image)
@@ -131,12 +133,13 @@ test -f "$WORK_YAML"
 mkdir -p -m 700 registry keys
 ```
 
-The example binds one existing YAML read-only. Stop if the file check
-fails. Add one mount per additional account. An existing registry must see
-every YAML at **the original container path**, even if the host directory
-changed. Mount the whole writable registry
-directory for SQLite and account lock files. Leave the sorter data volume
-off the API container.
+The example binds one YAML file read-only. For each YAML-backed account
+or pending import, check the file exists and mount it at **the original
+container path**, even if its host directory changed. An imported account
+no longer needs the mount. If all accounts are imported, omit the `WORK_YAML`
+assignment, file check and settings bind from the examples. Mount the whole
+writable registry directory for SQLite and account lock files. Leave the
+sorter data volume off the API container.
 
 Create `api.env` in this directory for either deployment method.
 
@@ -171,7 +174,7 @@ PY
 ```
 
 The registry file and key must be owned by the API user with mode `0600`
-inside the container. Check that the user can read each YAML. Use a regular
+inside the container. Check that the user can read each mounted YAML. Use a regular
 UTF-8 file with a single hard link and nonempty `host` and `username`.
 
 ## 4. Register or upgrade using one deployment method
@@ -180,10 +183,13 @@ UTF-8 file with a single hard link and nonempty `host` and `username`.
 new API instance with the existing mounts. Startup upgrades the registry
 in place. Registry administration commands can also trigger the upgrade.
 
-**First installation.** Run the registration commands before starting the
-API. Record the account ID, repeat bootstrap for each mailbox and issue
-one token per owner. Store the token privately when printed. Reissuing it
-revokes the previous token and that owner's browser sessions.
+**First installation.** Choose how each mailbox gets its settings before
+starting the API. The examples below use `bootstrap` for YAML-backed
+accounts. For registry-only settings, replace `bootstrap` with `import-yaml`
+using the same arguments. See [import requirements](#import-settings-into-the-account-registry).
+Use one command per mailbox and record the returned account ID. Issue one
+token per owner and store it privately. Reissuing a token revokes the
+previous token and that owner's browser sessions.
 
 ### Docker Compose
 
@@ -299,12 +305,12 @@ proxy container's loopback address.
    file was unavailable or unsafe, restore it at the same path and supply
    a fresh managed password, or verify its identity and repeat bootstrap
    to establish a missing binding. Bootstrap cannot replace a binding.
-3. Open **Edit IMAP settings**. Test login and discover folders.
+3. With authorization to contact IMAP, open **Edit IMAP settings**. Test login and discover folders.
    These contact IMAP without fetching bodies or changing flags. Verify
    sources, ignored folders and selectable leaf destinations. To switch
    from legacy mode, enter a fresh password, keep dry-run checked and save.
    Accounts with YAML fallback keep the file mounted for embeddings and
-   thresholds. For imported accounts, follow the [registry cutover](#import-settings-into-the-account-registry).
+   thresholds. For imported accounts, [verify operation without YAML](#verify-operation-without-yaml).
 4. When authorized to send message excerpts to the embedding provider,
    run **Preview sorting**. Verify that mailbox flags and folders stay
    unchanged. Preview uses a limited sample and may differ from the daemon.
@@ -328,7 +334,8 @@ container command. Confirm `effective_dry_run` is true. Use `-it` with
 ## 6. Cut over or roll back
 
 **To keep automatic sorting**, leave the original daemon running and
-`ISH_DRY_RUN=1` on the API. Managed settings only affect API operations.
+`ISH_DRY_RUN=1` on the API. Managed settings affect the API and, for
+imported accounts, the one-pass worker. They leave the daemon unchanged.
 
 **To enable manual approvals**, stop the daemon for the selected mailbox.
 Verify native MOVE and COPYUID support. Check the stored `dry_run` value
@@ -348,9 +355,10 @@ If the response is interrupted, check the operation ID. Reconcile
 action. Never resubmit an uncertain move under a new ID.
 
 **To roll back**, pause approvals, wait for active workers to finish and
-stop the API. Preserve the latest registry. To revert managed settings,
-recreate the compatible API with `ISH_DRY_RUN=1` and choose **Return to
-legacy settings** for a verified matching host and login. To resume
+stop the API. Preserve the latest registry and its operator key. For
+YAML-backed accounts, [restore legacy IMAP settings](#return-to-legacy-imap-settings)
+with `ISH_DRY_RUN=1` on a compatible API. For imported accounts, follow
+[registry recovery](#recover-or-restore-an-installation). To resume
 standalone operation, verify the original image, YAML and data mounts,
 then start the original sorter with `docker compose start SERVICE` in its
 original project or `docker start CONTAINER`. Never point older API
@@ -361,8 +369,9 @@ old backup. Restoring local files cannot undo IMAP moves.
 
 Use **Return to legacy settings** or
 `ish accounts imap configure ACCOUNT_ID --use-legacy` to restore same-identity
-YAML fallback for a verified legacy binding. Imported accounts use registry
-settings. If the identities differ on a YAML-backed account, first
+YAML fallback for a verified legacy binding. Imported accounts stay
+registry-only and the API returns `409 registry_only` for this request.
+If the identities differ on a YAML-backed account, first
 save the verified legacy host and login as a managed change with a fresh
 password, then explicitly roll back.
 
@@ -386,7 +395,8 @@ for existing registrations. The API upgrades its registry schema in one
 transaction on startup. YAML import requires the explicit operator command below.
 
 Using the example Compose service, import an existing registration in one
-noninteractive command.
+noninteractive command. The import needs no IMAP or OpenAI connection.
+It leaves the standalone settings, cache and model in place.
 
 ```sh
 docker compose run --rm --no-deps -T api ish accounts import-yaml \
@@ -425,11 +435,26 @@ command. Re-importing the same file preserves subsequent account edits.
 An edited source conflicts with the original import. Use the existing managed
 IMAP settings UI or CLI for supported edits.
 
-To verify the cutover, keep the YAML backed up and remove only its mount from
-the API and worker containers after all accounts using that mount are imported.
-Restart the API with the same registry, key and host allowlist. Open the account
-picker and verify its settings and read-only preview. Run one simulation from
-the same container environment.
+### Verify operation without YAML
+
+Back up the YAML. Once all accounts sharing the mount are imported, remove
+only that settings mount from the API service. Keep the registry, key,
+host allowlist and any other accounts' YAML mounts. Leave the standalone
+sorter's mounts intact. Recreate the API so Docker applies the mount change.
+
+```sh
+docker compose config --quiet &&
+docker compose up -d --no-deps --force-recreate api
+```
+
+For plain Docker, remove the corresponding settings mount from the
+[launch function](#plain-docker) and replace the API container as in
+[step 6](#6-cut-over-or-roll-back).
+
+Check the imported account in the picker. With permission to access the
+mailbox and send excerpts to OpenAI, run a read-only preview and a worker
+pass. Both can incur embedding charges. For Compose, substitute the ID
+returned by the import.
 
 ```sh
 docker compose run --rm --no-deps -T api ish worker --account ACCOUNT_ID

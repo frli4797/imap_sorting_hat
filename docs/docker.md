@@ -39,14 +39,23 @@ docker run --rm --network none "$ISH_IMAGE" gunicorn --version &&
 docker run --rm --network none "$ISH_IMAGE" ish accounts --help
 ```
 
-Check for `bootstrap`, `list`, `preview` and `imap`. Verify the dry-run
-sorter and API on staging with that digest. Promote the exact approved
-`ISH_IMAGE_SHA256` to production and record the previous digest for
-[rollback](migration.md#6-cut-over-or-roll-back).
+Check for `bootstrap`, `list`, `preview` and `imap`. Before migrating to
+registry-only settings, also verify these commands in the selected image.
+The help checks use no credentials or network.
+
+```sh
+docker run --rm --network none "$ISH_IMAGE" ish accounts import-yaml --help &&
+docker run --rm --network none "$ISH_IMAGE" ish accounts rotate-embedding-key --help &&
+docker run --rm --network none "$ISH_IMAGE" ish worker --help
+```
+
+Record the exact approved `ISH_IMAGE_SHA256` for production and retain
+the previous digest for [rollback](migration.md#6-cut-over-or-roll-back).
+The staging simulation follows eligible main builds independently.
 
 ## Production in Docker
 
-These commands use the staging-approved digest. The published v0.2.1
+These commands use the selected production digest. The published v0.2.1
 sorter also has a [standalone upgrade path](sorter-upgrade/README.md).
 For a new installation,
 [create a private settings file](configuration.md#create-the-settings-file)
@@ -143,9 +152,13 @@ With the standalone Compose binary, use `docker-compose` in the commands above.
 
 ### Automated staging refresh
 
-For the existing `ish-staging` project, keep the current QA eligibility
-checks and run [the refresh helper](../scripts/refresh_staging.py) from a
-controller checkout containing the tested commit. The controller needs Git,
+Staging QA runs independently on schedule. An explicit Architect request
+starts an immediate cycle with the same eligibility checks. Both run
+asynchronously. The Architect proceeds with reviews, merges and releases
+without waiting for staging, including after an on-demand request.
+
+For the existing `ish-staging` project, QA runs [the refresh helper](../scripts/refresh_staging.py)
+from a controller checkout containing the tested main commit. The controller needs Git,
 authenticated `gh` with read access to Actions runs and artifacts, Python 3
 and batch SSH. The staging host uses Python 3, Docker and Compose.
 
@@ -158,11 +171,10 @@ The helper takes the digest from the successful main push build's
 commit, verifies the registry index and current staging mounts under the
 staging lock, and checks the latest main tip again before restarting
 `simulation`. Use `--expected-digest sha256:…` if an operator has
-already recorded the digest for promotion. Refusals leave the running
-simulation in place.
-
-Until main contains the digest-recording workflow and a successful main
-push has produced a record, keep the existing refresh instructions for
-the pre-transition checkout. After that point, the external Nuc01
-scheduler needs to call this helper in place of its local-build step.
-Use the existing project directory, dry-run settings and named volume.
+already recorded the digest for promotion. A failed eligibility check or
+pull stops the refresh before recreation. The helper skips a matching
+running simulation and verifies the revision, image reference and dry-run
+command after startup. If that final check fails, inspect the running
+container before retrying. This check covers the simulation daemon only.
+It does not establish that a classification pass completed or that the
+account API ran.
