@@ -11,6 +11,11 @@ def main() -> None:
 
         raise SystemExit(account_main(args[1:]))
 
+    if args[:1] == ["worker"]:
+        from .account_worker import main as worker_main
+
+        raise SystemExit(worker_main(args[1:]))
+
     from .app import sort_cli
 
     sort_cli(args)

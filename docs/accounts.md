@@ -66,11 +66,10 @@ a changed identity. Use `--ignore-folders` for ignored selections. Managed
 settings start in dry-run mode unless you explicitly turn it off. A
 server-enforced `ISH_DRY_RUN` still blocks moves regardless of the account setting.
 
-These edits affect the API, including previews and approved
-moves. The standalone sorter still uses its own YAML. Keep the registered file
-available for the embedding key, model and thresholds. See
-[returning to legacy settings](migration.md#return-to-legacy-imap-settings)
-for the requirements to undo a managed change.
+These edits affect API previews and approved moves. Imported accounts also
+use the saved settings in the [account worker](usage.md#run-an-account-worker).
+Accounts with YAML fallback keep the registered file for embedding settings.
+The standalone sorter reads its own YAML. See [returning to legacy IMAP settings](migration.md#return-to-legacy-imap-settings).
 
 ## Preview sorting
 
@@ -140,6 +139,11 @@ can repeat. A registered file can belong to only one owner. Use a regular UTF-8 
 with a single hard link and nonempty `host` and `username` fields. The
 registry stores its path without copying credentials or changing the file.
 
+Use the [operator import](migration.md#import-settings-into-the-account-registry)
+to move settings and credentials into the registry. A registered path retains
+its owner and account ID. New paths require an explicit owner and display name.
+Owner tokens and browser sessions work the same way after import.
+
 The registry must be owned by the account API service user and have mode
 `0600`. New files use this mode automatically. For an existing registry,
 take ownership as the intended service user and run `chmod 600` on the file
@@ -176,8 +180,8 @@ PY
 ```
 
 Keep the key separate from registry backups. The API stores only encrypted
-managed passwords, bound to the account, host, and login. A lost key requires
-re-entering the affected managed passwords. Saved passwords are never returned
+managed passwords, bound to the account, host, and login. Imported accounts also use this key to protect their embedding credential and
+import receipt. Recover the original key from backup for these accounts. Saved passwords are never returned
 by the API. Legacy passwords remain in their operator-managed YAML. The API pins the
 legacy host and login at registration or when upgrading a v1 registry with
 a valid registered YAML file. An external identity edit or an unverified

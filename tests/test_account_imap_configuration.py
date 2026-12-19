@@ -358,6 +358,7 @@ def downgrade_to_v1(registry):
         db.execute("DROP TABLE IF EXISTS sorting_binding_aliases")
         db.execute("DROP TABLE sorting_binding_checks")
         db.execute("DROP INDEX IF EXISTS sorting_dispatches_by_operation")
+        db.execute("DROP TABLE account_yaml_imports")
         db.execute("PRAGMA user_version = 1")
 
 
@@ -484,6 +485,7 @@ def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
         db.execute("DROP TABLE sorting_binding_aliases")
         db.execute("DROP TABLE sorting_binding_checks")
         db.execute("DROP INDEX sorting_dispatches_by_operation")
+        db.execute("DROP TABLE account_yaml_imports")
         db.execute("PRAGMA user_version = 2")
     files[0].write_text(files[0].read_text().replace("source.example.test", "other.example.test"))
     app = create_app(registry.path, secure_cookie=False, imap_probe_runner=probe_account)
@@ -590,7 +592,7 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(approval_fixture
     downgrade_to_v1(fixture.registry)
     app = create_app(fixture.registry.path, secure_cookie=False)
     with fixture.registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == claims
         assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0

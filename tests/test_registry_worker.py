@@ -1,0 +1,338 @@
+"""Offline YAML cutover and simulation safety fixtures."""
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import yaml
+from cryptography.fernet import Fernet
+
+from ish import account_cli
+from ish.account_api import create_app
+from test_move_approval import approval_fixture
+from test_sorting_preview import message, preview_fixture, request_preview
+
+
+@pytest.fixture
+def import_fixture(preview_fixture, tmp_path, monkeypatch):
+    fixture = preview_fixture
+    key = tmp_path / "key"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
+    path = fixture.root / "alice" / "settings.yaml"
+    settings = yaml.safe_load(path.read_text())
+    settings.update(
+        ignore_folders=[{"name": "INBOX/Private", "include_subfolders": True}],
+        openai_model="synthetic-model",
+        classification_probability_threshold=0.4,
+        classification_runner_up_gap_threshold=0.1,
+    )
+    path.write_text(yaml.safe_dump(settings))
+    third_path = fixture.root / "alice-secondary.yaml"
+    third_path.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
+    third = fixture.registry.bootstrap("alice", "Secondary", third_path)
+    return fixture, path, third, key
+
+
+def import_account(registry, path, *options, owner="alice"):
+    return account_cli.main([
+        "import-yaml", "--registry", str(registry), "--owner", owner, "--display-name", "Imported",
+        "--config", str(path), *options,
+    ])
+
+
+def test_yaml_cutover_survives_removal_and_simulates_nine_destinations(import_fixture, monkeypatch, capsys):
+    fixture, path, third, _ = import_fixture
+    account, foreign = fixture.accounts
+    alice, bob = fixture.tokens
+    mailbox, other = fixture.mailboxes
+    leaves = [f"INBOX/Work/{index:02d}" for index in range(9)]
+    mailbox.folders = {
+        "INBOX": {1: message("Class 8", [b"\\Flagged"])},
+        "INBOX/Incoming": {1: message("Class 7")},
+        "INBOX/Private/Child": {1: message("Class 0")},
+        **{folder: {uid: message(f"Class {index}") for uid in range(1, 5)}
+           for index, folder in enumerate(leaves)},
+    }
+    snapshot = deepcopy([mailbox.folders, other.folders])
+
+    def embed(*, input, model, timeout):
+        assert model == "synthetic-model" and timeout > 0
+        return SimpleNamespace(data=[
+            SimpleNamespace(index=index, embedding=[float(text.split("Subject: Class ")[1].splitlines()[0])] * 12)
+            for index, text in enumerate(input)
+        ])
+
+    fixture.embeddings.side_effect = embed
+    assert import_account(fixture.registry.path, path) == 0
+    imported = json.loads(capsys.readouterr().out)
+    assert imported["account_id"] == account.id
+    path.unlink()
+    unreadable = Mock(side_effect=AssertionError("imported account tried to open YAML"))
+    monkeypatch.setattr("ish.account_configuration.read_legacy", unreadable)
+    from ish.imap_configuration_probe import probe_account
+
+    app = create_app(fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner,
+                     imap_probe_runner=probe_account)
+    with app.test_client() as client:
+        denied = request_preview(client, account.id, bob)
+        unknown = request_preview(client, "unknown", bob)
+        assert denied.status_code == unknown.status_code == 404 and denied.json == unknown.json
+        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {alice}"}).json
+        assert {entry["id"] for entry in accounts} == {account.id, third.id}
+        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {bob}"}).json
+        assert [entry["id"] for entry in accounts] == [foreign.id]
+        result = request_preview(client, account.id, alice)
+        assert result.status_code == 200 and result.json["counts"]["training"] == 36
+        assert any(decision["destination"] == leaves[-1] for decision in result.json["decisions"])
+
+        url = f"/v1/accounts/{account.id}/imap"
+        headers = {"Authorization": f"Bearer {alice}"}
+        settings = client.get(url, headers=headers).json
+        assert settings["dry_run"] and settings["automatic_sorting"] is False
+        edited = client.patch(url, headers=headers, json={"revision": settings["revision"], "dry_run": False})
+        assert edited.status_code == 200 and not edited.json["dry_run"]
+        connected = client.post(url + "/test", headers=headers, json={})
+        assert connected.status_code == 200
+        assert fixture.imap_factory.call_args.kwargs["ssl"] is True
+        assert fixture.imap_factory.call_args.kwargs["ssl_context"].check_hostname is True
+    fixture.imap_factory.reset_mock()
+
+    from ish import account_worker
+    from ish.account_registry import AccountRegistry
+
+    worker_registry = AccountRegistry(fixture.registry.path)
+    result = account_worker.simulate_account(worker_registry, account.id)
+    assert result["dry_run"] is True and result["counts"]["training"] == 36
+    assert any(decision["destination"] == leaves[-1] for decision in result["decisions"])
+    assert "proposal_id" not in repr(result)
+    assert all(call.args == ("alice.example.test",) for call in fixture.imap_factory.call_args_list)
+    assert all(readonly for _, readonly in mailbox.selections)
+    assert all(field.startswith(b"BODY.PEEK[") for _, _, fields in mailbox.fetches for field in fields)
+    assert {"INBOX", "INBOX/Incoming", *leaves} == {folder for folder, _ in mailbox.selections}
+    writes = {"move", "copy", "set_flags", "add_flags", "remove_flags", "expunge", "uid_expunge"}
+    assert writes.isdisjoint(call[0] for call in fixture.clients["alice.example.test"].mock_calls)
+    assert [mailbox.folders, other.folders] == snapshot
+    with worker_registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0] == 1
+    unreadable.assert_not_called()
+
+
+def test_import_plan_never_writes_and_failures_are_redacted(import_fixture, tmp_path, capsys):
+    fixture, path, _, key = import_fixture
+    new_registry = tmp_path / "new.sqlite"
+    raw = path.read_bytes()
+    assert import_account(new_registry, path, "--dry-run") == 0
+    assert not new_registry.exists()
+    assert path.read_bytes() == raw
+    assert import_account(fixture.registry.path, path, owner="bob") == 3
+    alias = path.with_name("alias.yaml")
+    alias.symlink_to(path)
+    assert import_account(new_registry, alias) == 1
+    key.chmod(0o644)
+    assert import_account(new_registry, path) == 1
+    output = capsys.readouterr()
+    assert "mail-secret" not in output.out + output.err
+    assert "embedding-secret" not in output.out + output.err
+    fixture.imap_factory.assert_not_called()
+    fixture.embeddings.assert_not_called()
+
+
+def test_repeat_import_preserves_edits_and_rejects_source_changes(import_fixture, capsys):
+    fixture, path, _, _ = import_fixture
+    account = fixture.accounts[0].id
+    assert import_account(fixture.registry.path, path) == 0
+    capsys.readouterr()
+    headers = {"Authorization": f"Bearer {fixture.tokens[0]}"}
+    route = f"/v1/accounts/{account}/imap"
+    with fixture.app.test_client() as client:
+        original = client.get(route, headers=headers).json
+        edit = client.patch(route, headers=headers, json={
+            "revision": original["revision"], "password": "replacement-secret", "dry_run": False,
+        }).json
+        assert import_account(fixture.registry.path, path) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "already_imported"
+        assert client.get(route, headers=headers).json == edit
+        path.write_text(path.read_text().replace("embedding-secret", "changed-sensitive-key"))
+        assert import_account(fixture.registry.path, path) == 3
+        assert "changed-sensitive-key" not in capsys.readouterr().err
+        assert client.get(route, headers=headers).json == edit
+        assert client.patch(route, headers=headers, json={
+            "revision": edit["revision"], "use_legacy": True,
+        }).status_code == 409
+    for secret in (b"mail-secret", b"embedding-secret", b"replacement-secret"):
+        assert secret not in fixture.registry.path.read_bytes()
+
+
+def test_unattended_import_retries_and_worker_denies_before_network(import_fixture, tmp_path):
+    """Drive both actual CLI dispatch paths with stdin closed."""
+    import os
+    import subprocess
+    import sys
+
+    _, path, _, _ = import_fixture
+    registry = tmp_path / "unattended.sqlite"
+    env = os.environ | {"ISH_ACCOUNT_REGISTRY": str(registry)}
+    command = ["accounts", "import-yaml", "--registry", str(registry), "--config", str(path),
+               "--owner", "unattended", "--display-name", "Unattended"]
+
+    def invoke(args, **overrides):
+        return subprocess.run([sys.executable, "-m", "ish", *args], env=env | overrides, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
+
+    raw = path.read_bytes()
+    path.write_text("password: !!bool synthetic-conversion-secret\n")
+    failed = invoke(command)
+    assert failed.returncode == 1 and not registry.exists()
+    assert "synthetic-conversion-secret" not in failed.stderr
+    path.write_bytes(raw)
+
+    preview = invoke([*command, "--dry-run"])
+    assert preview.returncode == 0 and json.loads(preview.stdout)["status"] == "would_import"
+    assert not registry.exists()
+    imported = invoke(command)
+    assert imported.returncode == 0, imported.stderr
+    summary = json.loads(imported.stdout)
+    assert summary["status"] == "imported"
+    repeat = invoke(["accounts", "import-yaml", "--registry", str(registry), "--config", str(path)])
+    assert repeat.returncode == 0 and json.loads(repeat.stdout) == {
+        "account_id": summary["account_id"], "status": "already_imported",
+    }
+    stopped = invoke(["worker", "--account", summary["account_id"]],
+                     ISH_ALLOWED_IMAP_HOSTS="disallowed.example.test")
+    assert stopped.returncode == 1 and stopped.stderr == "This IMAP host is not allowed by the server.\n"
+    assert not stopped.stdout
+
+
+def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, monkeypatch):
+    fixture, _, _, _ = import_fixture
+    registry = fixture.registry
+    with registry._connect() as db:
+        prior = db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall()
+        db.execute("DROP TABLE account_yaml_imports")
+        db.execute("PRAGMA user_version=4")
+    read_yaml = Mock(side_effect=AssertionError("upgrade opened YAML"))
+    monkeypatch.setattr("ish.account_configuration.read_legacy", read_yaml)
+    create_app(registry.path)
+    create_app(registry.path)
+    with registry._connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall() == prior
+        assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
+    read_yaml.assert_not_called()
+
+
+def test_import_managed_conflict_requires_explicit_choice(import_fixture, capsys):
+    fixture, path, _, _ = import_fixture
+    route = f"/v1/accounts/{fixture.accounts[0].id}/imap"
+    headers = {"Authorization": f"Bearer {fixture.tokens[0]}"}
+    with fixture.app.test_client() as client:
+        before = client.get(route, headers=headers).json
+        changed = client.patch(route, headers=headers, json={
+            "revision": before["revision"], "host": "bob.example.test", "username": "managed-login",
+            "password": "managed-password", "dry_run": False, "source_folders": ["Special"],
+        }).json
+        assert import_account(fixture.registry.path, path) == 3
+        assert json.loads(capsys.readouterr().out)["status"] == "conflict"
+        assert client.get(route, headers=headers).json == changed
+        assert import_account(fixture.registry.path, path, "--keep-managed-imap") == 0
+        path.unlink()
+        migrated = client.get(route, headers=headers).json
+        assert migrated["imported"] and migrated["revision"] != changed["revision"]
+        for key in ("host", "username", "dry_run", "source_folders"):
+            assert migrated[key] == changed[key]
+    from ish.account_configuration import AccountConfigurationService
+
+    config, _ = AccountConfigurationService(fixture.registry).network_config(
+        "alice", fixture.accounts[0].id, include_embeddings=True,
+    )
+    assert config["password"] == "managed-password" and config["openai_api_key"] == "embedding-secret"
+
+
+def test_failed_seal_leaves_no_partial_registration(import_fixture, tmp_path, monkeypatch, capsys):
+    from ish.account_configuration import ConfigurationError, CredentialProvider
+    from ish.account_registry import AccountRegistry
+
+    _, path, _, _ = import_fixture
+    target = tmp_path / "atomic.sqlite"
+    original = CredentialProvider.seal
+
+    def fail_on_second(self, account, identity, value):
+        if identity[0] == "embedding":
+            raise ConfigurationError(503, "credential_unavailable", "Could not protect the embedding key.")
+        return original(self, account, identity, value)
+
+    monkeypatch.setattr(CredentialProvider, "seal", fail_on_second)
+    assert import_account(target, path) == 1
+    registry = AccountRegistry(target)
+    with registry._connect() as db:
+        for table in ("owners", "accounts", "account_imap_configuration", "account_yaml_imports"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    monkeypatch.setattr(CredentialProvider, "seal", original)
+    assert import_account(target, path) == 0
+    assert "embedding-secret" not in capsys.readouterr().err
+
+
+def test_worker_rechecks_revision_and_fails_closed(import_fixture, monkeypatch, capsys):
+    from ish.account_configuration import AccountConfigurationService
+    from ish.account_worker import simulate_account
+    from ish.preview_runner import PreviewError
+
+    fixture, path, third, _ = import_fixture
+    account = fixture.accounts[0].id
+    assert import_account(fixture.registry.path, path) == 0
+    capsys.readouterr()
+    service = AccountConfigurationService(fixture.registry)
+    snapshot = service.resolve("alice", account)
+    real_embed = fixture.embeddings.side_effect
+
+    def concurrent_update(**args):
+        if fixture.embeddings.call_count == 1:
+            service.update("alice", account, snapshot.revision, {"dry_run": False})
+        return real_embed(**args)
+
+    fixture.embeddings.side_effect = concurrent_update
+    loader = Mock(side_effect=AssertionError("worker reached legacy YAML"))
+    monkeypatch.setattr("ish.account_configuration.read_legacy", loader)
+    with pytest.raises(PreviewError, match="import_required"):
+        simulate_account(fixture.registry, third.id)
+    with pytest.raises(PreviewError, match="account_not_found"):
+        simulate_account(fixture.registry, "unknown")
+    fixture.imap_factory.assert_not_called()
+    with pytest.raises(PreviewError, match="configuration_changed"):
+        simulate_account(fixture.registry, account)
+    loader.assert_not_called()
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
+
+
+def test_import_preserves_manual_move_history_and_invalidates_old_proposals(approval_fixture, tmp_path, monkeypatch, capsys):
+    from test_move_approval import approve, preview, proposals
+
+    fixture = approval_fixture
+    path = fixture.root / "alice" / "settings.yaml"
+    key = tmp_path / "key"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
+    with fixture.app.test_client() as client:
+        completed_preview = preview(client, fixture)
+        stale_preview = preview(client, fixture)
+        selected = [proposals(completed_preview)[1]]
+        completed = approve(client, fixture, completed_preview, selected).json
+        assert completed["items"][0]["status"] == "applied"
+
+        assert import_account(fixture.registry.path, path) == 0
+        capsys.readouterr()
+        path.unlink()
+        fixture.imap_factory.reset_mock()
+        assert approve(client, fixture, completed_preview, selected).json == completed
+        rejected = approve(client, fixture, stale_preview, [proposals(stale_preview)[2]], key="before-migration").json
+        assert rejected["items"][0]["reason"] == "dry_run_enabled"
+        fixture.imap_factory.assert_not_called()
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1

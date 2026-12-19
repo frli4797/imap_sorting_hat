@@ -57,6 +57,24 @@ Training samples up to 1,600 messages per destination. Even without
 `--learn-folders`, the sorter trains if there is no compatible model.
 After filing more examples by hand, use `--learn-folders` to refresh it.
 
+## Run an account worker
+
+As the registry operator, select an [imported account](migration.md#import-settings-into-the-account-registry)
+and run a single simulation.
+
+```sh
+ish worker --registry /var/lib/ish/accounts/registry.sqlite --account ACCOUNT_ID
+```
+
+You can omit `--registry` when `ISH_ACCOUNT_REGISTRY` points to the database.
+Each invocation refreshes the account revision and mailbox hierarchy. It uses
+read-only selection and PEEK, and trains a fresh classifier in memory using
+the [preview limits](api.md#preview-limits). The worker returns decisions as
+JSON. It creates no approval proposals, dispatch claims, caches or model files.
+Simulation can send excerpts to the configured embedding service.
+
+Use the standalone sorter below for automatic sorting from a YAML file.
+
 ## Enable automatic sorting
 
 Back up your mailbox, review a simulation and stop any other writer for this

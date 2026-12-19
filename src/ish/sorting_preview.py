@@ -216,13 +216,25 @@ def _preview(imap, config: dict, deadline: float) -> dict:
 def preview_account(registry, owner: str, account: str) -> dict:
     """Preview an authorized account at its verified effective revision."""
     deadline = monotonic() + DEADLINE_SECONDS
+    config, revision = sorting_account_config(registry, owner, account)
+    MoveStore(registry).learn_mailbox_binding(config)
+    return {**simulate_sorting(config, deadline), "_configuration_revision": revision}
+
+
+def sorting_account_config(registry, owner, account, *, require_imported=False):
+    """Resolve the same credentials and settings for either read-only sorter entry point."""
     try:
-        config, revision = AccountConfigurationService(registry).network_config(owner, account)
+        return AccountConfigurationService(registry).network_config(
+            owner, account, include_embeddings=True, require_imported=require_imported,
+        )
     except ConfigurationError as exc:
         raise PreviewError(exc.code) from None
-    MoveStore(registry).learn_mailbox_binding(config)
+
+
+def simulate_sorting(config, deadline):
+    """Fit and rank one bounded read-only pass with fresh mailbox generations."""
     with account_connection(config, deadline) as imap:
-        return {**_preview(imap, config, deadline), "_configuration_revision": revision}
+        return _preview(imap, config, deadline)
 
 
 def main() -> None:

@@ -113,7 +113,7 @@ function createImapSettings({ onSessionExpired, onSave }) {
       ? "This account uses legacy YAML. Saving starts managed dry-run mode unless you turn it off."
       : "This account uses managed IMAP settings.";
     mode.textContent = modeMessage + (settings.effective_dry_run ? " Dry-run is currently enabled." : "");
-    rollback.hidden = settings.mode !== "managed";
+    rollback.hidden = settings.mode !== "managed" || settings.imported;
     for (const group of groups) {
       group.querySelector(".folder-entries").replaceChildren();
       for (const entry of settings[group.dataset.folderGroup]) addEntry(group, entry);

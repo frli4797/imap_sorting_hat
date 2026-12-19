@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import requests
 
+from .account_configuration import ConfigurationError
 from .account_registry import AccountRegistry
 from .imap_configuration_probe import PROBE_SECONDS
 from .move_store import APPLY_SECONDS, KEY_PATTERN, MAX_SELECTION
@@ -215,13 +216,20 @@ def main(argv: list[str]) -> int:
     bootstrap.add_argument("--display-name", required=True)
     bootstrap.add_argument("--config", type=Path, required=True)
 
+    importer = commands.add_parser("import-yaml", help="Import one operator-owned YAML into the registry")
+    importer.add_argument("--owner", help="Required for unregistered files")
+    importer.add_argument("--display-name", help="Required for unregistered files")
+    importer.add_argument("--config", type=Path, required=True)
+    importer.add_argument("--dry-run", action="store_true", help="Plan the import without changing files")
+    importer.add_argument("--keep-managed-imap", action="store_true", help="Retain an existing managed IMAP identity")
+
     issue_token = commands.add_parser("issue-token", help="Issue or rotate an owner credential")
     issue_token.add_argument("--owner", required=True)
 
     serve = commands.add_parser("serve", help="Run the account API and picker on loopback")
     serve.add_argument("--port", type=int, default=8000)
 
-    for command in (bootstrap, issue_token, serve):
+    for command in (bootstrap, importer, issue_token, serve):
         command.add_argument("--registry", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -239,9 +247,21 @@ def main(argv: list[str]) -> int:
         elif args.action == "bootstrap":
             account = registry.bootstrap(args.owner, args.display_name, args.config)
             print(json.dumps(asdict(account)))
+        elif args.action == "import-yaml":
+            from .yaml_import import import_yaml
+
+            result = import_yaml(registry, args.owner, args.display_name, args.config,
+                                 dry_run=args.dry_run, keep_managed=args.keep_managed_imap)
+            print(json.dumps(result))
         else:
             registry.initialize()
             print(registry.issue_token(args.owner))
+    except ConfigurationError as exc:
+        print(str(exc), file=sys.stderr)
+        if exc.status == 409 and args.action == "import-yaml":
+            print(json.dumps({"status": "conflict", "code": exc.code}))
+            return 3
+        return 1
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
