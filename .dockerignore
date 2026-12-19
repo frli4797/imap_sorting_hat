@@ -7,5 +7,7 @@
 !requirements.txt
 !src/
 !src/**
+!web/
+!web/**
 **/__pycache__/
 **/*.py[cod]

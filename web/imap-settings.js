@@ -1,5 +1,7 @@
+import { accountApi } from "./account-api.js";
+
 /** Bind the account-specific settings editor to the same HTTP API as the CLI. */
-function createImapSettings({ onSessionExpired, onSave }) {
+export function createImapSettings({ onSessionExpired, onSave }) {
   const panel = document.querySelector("#imap-settings");
   const mode = document.querySelector("#imap-mode");
   const form = document.querySelector("#imap-form");
@@ -177,10 +179,7 @@ function createImapSettings({ onSessionExpired, onSave }) {
     setBusy(true);
     status.textContent = "Working…";
     try {
-      const response = await fetch(`/v1/accounts/${encodeURIComponent(account)}/imap${path}`, {
-        method, signal: controller.signal,
-        ...(payload ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) } : {}),
-      });
+      const response = await accountApi.imap(account, path, method, payload, controller.signal);
       if (active !== controller) return;
       if (response.status === 401) {
         onSessionExpired();

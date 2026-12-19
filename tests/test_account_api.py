@@ -96,10 +96,20 @@ def test_browser_session_over_http(url, accounts):
         page = browser.get(url, timeout=5)
         assert page.status_code == 200
         assert 'id="account"' in page.text
-        script = browser.get(f"{url}/assets/picker.js", timeout=5)
-        assert script.status_code == 200
-        assert 'fetch("/v1/accounts")' in script.text
-        assert 'fetch(`/v1/accounts/' in script.text
+        assert '<script type="module" src="/assets/picker.js">' in page.text
+        assets = {
+            "picker.js": "javascript",
+            "account-api.js": "javascript",
+            "imap-settings.js": "javascript",
+            "sorting-review.js": "javascript",
+            "message-review.js": "javascript",
+            "picker.css": "text/css",
+        }
+        for asset, mime in assets.items():
+            response = browser.get(f"{url}/assets/{asset}", timeout=5)
+            assert response.status_code == 200 and response.content, asset
+            assert mime in response.headers["Content-Type"], asset
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
         assert browser.get(f"{url}/v1/accounts", timeout=5).status_code == 401
         assert browser.post(f"{url}/session", headers=auth("invalid"), timeout=5).status_code == 401
 

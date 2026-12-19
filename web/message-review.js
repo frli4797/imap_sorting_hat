@@ -1,0 +1,169 @@
+const reasons = {
+  confident: "Confident",
+  low_confidence: "Low confidence",
+  ambiguous: "Top choices too close",
+  disallowed_destination: "Destination unavailable",
+  same_folder: "Same source and destination",
+  message_unavailable: "Message unavailable",
+};
+const receivedTime = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+const shortTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function messageLine(tag, text, className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function messageDetails(title, text) {
+  const details = document.createElement("details");
+  const content = messageLine("p", text);
+  content.dir = "auto";
+  details.append(messageLine("summary", title), content);
+  return details;
+}
+
+function messageContext(item, date) {
+  const review = item.review || {};
+  const context = document.createElement("div");
+  const sender = messageLine("p", review.sender || "Sender unavailable");
+  sender.dir = "auto";
+  context.append(
+    sender,
+    messageLine("p", `Received: ${date ? receivedTime.format(date) : "time unavailable"}`),
+  );
+  return context;
+}
+
+function messageExcerpt(item) {
+  const excerpt = messageLine("p", item.review?.excerpt || "Excerpt unavailable", "full-excerpt");
+  excerpt.dir = "auto";
+  return excerpt;
+}
+
+function messageDate(item) {
+  const date = new Date(item.review?.received_at || "");
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function confidenceText(item) {
+  return Number.isFinite(item.confidence) ? `${Math.round(item.confidence * 100)}%` : "Unavailable";
+}
+
+/** Render one preview decision using text from the API. */
+export function messageRow(item, index, onSelectionChange) {
+  const row = document.createElement("li");
+  const line = document.createElement("div");
+  line.className = "inbox-line";
+  row.className = item.proposal_id ? "inbox-row" : "inbox-row skipped";
+  row.dataset.result = item.proposal_id ? "proposed" : "skipped";
+  const review = item.review || {};
+  const subject = review.subject || "(No subject)";
+  const sender = review.sender || "Sender unavailable";
+  const address = sender.match(/^(.+?)\s*<([^<>]+)>$/);
+  const date = messageDate(item);
+
+  const selectionCell = document.createElement("div");
+  selectionCell.className = "row-select";
+  if (item.proposal_id) {
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = item.proposal_id;
+    checkbox.setAttribute("aria-label", `Select ${subject} by ${sender} from ${item.source_folder} to ${item.destination}`);
+    checkbox.addEventListener("change", () => {
+      row.classList.toggle("selected", checkbox.checked);
+      onSelectionChange(item.proposal_id, checkbox.checked);
+    });
+    const label = document.createElement("label");
+    label.append(checkbox);
+    selectionCell.append(label);
+  }
+
+  const from = document.createElement("div");
+  from.className = "row-sender";
+  const shortSender = messageLine("strong", address ? address[1] : sender, "truncate");
+  shortSender.dir = "auto";
+  from.append(shortSender);
+  if (address) from.append(messageLine("span", address[2], "sender-address truncate"));
+
+  const subjectCell = document.createElement("div");
+  subjectCell.className = "row-subject";
+  const title = messageLine("h2", subject);
+  title.dir = "auto";
+  const snippet = messageLine("p", review.excerpt || "Excerpt unavailable", "row-snippet truncate");
+  snippet.dir = "auto";
+  subjectCell.append(title, snippet);
+
+  const received = document.createElement("div");
+  received.className = "row-time";
+  if (date) {
+    const time = document.createElement("time");
+    time.dateTime = review.received_at;
+    time.setAttribute("aria-label", `Received ${receivedTime.format(date)}`);
+    time.append(messageLine("strong", shortTime.format(date)), messageLine("span", shortDate.format(date), "received-date"));
+    received.append(time);
+  } else {
+    received.append("Time unavailable");
+  }
+
+  const destination = document.createElement("div");
+  destination.className = "row-destination";
+  destination.append(messageLine("strong", item.destination || "Skip"));
+  if (!item.destination) destination.append(messageLine("p", reasons[item.reason] || item.reason, "skip-reason"));
+  destination.append(messageLine("p", `From ${item.source_folder}`, "truncate"));
+
+  const confidence = document.createElement("div");
+  confidence.className = "row-score";
+  confidence.append(messageLine("strong", confidenceText(item)), messageLine("span", " confidence", "confidence-label"));
+  if (Number.isFinite(item.confidence)) {
+    const meter = document.createElement("meter");
+    meter.min = 0;
+    meter.max = 1;
+    meter.value = item.confidence;
+    meter.setAttribute("aria-hidden", "true");
+    confidence.append(meter);
+  }
+
+  const toggle = messageLine("button", "Details", "row-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-label", `Details for ${subject}`);
+  const extra = messageContext(item, date);
+  extra.className = "row-details";
+  extra.id = `message-details-${index}`;
+  extra.hidden = true;
+  extra.append(messageLine("p", `Source: ${item.source_folder}`));
+  if (item.destination) extra.append(messageLine("p", `Move to ${item.destination}`));
+  extra.append(
+    messageExcerpt(item),
+    messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`),
+  );
+  toggle.setAttribute("aria-controls", extra.id);
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", () => {
+    extra.hidden = !extra.hidden;
+    toggle.setAttribute("aria-expanded", String(!extra.hidden));
+  });
+
+  line.append(selectionCell, from, subjectCell, received, destination, confidence, toggle);
+  row.append(line, extra);
+  return row;
+}
+
+/** Render the decision details shown before a move is confirmed. */
+export function confirmationItem(item) {
+  const row = document.createElement("li");
+  row.append(
+    messageLine("h3", item.review?.subject || "(No subject)"),
+    messageContext(item, messageDate(item)),
+    messageLine("p", `${item.source_folder} → ${item.destination}`, "confirm-destination"),
+    messageLine("p", `Confidence: ${confidenceText(item)}`),
+  );
+  if (item.review?.excerpt) row.append(messageDetails("Show excerpt", item.review.excerpt));
+  else row.append(messageExcerpt(item));
+  row.append(messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`));
+  return row;
+}

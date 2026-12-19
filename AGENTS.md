@@ -134,11 +134,11 @@ For longer-lived context, see:
 
 Follow the [frontend decision](docs/architecture-decisions.md#separate-frontend-source-and-keep-one-deployment).
 
-- Keep the responsive review changes in #49. Move `src/ish/account_web/` to top-level `web/` in a separate PR after #49 merges.
-- Keep Python services in `src/ish/`. Separate the browser HTTP client, views and shared controls into native JavaScript modules. Keep styles separate.
+- Keep browser sources in `web/` and Python services in `src/ish/`. Preserve the responsive review layout from #49.
+- Put browser HTTP requests in `web/account-api.js`. Use native JavaScript modules for views and shared controls. Keep styles in `web/picker.css`.
 - Use the same versioned account API for the browser and account CLI. Preserve same-origin browser sessions and account isolation.
 - Keep presentation, selection and confirmation in the UI. Enforce authorization, sorting rules and mailbox safety on the server.
-- Keep one repository and one published Docker image. Package browser assets in the wheel. Serve them through Flask without a separate frontend runtime or build toolchain.
+- Keep one repository, one wheel and one published Docker image. Package `web/` as `ish/account_web/` in the wheel. Serve the picker at `/` and its assets under `/assets`.
 - Test browser changes with synthetic mail at phone, tablet and desktop widths. Check account changes and explicit move confirmation.
 - After packaging changes, test the installed wheel and Docker image outside the source checkout. Check every browser asset.
 

@@ -47,10 +47,9 @@ settings change invalidates earlier proposals and preserves operation history.
 
 ## Separate frontend source and keep one deployment
 
-**Current implementation.** Flask serves the picker at `/` and its files under
-`/assets`. The Python package includes the files from `src/ish/account_web/`.
-The picker script handles HTTP requests, account selection, rendering and move approval.
-This makes it hard to change one view without affecting the others.
+The original picker script handled requests, account selection, rendering and
+move approval together. This made it hard to change one view without affecting
+the others.
 
 **Decision.** Keep one repository and one published Docker image. Use the same
 origin for the browser and the API. This preserves session handling and lets
@@ -62,15 +61,15 @@ selection and confirmation. Python services enforce ownership, classify messages
 and check each move before dispatch. The browser never accesses IMAP, embedding
 providers or stored mailbox credentials directly.
 
-**Planned change.** After [#49](https://github.com/frli4797/imap_sorting_hat/pull/49)
-merges, move the frontend source to the top-level `web/` directory in a separate PR.
-Keep the Python backend in `src/ish/`. Use native JavaScript modules for the HTTP
-client, views and shared controls. Keep styles separate. This needs no frontend
-framework, Node.js build step or separate web server.
+**Implementation.** The [browser source](../web/) uses native JavaScript modules
+for HTTP requests, views and message review controls. Styles live in a CSS file.
+The picker keeps the responsive review layout introduced in
+[#49](https://github.com/frli4797/imap_sorting_hat/pull/49).
 
-Package the assets in the Python wheel so Flask can serve them without a source checkout.
-Preserve the existing URLs and Compose commands. Test both the installed wheel and
-the image with synthetic accounts.
+Setuptools packages `web/` under `ish/account_web/` in the wheel. Docker installs
+the same package layout. Flask serves the picker at `/` and its files under
+`/assets` from the installed package or source checkout. The same Compose
+commands start the API and worker. See [offline validation](development.md#check-the-picker-assets).
 
 ## Separate prediction from permission to move
 

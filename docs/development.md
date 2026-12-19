@@ -73,6 +73,18 @@ For the full suite with browser tests, run
 `ISH_TEST_BROWSER=1 python -m pytest -ra tests`. The
 [CI workflow](../.github/workflows/main.yaml) requires all seven browser tests to pass.
 
+## Check the picker assets
+
+Edit the picker in [`web/`](../web/). Put API calls in `account-api.js`.
+Use an editable Python install to serve changes directly from the checkout.
+
+After a packaging change, build the wheel with `python -m pip wheel --no-deps .`.
+Install the wheel in a separate environment. Run the API outside the source checkout
+with a temporary registry. Check that `/` and every file under `/assets` load.
+
+Use the [edge image validation](#validate-the-edge-image) to check assets in the
+installed Docker image. The image smoke test uses a synthetic account on loopback.
+
 ## Live simulation
 
 **Caution** [Compose simulation](docker.md#simulation-with-docker-compose) reads real

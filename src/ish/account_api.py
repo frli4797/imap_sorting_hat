@@ -17,6 +17,15 @@ from .preview_runner import ERRORS, PreviewError, run_preview
 COOKIE_NAME = "ish_account_session"
 
 
+def _picker_assets() -> Path:
+    """Find the picker assets in the installed package or source checkout."""
+    package_dir = Path(__file__).resolve().parent
+    installed = package_dir / "account_web"
+    if installed.is_dir():
+        return installed
+    return package_dir.parents[1] / "web"
+
+
 def create_app(
     registry_path: str | Path | None = None, *, secure_cookie: bool = True,
     preview_runner: Callable[..., dict] = run_preview,
@@ -28,7 +37,7 @@ def create_app(
     registry.check_schema()
     moves = MoveStore(registry)
     configurations = AccountConfigurationService(registry)
-    app = Flask(__name__, static_folder="account_web", static_url_path="/assets")
+    app = Flask(__name__, static_folder=str(_picker_assets()), static_url_path="/assets")
     app.config["TRUSTED_HOSTS"] = [
         host.strip()
         for host in os.environ.get("ISH_ACCOUNT_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
