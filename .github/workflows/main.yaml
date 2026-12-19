@@ -37,6 +37,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      build_runner: ${{ steps.select.outputs.runner }}
     env:
       IMAGE_NAME: ${{ vars.DOCKER_HUB_USER }}/ish
 
@@ -99,30 +101,52 @@ jobs:
           sys.exit(0 if success else 1)
           PY
 
-  select-runner:
-    if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-      !inputs.target_ref && inputs.allow_nuc09 &&
-      (inputs.validate_build || inputs.push_to_docker == 'true')
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions:
-      contents: read
-    outputs:
-      runner: ${{ steps.select.outputs.runner }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
       - name: Choose the manual Docker runner
         id: select
+        if: >-
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          !inputs.target_ref && inputs.allow_nuc09 &&
+          (inputs.validate_build || inputs.push_to_docker == 'true')
+        continue-on-error: true
         env:
-          ALLOW_NUC09: ${{ inputs.allow_nuc09 }}
-          EDGE_TARGET_REF: ${{ inputs.target_ref }}
           RUNNER_READ_TOKEN: ${{ secrets.EDGE_RUNNER_READ_TOKEN }}
-        run: python3 scripts/select_edge_runner.py
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          def select_runner(repo, token):
+              """Use Nuc09 only when the inventory confirms one eligible idle runner."""
+              if not token:
+                  return "hosted"
+              try:
+                  output = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/actions/runners?name=nuc09&per_page=100"],
+                      env={**os.environ, "GH_TOKEN": token}, text=True,
+                      stderr=subprocess.DEVNULL, timeout=8,
+                  )
+                  inventory = json.loads(output)
+                  if type(inventory["total_count"]) is not int or inventory["total_count"] != 1:
+                      return "hosted"
+                  runner, = inventory["runners"]
+                  labels = {item["name"].lower() for item in runner["labels"]}
+                  if (
+                      runner["name"] == "nuc09" and runner["status"] == "online"
+                      and runner["busy"] is False and {"self-hosted", "linux", "nuc09"} <= labels
+                  ):
+                      return "nuc09"
+              except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+                  return "hosted"
+              return "hosted"
+
+          if __name__ == "__main__":
+              runner = select_runner(os.environ["GITHUB_REPOSITORY"], os.environ.get("RUNNER_READ_TOKEN"))
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                  output.write(f"runner={runner}\n")
+              print(f"Edge build runner: {runner}")
+          PY
 
   build:
     # Keep publishing on main and explicit dispatches, with a publish-free validation option.
@@ -131,15 +155,15 @@ jobs:
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' &&
       (inputs.push_to_docker == 'true' || inputs.validate_build)))
-    needs: [test, select-runner]
-    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.select-runner.outputs.runner == 'nuc09' && '["self-hosted","linux","nuc09"]' || '["ubuntu-latest"]') }}
+    needs: test
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.test.outputs.build_runner == 'nuc09' && '["self-hosted","linux","nuc09"]' || '["ubuntu-latest"]') }}
 
     env:
       IMAGE_NAME: ${{ vars.DOCKER_HUB_USER }}/ish
 
     steps:
       - name: Verify the selected self-hosted runner
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.select-runner.outputs.runner == 'nuc09'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.test.outputs.build_runner == 'nuc09'
         env:
           RUNNER_CONTEXT_NAME: ${{ runner.name }}
         run: test "$RUNNER_CONTEXT_NAME" = nuc09
@@ -157,7 +181,7 @@ jobs:
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
       - name: Set up arm64 emulation for validation or Nuc09
-        if: inputs.validate_build || needs.select-runner.outputs.runner == 'nuc09'
+        if: inputs.validate_build || needs.test.outputs.build_runner == 'nuc09'
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
