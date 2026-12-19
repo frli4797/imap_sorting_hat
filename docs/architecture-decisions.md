@@ -2,8 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-19 through
-[#40](https://github.com/frli4797/imap_sorting_hat/pull/40).
+First recorded 2026-12-14. Updated 2026-12-19.
 
 The account API supports preview and manual approvals. Registry-backed automatic
 sorting is available for imported accounts. The standalone daemon still supports YAML.
@@ -45,6 +44,33 @@ The API binds managed passwords to the account, host and login. Clients can set 
 password but cannot retrieve it. Revision checks protect saves and login tests. A
 settings change invalidates earlier proposals and preserves operation history.
 [#34](https://github.com/frli4797/imap_sorting_hat/pull/34)
+
+## Separate frontend source and keep one deployment
+
+**Current implementation.** Flask serves the picker at `/` and its files under
+`/assets`. The Python package includes the files from `src/ish/account_web/`.
+The picker script handles HTTP requests, account selection, rendering and move approval.
+This makes it hard to change one view without affecting the others.
+
+**Decision.** Keep one repository and one published Docker image. Use the same
+origin for the browser and the API. This preserves session handling and lets
+operators upgrade the UI and API together.
+
+The browser and account CLI use the same [account API](api.md) at `/v1/accounts`.
+The browser uses `/session` for sign-in and sign-out. The UI manages presentation,
+selection and confirmation. Python services enforce ownership, classify messages
+and check each move before dispatch. The browser never accesses IMAP, embedding
+providers or stored mailbox credentials directly.
+
+**Planned change.** After [#49](https://github.com/frli4797/imap_sorting_hat/pull/49)
+merges, move the frontend source to the top-level `web/` directory in a separate PR.
+Keep the Python backend in `src/ish/`. Use native JavaScript modules for the HTTP
+client, views and shared controls. Keep styles separate. This needs no frontend
+framework, Node.js build step or separate web server.
+
+Package the assets in the Python wheel so Flask can serve them without a source checkout.
+Preserve the existing URLs and Compose commands. Test both the installed wheel and
+the image with synthetic accounts.
 
 ## Separate prediction from permission to move
 

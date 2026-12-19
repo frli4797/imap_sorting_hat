@@ -130,6 +130,18 @@ For longer-lived context, see:
 - Keep business logic and stateful operations in services shared by the CLI, API and UI.
 - Preserve owner and account isolation. Test with overlapping UIDs across mailboxes.
 
+## Frontend and API boundaries
+
+Follow the [frontend decision](docs/architecture-decisions.md#separate-frontend-source-and-keep-one-deployment).
+
+- Keep the responsive review changes in #49. Move `src/ish/account_web/` to top-level `web/` in a separate PR after #49 merges.
+- Keep Python services in `src/ish/`. Separate the browser HTTP client, views and shared controls into native JavaScript modules. Keep styles separate.
+- Use the same versioned account API for the browser and account CLI. Preserve same-origin browser sessions and account isolation.
+- Keep presentation, selection and confirmation in the UI. Enforce authorization, sorting rules and mailbox safety on the server.
+- Keep one repository and one published Docker image. Package browser assets in the wheel. Serve them through Flask without a separate frontend runtime or build toolchain.
+- Test browser changes with synthetic mail at phone, tablet and desktop widths. Check account changes and explicit move confirmation.
+- After packaging changes, test the installed wheel and Docker image outside the source checkout. Check every browser asset.
+
 ## Safe Validation
 
 - Docs-only changes: a manual review is enough.
