@@ -21,8 +21,10 @@ DIGEST = r"sha256:[a-f0-9]{64}"
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 SERVICE = "simulation"
 SETTINGS = "/etc/ish-simulation/settings.yaml"
+SETTINGS_SOURCE = "/srv/appdata/ish-stage/settings.yaml"
 DATA_VOLUME = "simulation-data"
 STAGING_DATA_VOLUME = "ish-staging_simulation-data"
+REVISION_LABEL = "org.opencontainers.image.revision"
 COMMAND = ["python", "-m", "ish.app", "--dry-run", "--daemon"]
 
 
@@ -123,13 +125,14 @@ def inspect(container):
     return json.loads(capture("docker", "inspect", container))[0]
 
 
-def staging_mounts(model, image):
+def staging_mounts(model, image, candidate):
     """Validate the rendered service and describe its two expected mounts."""
     service = model["services"][SERVICE]
     if (
         service.get("image") != image or "build" in service
         or service.get("command") != COMMAND or service.get("entrypoint")
         or service.get("ports") or service.get("depends_on")
+        or service.get("labels", {}).get(REVISION_LABEL) != candidate
         or service.get("environment", {}).get("ISH_CONFIG_PATH") != "/etc/ish-simulation"
         or service["environment"].get("ISH_METRICS_PORT") != ""
     ):
@@ -140,6 +143,7 @@ def staging_mounts(model, image):
     data = next((mount for mount in mounts if mount.get("type") == "volume"), {})
     if (
         len(mounts) != 2 or settings.get("type") != "bind"
+        or settings.get("source") != SETTINGS_SOURCE
         or settings.get("read_only") is not True
         or settings.get("bind", {}).get("create_host_path") is not False
         or data.get("source") != DATA_VOLUME or data.get("read_only", False)
@@ -165,11 +169,12 @@ def check_mounts(container, expected):
         raise ValueError("The simulation settings or data mount differs from the existing stack.")
 
 
-def running_image(container, image):
+def running_image(container, image, candidate):
     """Check that the container is running the approved reference with the dry-run command."""
     state = container["State"]
     return (
         container["Config"]["Image"] == image and container["Config"].get("Cmd") == COMMAND
+        and container["Config"].get("Labels", {}).get(REVISION_LABEL) == candidate
         and state["Running"] and state.get("ExitCode", 0) == 0
         and state.get("Health", {}).get("Status") != "unhealthy"
     )
@@ -194,11 +199,15 @@ def refresh(stack, candidate, digest, compose_file):
         release.mkdir(mode=0o700, exist_ok=True)
         template = release / "compose.simulation.yaml"
         template.write_bytes(compose_file)
-        compose = (*project, "-f", str(template))
+        revision = release / "compose.revision.json"
+        revision.write_text(json.dumps({"services": {SERVICE: {"labels": {REVISION_LABEL: candidate}}}}))
+        compose = (*project, "-f", str(template), "-f", str(revision))
         current = inspect(capture(*compose, "ps", "--all", "-q", SERVICE, env=env))
-        expected = staging_mounts(json.loads(capture(*compose, "config", "--format", "json", env=env)), image)
+        expected = staging_mounts(
+            json.loads(capture(*compose, "config", "--format", "json", env=env)), image, candidate,
+        )
         check_mounts(current, expected)
-        if running_image(current, image):
+        if running_image(current, image, candidate):
             print(f"Staging simulation already running {image}")
             return
 
@@ -208,7 +217,7 @@ def refresh(stack, candidate, digest, compose_file):
         subprocess.run([*compose, "up", "-d", "--no-build", "--pull", "never", "--no-deps", SERVICE],
                        check=True, env=env)
         running = inspect(capture(*compose, "ps", "--all", "-q", SERVICE, env=env))
-        if not running_image(running, image) or running["Image"] != image_id:
+        if not running_image(running, image, candidate) or running["Image"] != image_id:
             raise ValueError("Staging is not running the approved image.")
         check_mounts(running, expected)
         print(f"Staging simulation running {image} for {candidate}")

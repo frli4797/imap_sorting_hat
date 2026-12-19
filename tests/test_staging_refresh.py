@@ -97,13 +97,15 @@ def staging(script, tmp_path, monkeypatch):
     """Provide matching rendered and current staging mounts and collect Docker calls."""
     (tmp_path / ".env").touch()
     digest = index()[1]
+    labels = {"org.opencontainers.image.revision": SHA}
     model = {
         "services": {"simulation": {
             "image": f"frli4797/ish@{digest}",
             "command": ["python", "-m", "ish.app", "--dry-run", "--daemon"],
+            "labels": labels,
             "environment": {"ISH_CONFIG_PATH": "/etc/ish-simulation", "ISH_METRICS_PORT": ""},
             "volumes": [
-                {"type": "bind", "source": "/staging/settings.yaml", "read_only": True,
+                {"type": "bind", "source": "/srv/appdata/ish-stage/settings.yaml", "read_only": True,
                  "target": "/etc/ish-simulation/settings.yaml", "bind": {"create_host_path": False}},
                 {"type": "volume", "source": "simulation-data", "target": "/var/lib/ish"},
             ],
@@ -111,13 +113,13 @@ def staging(script, tmp_path, monkeypatch):
         "volumes": {"simulation-data": {"name": "ish-staging_simulation-data"}},
     }
     mounts = [
-        {"Type": "bind", "Source": "/staging/settings.yaml", "RW": False,
+        {"Type": "bind", "Source": "/srv/appdata/ish-stage/settings.yaml", "RW": False,
          "Destination": "/etc/ish-simulation/settings.yaml"},
         {"Type": "volume", "Name": "ish-staging_simulation-data", "RW": True,
          "Destination": "/var/lib/ish"},
     ]
     running = {
-        "Config": {"Image": model["services"]["simulation"]["image"], "Cmd": script["COMMAND"]},
+        "Config": {"Image": model["services"]["simulation"]["image"], "Cmd": script["COMMAND"], "Labels": labels},
         "Image": "sha256:platform-image-id", "State": {"Running": True}, "Mounts": mounts,
     }
     current = {
@@ -132,6 +134,7 @@ def staging(script, tmp_path, monkeypatch):
             return running["Image"]
         if command[-3:] == ("config", "--format", "json"):
             assert kwargs["env"]["ISH_IMAGE_SHA256"] == digest.split(":")[1]
+            assert json.loads(Path(command[-4]).read_text())["services"]["simulation"]["labels"] == labels
             return json.dumps(model)
         if command[-4:] == ("ps", "--all", "-q", "simulation"):
             return "container"
