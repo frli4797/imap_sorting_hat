@@ -9,6 +9,14 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      build_runner:
+        description: "Docker runner for manual builds from main with target_ref blank"
+        type: choice
+        default: hosted
+        options:
+          - hosted
+          - prefer-nuc09
+          - queue-nuc09
       push_to_docker:
         description: "Build and push Docker images as part of this run"
         required: false
@@ -40,7 +48,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
+          ref: ${{ inputs.target_ref || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -95,24 +103,55 @@ jobs:
           sys.exit(0 if success else 1)
           PY
 
-  
+  select-runner:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      !inputs.target_ref && (inputs.build_runner == 'prefer-nuc09' || inputs.build_runner == 'queue-nuc09') &&
+      (inputs.validate_build || inputs.push_to_docker == 'true')
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    outputs:
+      runner: ${{ steps.select.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Choose the manual Docker runner
+        id: select
+        env:
+          EDGE_RUNNER: ${{ inputs.build_runner }}
+          EDGE_TARGET_REF: ${{ inputs.target_ref }}
+          RUNNER_READ_TOKEN: ${{ inputs.build_runner == 'prefer-nuc09' && secrets.EDGE_RUNNER_READ_TOKEN || '' }}
+        run: python3 scripts/select_edge_runner.py
+
   build:
     # Keep publishing on main and explicit dispatches, with a publish-free validation option.
     if: >-
-      github.ref == 'refs/heads/main' ||
+      !cancelled() && needs.test.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' &&
-      (github.event.inputs.push_to_docker == 'true' || github.event.inputs.validate_build == 'true'))
-    needs: test
-    runs-on: ubuntu-latest
+      (inputs.push_to_docker == 'true' || inputs.validate_build)))
+    needs: [test, select-runner]
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && needs.select-runner.outputs.runner == 'nuc09' && '["self-hosted","linux","nuc09"]' || '["ubuntu-latest"]') }}
 
     env:
       IMAGE_NAME: ${{ vars.DOCKER_HUB_USER }}/ish
 
     steps:
+      - name: Verify the selected self-hosted runner
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && needs.select-runner.outputs.runner == 'nuc09'
+        env:
+          RUNNER_CONTEXT_NAME: ${{ runner.name }}
+        run: test "$RUNNER_CONTEXT_NAME" = nuc09
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
+          ref: ${{ inputs.target_ref || github.sha }}
 
       - name: Login to Docker Hub
         if: github.event.inputs.validate_build != 'true'
@@ -121,8 +160,8 @@ jobs:
           username: ${{ vars.DOCKER_HUB_USER }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
-      - name: Set up arm64 emulation for validation
-        if: github.event.inputs.validate_build == 'true'
+      - name: Set up arm64 emulation for validation or Nuc09
+        if: inputs.validate_build || needs.select-runner.outputs.runner == 'nuc09'
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
@@ -133,9 +172,10 @@ jobs:
       - name: Compute tags
         if: github.event.inputs.validate_build != 'true'
         id: vars
+        env:
+          EDGE_TAG_INPUT: ${{ github.event.inputs.edge_tag }}
         run: |
           SHORT_SHA=${GITHUB_SHA::7}
-          EDGE_TAG_INPUT="${{ github.event.inputs.edge_tag }}"
           if [ -z "$EDGE_TAG_INPUT" ]; then
             if [ "${{ github.ref == 'refs/heads/main' }}" = "true" ]; then
               EDGE_TAG="edge"
@@ -143,6 +183,10 @@ jobs:
               EDGE_TAG="edge-$(echo "${GITHUB_REF_NAME}" | tr '/' '-')"
             fi
           else
+            if [[ ! "$EDGE_TAG_INPUT" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+              echo "The edge tag is not a valid Docker tag." >&2
+              exit 1
+            fi
             EDGE_TAG="$EDGE_TAG_INPUT"
           fi
           BRANCH_SAFE=$(echo "${GITHUB_REF_NAME}" | tr '/' '-')
