@@ -10,7 +10,6 @@ jobs:
   smoke:
     runs-on: [self-hosted, linux, nuc09]
     timeout-minutes: 15
-    container: python:3.13-bookworm
 
     steps:
       - name: Verify the runner name
@@ -23,8 +22,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install test dependencies
-        run: python -m pip install -r requirements.txt -e .
-
       - name: Run offline pytest suite
-        run: python -m pytest -ra tests
+        shell: bash
+        run: |
+          # The Docker daemon cannot mount the containerized runner's workspace.
+          git archive HEAD | docker run --rm -i python:3.13-bookworm sh -ec '
+            mkdir -p /tmp/ish-src
+            tar -xf - -C /tmp/ish-src
+            cd /tmp/ish-src
+            python -m pip install -r requirements.txt -e .
+            python -m pytest -ra tests
+          '
