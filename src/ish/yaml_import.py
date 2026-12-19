@@ -9,7 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .account_configuration import (
-    AccountConfigurationService, ConfigurationError, CredentialProvider, _allowed_host, _bound_legacy_identity,
+    IMPORT_RECEIPT_IDENTITY, AccountConfigurationService, ConfigurationError, CredentialProvider,
+    _allowed_host, _bound_legacy_identity,
     _clean_text, _invalid, _legacy_values, _settings, embedding_identity,
 )
 from .account_mailbox import read_legacy
@@ -71,7 +72,7 @@ def _inspect(db, path, owner, values, keep_managed):
 
 def _check_receipt(credentials, account, receipt, source_digest):
     """Confirm an unchanged source using an encrypted, account-bound receipt."""
-    previous = credentials.open(account, ("yaml-import",), receipt)
+    previous = credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
     if not hmac.compare_digest(previous, source_digest):
         raise _conflict("The imported source changed. Edit the existing account through its managed settings.")
     return {"account_id": account, "status": "already_imported"}
@@ -147,7 +148,7 @@ def import_yaml(registry, owner, display_name, source, *, dry_run=False, keep_ma
             (account, json.dumps(imap), sealed),
         )
         db.execute("INSERT INTO account_yaml_imports VALUES (?, ?, ?, ?)", (
-            account, credentials.seal(account, ("yaml-import",), source_digest),
+            account, credentials.seal(account, IMPORT_RECEIPT_IDENTITY, source_digest),
             json.dumps({"openai_model": model, **scores}), sealed_key,
         ))
     return {"account_id": account, "status": "imported", "dry_run": imap["dry_run"], "automatic_sorting": False}

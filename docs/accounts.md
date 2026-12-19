@@ -200,6 +200,12 @@ ish accounts rotate-embedding-key --registry "$REGISTRY" \
   --owner alice --account "$ACCOUNT_ID" --key-file /run/ish-keys/embedding-new.key
 ```
 
+The command rejects the registry encryption key as an embedding credential,
+including a copy with different line endings. It verifies the configured
+operator key against the account's original import record before saving.
+If verification fails, restore the original `ISH_IMAP_KEY_FILE` mount and
+retry. A failed rotation preserves the previous credential and revision.
+
 This updates the encrypted credential for one imported account and advances
 its configuration revision. The first subsequent preview or worker run uses
 the new key. Run a fresh preview before approving moves. Existing completed

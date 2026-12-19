@@ -526,3 +526,117 @@ def test_import_validates_retained_managed_folders(import_fixture, capsys):
         assert import_account(fixture.registry.path, path, "--dry-run") == 0
         assert import_account(fixture.registry.path, path) == 0
     assert fixture.imap_factory.call_count == 0
+
+
+def _rotate_from_file(registry, account, key_file):
+    return account_cli.main(["rotate-embedding-key", "--registry", str(registry.path),
+                             "--owner", "alice", "--account", account, "--key-file", str(key_file)])
+
+
+@pytest.mark.parametrize("line_ending", [None, b"\n", b"\r\n"], ids=["same-file", "copy-lf", "copy-crlf"])
+def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_path, capsys, line_ending):
+    from ish import sorting_preview
+    from ish.account_configuration import AccountConfigurationService
+
+    fixture, source, _, operator_key = import_fixture
+    account = fixture.accounts[0].id
+    assert import_account(fixture.registry.path, source) == 0
+    source.unlink()
+    service = AccountConfigurationService(fixture.registry)
+    previous = service.resolve("alice", account)
+    key_value = operator_key.read_bytes()
+    candidate = operator_key
+    if line_ending is not None:
+        candidate = tmp_path / "copied.key"
+        candidate.write_bytes(key_value + line_ending)
+        candidate.chmod(0o600)
+    outcome = _rotate_from_file(fixture.registry, account, candidate)
+
+    with fixture.app.test_client() as client:
+        assert request_preview(client, account, fixture.tokens[0]).status_code == 200
+    assert sorting_preview.OpenAI.call_args.kwargs["api_key"] == "embedding-secret", "Provider credential changed"
+    assert outcome == 1
+    current = service.resolve("alice", account)
+    assert current.revision == previous.revision and current.sealed_embedding_key == previous.sealed_embedding_key
+    output = capsys.readouterr()
+    assert key_value.decode() not in output.out + output.err
+
+
+def test_embedding_rotation_rejects_mismounted_operator_key(approval_fixture, tmp_path, monkeypatch, capsys):
+    from test_move_approval import approve, preview, proposals
+    from ish.account_configuration import AccountConfigurationService, ConfigurationError
+
+    fixture = approval_fixture
+    operator_key, wrong_key, candidate = [tmp_path / name for name in ("operator.key", "wrong.key", "replacement.key")]
+    for path, secret in ((operator_key, Fernet.generate_key()), (wrong_key, Fernet.generate_key()),
+                         (candidate, b"synthetic-new-provider-key\n")):
+        path.write_bytes(secret)
+        path.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(operator_key))
+    source = fixture.root / "alice" / "settings.yaml"
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    assert import_account(fixture.registry.path, source) == 0
+    source.unlink()
+    url = f"/v1/accounts/{account}/imap"
+    headers = {"Authorization": f"Bearer {token}"}
+    service = AccountConfigurationService(fixture.registry)
+    with fixture.app.test_client() as client:
+        before = client.get(url, headers=headers).json
+        assert client.patch(url, headers=headers, json={"revision": before["revision"], "dry_run": False}).status_code == 200
+        proposal = preview(client, fixture)
+        selection = [proposals(proposal)[1]]
+        completed = approve(client, fixture, proposal, selection).json
+        assert completed["items"][0]["status"] == "applied"
+
+        tables = ("account_yaml_imports", "account_imap_configuration", "sorting_operations", "sorting_dispatches")
+
+        def state():
+            with fixture.registry._connect() as db:
+                return [db.execute(f"SELECT * FROM {table}").fetchall() for table in tables]
+
+        original = state()
+        expected_revision = service.resolve("alice", account).revision
+        with monkeypatch.context() as mismatch:
+            mismatch.setenv("ISH_IMAP_KEY_FILE", str(wrong_key))
+            rejected = _rotate_from_file(fixture.registry, account, candidate)
+        try:
+            restored, revision = service.network_config("alice", account, include_embeddings=True)
+        except ConfigurationError:
+            pytest.fail("The original operator key could no longer read the saved configuration")
+        assert restored["openai_api_key"] == "embedding-secret"
+        assert rejected == 1 and revision == expected_revision
+        assert state() == original
+        assert approve(client, fixture, proposal, selection).json == completed
+    output = capsys.readouterr()
+    for path in (operator_key, wrong_key, candidate):
+        assert path.read_text().strip() not in output.out + output.err
+
+
+def test_embedding_rotation_validates_and_seals_with_one_key_snapshot(import_fixture, tmp_path, monkeypatch, capsys):
+    from ish import account_configuration
+    from ish.account_configuration import AccountConfigurationService
+
+    fixture, source, _, operator_key = import_fixture
+    account = fixture.accounts[0].id
+    assert import_account(fixture.registry.path, source) == 0
+    source.unlink()
+    replacement = tmp_path / "replacement.key"
+    replacement.write_text("synthetic-replacement\n")
+    replacement.chmod(0o600)
+    key_reader = account_configuration._read_private_file
+    snapshots = iter([operator_key.read_bytes(), Fernet.generate_key()])
+
+    def changing_key(path, limit):
+        if str(path) == str(operator_key):
+            return next(snapshots)
+        return key_reader(path, limit)
+
+    with monkeypatch.context() as change:
+        read = Mock(side_effect=changing_key)
+        change.setattr(account_configuration, "_read_private_file", read)
+        assert _rotate_from_file(fixture.registry, account, replacement) == 0
+        assert sum(str(call.args[0]) == str(operator_key) for call in read.call_args_list) == 1
+    service = AccountConfigurationService(fixture.registry)
+    config, _ = service.network_config("alice", account, include_embeddings=True)
+    assert config["openai_api_key"] == "synthetic-replacement"
+    assert "synthetic-replacement" not in capsys.readouterr().out

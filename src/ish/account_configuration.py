@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+from base64 import urlsafe_b64decode
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ from .preview_runner import PreviewError
 from .settings import configured_dry_run
 
 FOLDER_FIELDS = ("source_folders", "destination_folders", "ignore_folders")
+IMPORT_RECEIPT_IDENTITY = ("yaml-import",)
 PUBLIC_FIELDS = ("host", "username", *FOLDER_FIELDS, "dry_run")
 PROPOSED_FIELDS = frozenset((*PUBLIC_FIELDS, "password"))
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -214,14 +216,35 @@ class CredentialProvider:
         self._cipher = cipher
 
     @staticmethod
-    def _fernet():
+    def _load_operator_key():
+        """Read a single protected key snapshot and validate its format."""
         path = os.environ.get("ISH_IMAP_KEY_FILE")
         if not path:
             raise _credential_error()
         try:
-            return Fernet(_read_private_file(path, 128).strip())
+            key = _read_private_file(path, 128).strip()
+            return key, Fernet(key)
         except (OSError, ValueError):
             raise _credential_error() from None
+
+    @classmethod
+    def _fernet(cls):
+        return cls._load_operator_key()[1]
+
+    @classmethod
+    def for_embedding_rotation(cls, secret):
+        """Keep validation and sealing on one key and reject its reuse as a provider credential."""
+        key, cipher = cls._load_operator_key()
+        candidate = secret.strip().encode()
+        # Equivalent base64 encodings can represent the same registry key.
+        candidate += b"=" * (-len(candidate) % 4)
+        try:
+            candidate_value = urlsafe_b64decode(candidate)
+        except ValueError:
+            candidate_value = b""
+        if hmac.compare_digest(urlsafe_b64decode(key), candidate_value):
+            raise _invalid("The embedding credential must differ from the registry encryption key.")
+        return cls(cipher)
 
     def seal(self, account, identity, password):
         """Seal a supplied password without copying an existing legacy secret."""
@@ -398,8 +421,17 @@ class AccountConfigurationService:
             db.execute("BEGIN IMMEDIATE")
             existing = self.resolve(owner, account, db, require_imported=True)
             secret = _read_embedding_key(key_file)
+            credentials = self.credentials.for_embedding_rotation(secret)
+            receipt, = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id = ?",
+                                  (account,)).fetchone()
+            try:
+                credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
+            except ConfigurationError:
+                raise ConfigurationError(
+                    503, "credential_unavailable", "The operator key could not verify this account's import receipt.",
+                ) from None
             model = existing.base_settings["openai_model"]
-            sealed = self.credentials.seal(account, embedding_identity(model), secret)
+            sealed = credentials.seal(account, embedding_identity(model), secret)
             db.execute("UPDATE account_yaml_imports SET sealed_embedding_key = ? WHERE account_id = ?",
                        (sealed, account))
             db.execute("UPDATE account_imap_configuration SET version = version + 1 WHERE account_id = ?",
