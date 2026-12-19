@@ -2,18 +2,17 @@
 
 [Home](../README.md) · [Web UI and CLI](accounts.md) · [Operator setup](accounts.md#operator-setup)
 
-The account picker and account CLI use the same service. All account
-requests are scoped to the authenticated owner. Use account IDs from the
-list endpoint, even if display names are unique in your installation.
+The web interface and CLI share this API. Each owner can access only their accounts. Use
+account IDs from the list endpoint. Display names can repeat.
 
 [Authentication](#authentication) · [IMAP](#imap-configuration) · [Preview](#sorting-preview) · [Approval](#approve-selected-moves) · [Results](#operation-results) · [Errors](#errors)
 
 ## Authentication
 
-Supply `Authorization: Bearer <owner-token>` on every request or use the
-browser session cookie. Use HTTPS for remote access. The following
-example assumes your shell already has `ISH_ACCOUNT_TOKEN` and
-`ISH_ACCOUNT_API_URL` set.
+Use HTTPS for remote access. Send `Authorization: Bearer <owner-token>` or the browser
+session cookie with each request.
+
+Set `ISH_ACCOUNT_TOKEN` and `ISH_ACCOUNT_API_URL` in your shell before this example.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $ISH_ACCOUNT_TOKEN" \
@@ -27,39 +26,54 @@ curl -fsS -H "Authorization: Bearer $ISH_ACCOUNT_TOKEN" \
 | `GET /v1/accounts` | 200, array of account summaries for this owner |
 | `GET /v1/accounts/{id}` | 200, one summary containing `id` and `display_name` |
 
-Invalid or absent credentials yield 401. Foreign and unknown account IDs
-both yield 404. Send JSON bodies with `Content-Type: application/json`.
-Browser requests to save settings, probe IMAP or apply moves must use the
-picker's origin. The server checks any supplied Origin on those requests.
+The API returns 401 for missing or invalid credentials. It returns 404 for both unknown
+accounts and accounts that belong to another owner.
+
+Send JSON bodies with `Content-Type: application/json`. Use the web interface's origin
+for browser requests to save settings, check IMAP or approve moves. The server checks
+any `Origin` header on these requests.
 
 ## IMAP configuration
 
-- `GET /v1/accounts/{id}/imap` shows effective IMAP settings, mode,
-  credential presence and an opaque configuration revision. Imported accounts
-  include `imported: true` and `automatic_sorting: false`.
-- `PATCH /v1/accounts/{id}/imap` saves fields using the current `revision`.
-  Settings fields are `host`, `username`, `password`, `dry_run`,
-  `source_folders`, `destination_folders`, and `ignore_folders`. Use strings
-  or objects with `name` and `include_subfolders` for folder selections.
-  A stale revision or active account move returns 409. A PATCH with
-  `{"revision":"<current>","use_legacy":true}` explicitly restores legacy mode
-  for YAML-backed accounts when the host/login matches a verified legacy
-  binding. Imported accounts return 409 with `registry_only`.
-- `POST /v1/accounts/{id}/imap/test` and `POST /v1/accounts/{id}/imap/folders`
-  accept an empty object for the current settings or proposed IMAP fields
-  for a read-only check. Include the current `revision` from GET when you
-  supply a `password`. Missing or malformed revisions for password-bearing
-  requests return 400, and stale revisions return 409 before login. The
-  endpoints apply the same destination policy as preview and approval.
+### Read settings
 
-A saved configuration response includes `credential_configured`, `dry_run`
-and `effective_dry_run`. Passwords are write-only. The first managed save
-and any change of host or login require a fresh password. Each accepted
-change invalidates outstanding proposals.
+`GET /v1/accounts/{id}/imap` returns the current settings, mode, credential status and
+opaque `revision`. Imported accounts include `imported: true` and
+`automatic_sorting: false`.
 
-The test endpoint returns `{"connected":true}` on success. Discovery also
-returns selectable `folders` and `resolved` source and destination folder
-lists. The 12-second probes do not fetch messages or call OpenAI.
+### Save settings
+
+Send `PATCH /v1/accounts/{id}/imap` with the current `revision`. A stale revision or
+active move returns 409.
+
+| Fields | Values |
+| --- | --- |
+| `host`, `username`, `password` | IMAP credentials and server name. The API never returns passwords. |
+| `dry_run` | Boolean that controls the account's dry-run setting. |
+| `source_folders`, `destination_folders`, `ignore_folders` | Strings or objects with `name` and `include_subfolders` in each folder list. |
+
+To restore YAML settings, send `{"revision":"<current>","use_legacy":true}` in the PATCH
+request. The host and login must match the verified legacy identity. Imported accounts
+return 409 with `registry_only`.
+
+A saved configuration includes `credential_configured`, `dry_run` and
+`effective_dry_run`. Supply a fresh password for the first managed save or a change to
+the host or login. Each accepted change invalidates earlier proposals.
+
+### Check a login or list folders
+
+| Request | Successful result |
+| --- | --- |
+| `POST /v1/accounts/{id}/imap/test` | `{"connected":true}` |
+| `POST /v1/accounts/{id}/imap/folders` | Selectable `folders` and `resolved` source and destination lists |
+
+Send `{}` to check the current settings. To test a change, send the proposed IMAP
+fields. If you send a password, include the current `revision` from GET. A missing or
+malformed revision with a password returns 400. A stale revision returns 409 before
+login.
+
+Both checks use the same host restrictions as preview and approval. Each has a 12-second
+limit. Neither fetches messages or calls OpenAI.
 
 [YAML import](migration.md#import-settings-into-the-account-registry),
 [embedding key rotation](accounts.md#rotate-an-imported-embedding-key) and
@@ -68,20 +82,27 @@ Embedding key rotation advances the revision and invalidates earlier proposals.
 
 ## Sorting preview
 
-Send `POST /v1/accounts/{id}/sorting-preview` with `{}`. This reads IMAP
-folders in read-only mode with partial `BODY.PEEK` fetches. It can send
-source and training excerpts to the configured embedding provider. The
-worker keeps its classifier in memory. The registry retains proposal metadata.
+**Caution** A preview can send training and source message excerpts to the embedding
+provider. Charges can apply.
 
-The response contains `account_id`, `counts` (`examined`, `proposed`, `skipped`,
-and `training`), `limit_reached`, and `decisions`. Each decision contains
-`source_folder`, `uidvalidity`, `uid`, `destination`, `confidence`, and
-`reason`. A skipped decision has a null destination. A message that disappears
-or could not be decoded has reason `message_unavailable` and null confidence.
-The response contains no message text or credentials.
+Send `POST /v1/accounts/{id}/sorting-preview` with `{}`. The worker opens folders
+read-only and uses partial `BODY.PEEK` requests. It keeps the model in memory. The
+registry stores proposal metadata.
 
-The response also includes a `preview_id` and `expires_at` (Unix seconds).
-Each proposed move has a `proposal_id`. Use these opaque IDs for confirmation.
+| Response field | Contents |
+| --- | --- |
+| `account_id` | Selected account |
+| `counts` | `examined`, `proposed`, `skipped` and `training` |
+| `limit_reached` | Whether a scan limit cut the search short |
+| `decisions` | Each item's `source_folder`, `uidvalidity`, `uid`, `destination`, `confidence` and `reason` |
+| `preview_id`, `expires_at` | Preview ID and expiry time in Unix seconds |
+
+A skipped item has a null destination. If a message disappears or decoding fails, the
+reason is `message_unavailable` and confidence is null. The response excludes message
+text and credentials.
+
+Each proposed move has a `proposal_id`. Keep the opaque preview and proposal IDs for
+approval.
 
 ### Preview limits
 
@@ -96,47 +117,54 @@ Each proposed move has a `proposal_id`. Use these opaque IDs for confirmation.
 | Worker deadline | 20 seconds including settings, IMAP, embeddings and fitting |
 | Proposal lifetime | 10 minutes |
 
-When there is readable source mail, training uses every resolved destination
-or fails the whole preview. A larger number of destinations can reduce the
-per-folder cap. `limit_reached` reports truncation by folder, UID window or
-message limits. A successful scan with no unread mail returns 200 with an
-empty decision list. See [errors](#errors) for failed scans.
+If the worker finds readable source mail, it trains on every destination. Insufficient
+examples in any destination cause the preview to fail. More destinations can reduce the
+sample per folder.
+
+`limit_reached` covers folder, UID window and message limits. A successful scan with no
+unread mail returns 200 and an empty decision list. See [errors](#errors) for failed
+scans.
 
 ## Approve selected moves
 
-1. Read `GET /v1/accounts/{id}/previews/{preview_id}`. Show the caller the
-   source, UID and destination from `proposals`. Each proposal also carries
-   the source and destination UIDVALIDITY values.
-2. After explicit confirmation, send `POST /v1/accounts/{id}/previews/{preview_id}/apply`.
-   Use 1–40 distinct proposal IDs from that preview. Replace the example ID
-   and supply a unique key of 1–128 characters starting with an ASCII letter or
-   digit and continuing with ASCII letters, digits, dot, underscore or hyphen.
-   Save the key before sending.
+**Caution** This request can move mail. The server must support native UID MOVE. The
+worker checks account and server dry-run settings before dispatch.
 
-   ```json
-   {
-     "confirm": true,
-     "proposal_ids": ["00000000-0000-4000-8000-000000000001"],
-     "idempotency_key": "client-operation-001"
-   }
-   ```
+1. Send `GET /v1/accounts/{id}/previews/{preview_id}`.
+2. Show the user the source, UID and destination from `proposals`.
+3. Select 1–40 distinct proposal IDs from this preview.
+4. Save a unique `idempotency_key` as the operation ID.
+5. After the user confirms, send `POST /v1/accounts/{id}/previews/{preview_id}/apply`.
 
-3. Query `GET /v1/accounts/{id}/operations/{key}` to recover status. This
-   lookup never sends a move. The key is the operation ID. Replaying the same
-   key, preview and selection returns the stored operation even after expiry.
-   Reusing the key for a different request returns 409. An apply response
-   returns 202 while running or 200 when complete.
+Each proposal includes source and destination UIDVALIDITY values. The key must contain
+1–128 characters. Start with an ASCII letter or digit. The remaining characters can
+include ASCII letters, digits, dots, underscores and hyphens.
 
-The worker validates the whole selection before moving anything and checks
-each message again before dispatch. It honors the account and server dry-run
-settings. Servers must support native UID MOVE. See the [move safeguards](architecture.md#move-safeguards)
-for dispatch claims, flag checks and the limits of IMAP concurrency.
+Replace the example proposal ID and key before use.
+
+```json
+{
+  "confirm": true,
+  "proposal_ids": ["00000000-0000-4000-8000-000000000001"],
+  "idempotency_key": "client-operation-001"
+}
+```
+
+The API returns 202 while the operation runs or 200 when it finishes.
+
+Use `GET /v1/accounts/{id}/operations/{key}` to check status. This lookup never moves
+mail. The same key, preview and selection return the stored result even after expiry.
+Reusing the key for a different request returns 409.
+
+The worker checks the whole selection first. It checks each message again before
+dispatch. See [move safeguards](architecture.md#move-safeguards) for dispatch claims,
+flag checks and concurrent changes.
 
 ## Operation results
 
-Check `status` and the ordered `items` in the response. HTTP success alone
-does not guarantee that every move succeeded. Each item reports a status,
-reason and destination UID when known.
+Check `status` and each entry in the ordered `items` list. HTTP success can include
+individual failures. Each item reports a status, a reason and the destination UID when
+known.
 
 | Final item status | Meaning and action |
 | --- | --- |
@@ -147,13 +175,13 @@ reason and destination UID when known.
 | `flags_unverified` | Acknowledged destination UID, but persistent flags differed or could not be verified. Inspect the mailbox. |
 | `outcome_unknown` | Dispatch may have occurred without a reliable acknowledgment. Inspect both folders. |
 
-The batch stops at the first failure and keeps earlier successes. Never retry
-uncertain items with a new key. There is no automatic rollback.
+The first failure stops the batch. Earlier moves remain in effect. Never retry an
+uncertain move with a new key.
 
 ## Errors
 
-Preview, configuration and move errors can include a stable `code` and
-a short `error` message. Check the HTTP status first.
+Check the HTTP status first. Preview, configuration and move errors can include a stable
+`code` and a short `error` message.
 
 | HTTP | Examples |
 | --- | --- |

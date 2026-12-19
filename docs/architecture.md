@@ -4,9 +4,8 @@
 
 ## Runtime boundaries
 
-The [CLI dispatcher](../src/ish/cli.py) selects the runtime for each command.
-The standalone sorter can run independently. The account API serves
-multiple owners, each with one or more registered IMAP accounts.
+The [CLI dispatcher](../src/ish/cli.py) selects the runtime. The standalone sorter works
+independently. The API supports multiple owners and multiple IMAP accounts per owner.
 
 ```text
 ish / python -m ish.app
@@ -23,38 +22,36 @@ ish worker --account ACCOUNT_ID
   └─ Registry-backed simulation ── read-only IMAP and OpenAI
 ```
 
-Operator commands for bootstrap, YAML import, embedding key rotation,
-token issuance and serving the API work directly with the registry.
-The web UI and account client commands use HTTP. Managed edits affect the
-API and, for imported accounts, the one-pass worker. The standalone daemon
-reads YAML at startup and refreshes the mailbox hierarchy on each poll.
-Do not run competing writers for one mailbox.
+The web interface and account CLI use HTTP. Operator commands access the registry
+directly. These include bootstrap, YAML import, embedding key rotation, token issuance
+and API startup.
+
+The API and one-pass worker share imported settings. The standalone daemon reads YAML at
+startup and checks the folder list on every pass.
+
+Use only one method to move mail in each mailbox.
 
 ## Standalone sorter
 
-1. [Settings](../src/ish/settings.py) loads the selected configuration and
-   applies threshold overrides. [ISH](../src/ish/app.py) selects live or
-   simulation storage, wires the services and manages the polling loop.
-2. [ImapHandler](../src/ish/imap.py) connects, lists folders and parses
-   messages. The [folder resolver](../src/ish/folders.py) derives scan
-   folders, training leaves and allowed move targets from the same listing.
-   A failed or empty listing clears authorization for that pass.
-3. [MessageRepository](../src/ish/message_repository.py) fills cache misses
-   from IMAP. [EmbeddingStore](../src/ish/embedding_store.py) reuses matching
-   vectors and sends missing text to OpenAI in batches.
-4. [TrainingManager](../src/ish/training_manager.py) labels examples by
-   destination, evaluates the classifier and saves a model bundle. A change
-   to sources alone permits reuse of a compatible model.
-5. [ClassificationService](../src/ish/classification_service.py) scans unread
-   messages in unattended mode or includes read messages in interactive
-   mode. It groups eligible moves by destination. [Metrics](../src/ish/metrics.py)
-   records training, classification and cache statistics.
+| Component | Task |
+| --- | --- |
+| [Settings](../src/ish/settings.py) | Loads settings and applies threshold overrides. |
+| [ISH](../src/ish/app.py) | Selects live or simulation storage, starts the services and controls polling. |
+| [ImapHandler](../src/ish/imap.py) | Connects to IMAP, lists folders and parses messages. |
+| [Folder resolver](../src/ish/folders.py) | Uses one listing for scans, training and allowed destinations. A failed or empty listing blocks moves. |
+| [MessageRepository](../src/ish/message_repository.py) | Fetches missing messages from IMAP. |
+| [EmbeddingStore](../src/ish/embedding_store.py) | Reuses matching vectors. Sends text to OpenAI in batches for missing embeddings. |
+| [TrainingManager](../src/ish/training_manager.py) | Labels examples by destination, evaluates the classifier and saves the model. |
+| [ClassificationService](../src/ish/classification_service.py) | Scans unread mail and groups eligible moves by destination. Interactive mode includes read messages. |
+| [Metrics](../src/ish/metrics.py) | Records training, classification and cache statistics. |
 
-The sorter and preview share [model training](../src/ish/model_training.py)
-and [decision rules](../src/ish/sorting_decision.py). Training uses a
-stratified holdout and a balanced random forest with calibration when
-sample counts permit. Predictions must clear both [confidence checks](configuration.md#confidence-thresholds)
-and resolve to an allowed destination different from the source.
+The sorter and preview share [model training](../src/ish/model_training.py) and
+[decision rules](../src/ish/sorting_decision.py). Training uses a balanced random
+forest. When sample counts permit, it reserves a stratified test set and calibrates the
+model.
+
+A move must pass both [confidence checks](configuration.md#confidence-thresholds). The
+destination must be on the allowed list and differ from the source.
 
 ## Storage and model compatibility
 
@@ -67,79 +64,86 @@ and resolve to an allowed destination different from the source.
 | Account registry | Shared private SQLite database for owners, account IDs, paths, sessions, revisioned settings, encrypted credentials, proposals and move history. |
 | Operator key | Stored separately from the registry. Required to decrypt managed IMAP passwords and imported embedding keys. |
 
-The [cache](../src/ish/db.py) stores canonical message fields in
-`messages_content`. [Message.hash()](../src/ish/message.py) excludes the UID.
-`folder_messages` maps a folder and UID to a content hash. Storing that hash
-removes previous folder mappings for it. `embeddings` keys pickled vectors
-by content hash **and embedding profile**. Folder mappings do not include
-the account or UIDVALIDITY. Never share a cache across accounts. Start
-fresh if the mailbox identity or UID history is uncertain.
+**Keep a separate cache for each mailbox.** Folder mappings omit account identity and
+UIDVALIDITY. Start with an empty cache if the mailbox identity or UID history is
+uncertain.
 
-When the live SQLite file is missing, the sorter checks for old `msgs` or
-`embd` shelves and attempts [conversion](../src/ish/migrate_shelve_to_sql.py).
-Dry runs skip that migration. [Model loading](../src/ish/model_store.py)
-requires a matching embedding profile, saved destination metadata and fitted
-classes matching the current destination set. Incompatible models require
-retraining before classification.
+| [Cache table](../src/ish/db.py) | Contents |
+| --- | --- |
+| `messages_content` | Canonical message fields. [Message.hash()](../src/ish/message.py) excludes the UID. |
+| `folder_messages` | Folder and UID to content hash. Storing a hash removes its previous folder mappings. |
+| `embeddings` | Serialized vectors by content hash and embedding profile. |
+
+If the live SQLite file is missing, the sorter tries to
+[convert](../src/ish/migrate_shelve_to_sql.py) old `msgs` or `embd` shelves. Dry runs
+skip conversion.
+
+[Model loading](../src/ish/model_store.py) checks the embedding profile. The saved
+destination list and fitted classes must both match the current destinations. A source
+change alone permits reuse. The sorter retrains an incompatible model before
+classification.
 
 ## Account API
 
-The [WSGI app](../src/ish/account_api.py) serves the [web picker](../src/ish/account_web/)
-and the [account CLI](../src/ish/account_cli.py). The [registry](../src/ish/account_registry.py)
-resolves bearer credentials and browser sessions to an owner. List and detail
-use owner-scoped queries and expose only account summaries. They do not
-initialize IMAP, OpenAI or the sorter.
+The [WSGI app](../src/ish/account_api.py) serves the
+[web interface](../src/ish/account_web/) and [account CLI](../src/ish/account_cli.py).
+The [registry](../src/ish/account_registry.py) identifies the owner from a bearer token
+or browser session. List and detail requests return only that owner's summaries. They
+need no IMAP, OpenAI or sorter connection.
 
-[AccountConfigurationService](../src/ish/account_configuration.py) checks
-ownership before touching files or credentials. Imported accounts resolve all
-sorter settings in the registry. Other accounts combine registered YAML with
-versioned managed IMAP settings and keep YAML for embeddings and thresholds. Managed passwords are encrypted and bound to the
-account, host and login. A per-account lock serializes changes with approvals.
-[Probes](../src/ish/imap_configuration_probe.py) validate password-bearing
-requests against the revision before login. Probes, previews and approvals
-share the [IMAP host policy and verified TLS connection](../src/ish/account_mailbox.py).
+[AccountConfigurationService](../src/ish/account_configuration.py) checks ownership
+before it reads files or credentials. Imported accounts use registry settings. Other
+accounts use YAML for embeddings and thresholds, even with managed IMAP settings.
 
-[Preview](../src/ish/sorting_preview.py) runs in a [bounded subprocess](../src/ish/preview_runner.py).
-It refreshes the hierarchy, verifies UIDVALIDITY, fetches with read-only
-selection and `BODY.PEEK`, and trains in memory. Its [sample limits](api.md#preview-limits)
-can produce different scores from a full sorter pass. The API persists
-expiring proposal metadata. It leaves local caches and models untouched.
+The service encrypts passwords for each account, host and login. An account lock
+prevents simultaneous edits and approvals.
+[Login checks](../src/ish/imap_configuration_probe.py) verify the revision before they
+use a supplied password. These checks, previews and approvals share the
+[IMAP host policy and TLS checks](../src/ish/account_mailbox.py).
+
+[Preview](../src/ish/sorting_preview.py) runs in a
+[separate process with a time limit](../src/ish/preview_runner.py). It lists folders,
+checks UIDVALIDITY and uses read-only selection with `BODY.PEEK`. It trains in memory.
+[Sample limits](api.md#preview-limits) can affect scores.
+
+The API stores expiring proposals. It leaves local caches and models intact.
 
 ## Registry import and account worker
 
-The [import command](../src/ish/yaml_import.py) commits one account at a time.
-An additive schema upgrade preserves ownership and move history. Import stores
-the embedding settings and encrypted credential alongside managed IMAP settings
-and advances the account revision. A protected receipt detects changes to
-the original import on retry.
+A schema upgrade preserves ownership and move history. The
+[import command](../src/ish/yaml_import.py) saves one account at a time. It stores
+embedding settings and encrypted credentials with managed IMAP settings. It advances the
+account revision. A protected receipt detects changes to the import file on retry.
 
-The [account worker](../src/ish/account_worker.py) shares the preview fitting,
-ranking and folder resolution code. It reads a registry snapshot for one
-imported account and checks its revision again before reporting decisions.
-Each pass keeps UID mappings, embeddings and its classifier in memory. Preview
-publishes proposals through the API. The worker returns simulation decisions
-directly to the operator.
+The [account worker](../src/ish/account_worker.py) shares folder selection, training and
+ranking with preview. It reads one imported account and checks its revision again before
+reporting results. UID mappings, embeddings and the model stay in memory.
+
+The API publishes proposals for approval. The worker sends simulation results directly
+to the operator.
 
 ## Move safeguards
 
-The standalone sorter checks the current allowlist before dispatch and
-can fall back to copy, mark deleted and UID expunge. Its dry-run path logs
-proposals and the IMAP handler refuses writes on read-only connections.
+The standalone sorter checks the allowed destinations before each move. If native MOVE
+is unavailable, it can copy the message, mark the original deleted and use UID EXPUNGE.
+During a dry run, the sorter logs proposals and the IMAP handler refuses writes.
 
-The [approval worker](../src/ish/move_apply.py) requires native UID MOVE.
-It checks the whole selection before sending, then rechecks each message's
-eligibility, source and destination generations, flags and configuration.
-The [move store](../src/ish/move_store.py) serializes active operations per
-account and mailbox binding. It records a durable claim before sending,
-with a final revision and dry-run check inside the transaction.
+The [approval worker](../src/ish/move_apply.py) requires native UID MOVE. It checks the
+whole selection first. Before each move, it checks eligibility, both folders'
+UIDVALIDITY values, flags and settings.
 
-The worker records matching COPYUID evidence before checking the destination
-UID and its persistent flags. It excludes the session-specific `\Recent` flag.
-An interrupted confirmation or flag check requires [manual reconciliation](api.md#operation-results).
-The status endpoint never resends a move. IMAP validation and MOVE are
-separate commands, so another client can change state between them.
-Bindings compare configured host and login. The registry tracks historical
-IPv6 spelling aliases, but cannot infer arbitrary aliases for a server.
+The [move store](../src/ish/move_store.py) permits one active operation per account and
+mailbox identity. Before dispatch, one transaction checks the revision and dry-run
+settings and records a durable claim.
+
+The worker records matching COPYUID evidence before it checks the destination UID and
+persistent flags. It ignores the session flag `\Recent`. An interrupted confirmation or
+flag check requires [manual verification](api.md#operation-results). A status request
+never resends a move.
+
+Another client can change mail between validation and MOVE. The registry compares the
+configured host and login. It recognizes historical IPv6 spellings but cannot identify
+arbitrary server aliases.
 
 ## Planned direction
 

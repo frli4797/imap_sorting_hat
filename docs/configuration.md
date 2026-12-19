@@ -4,23 +4,31 @@
 
 ## Create the settings file
 
-Start from [settings.example.yaml](../config/settings.example.yaml). From
-the repository root, these commands create a private copy without
-overwriting an existing file.
+For an existing installation, read [Migration and rollback](migration.md) before you
+change paths.
+
+From the repository root, copy [settings.example.yaml](../config/settings.example.yaml).
+These commands leave an existing settings file unchanged.
 
 ```sh
 mkdir -p -m 700 "$HOME/.ish"
 (umask 077 && set -C && cat config/settings.example.yaml > "$HOME/.ish/settings.yaml")
 ```
 
-Open the file in a private editor. Replace the example credentials and
-folder names, and set `dry_run: true` for your first trial. Keep credentials
-out of Git and logs. Set the file mode to `0600`. For an existing deployment,
-see [migration and rollback](migration.md) before changing paths.
+1. Open `~/.ish/settings.yaml` in a private editor.
+2. Replace the example credentials and folder names.
+3. Set `dry_run: true` for the first test.
+4. Set the file permissions to `0600`.
 
-The sorter looks for `settings.yaml` in the directory supplied by
-`--config-path`, then `ISH_CONFIG_PATH`, then `~/.ish`. A configured
-directory replaces the default. Restart the daemon after editing the YAML.
+Keep credentials out of Git and logs.
+
+The sorter uses the first directory you specify in this order.
+
+1. `--config-path`
+2. `ISH_CONFIG_PATH`
+3. `~/.ish` (default)
+
+Restart the daemon after you edit `settings.yaml`.
 
 | Setting | What to supply |
 | --- | --- |
@@ -34,9 +42,11 @@ directory replaces the default. Restart the daemon after editing the YAML.
 
 ## Folder selection
 
-A string matches one name. A mapping can also select descendants. For
-example, this excerpt scans the inbox and its children, excludes the
-private subtree and learns from the leaves under two filing folders.
+Use a folder name to select one folder. Set `include_subfolders: true` to include
+folders below it.
+
+This example scans `INBOX` and its subfolders except `INBOX/Private` and its subfolders.
+The sorter learns from the destination folders under `Receipts` and `Travel`.
 
 ```yaml
 source_folders:
@@ -52,21 +62,21 @@ ignore_folders:
     include_subfolders: true
 ```
 
-Use the names and hierarchy delimiter returned by your IMAP server.
-Only the special ASCII name `INBOX` is case-insensitive.
+Use the names and folder separator from your IMAP server. Only the special ASCII name
+`INBOX` ignores letter case.
 
-- Recursive sources include the selectable parent and its descendants.
-  Resolved destinations are always excluded from scans.
-- Destinations must be selectable leaves. Mail directly in a destination
-  parent with selectable children does not train the model. Enable recursion
-  on the parent or list its leaves individually.
-- Training needs at least two destinations and two usable messages per
-  destination. Count the leaves after expanding the configured folders.
+- A recursive source includes the selectable parent and its selectable subfolders. The
+  sorter excludes destinations from source scans.
+- A destination must be a selectable folder with no selectable subfolders. This is a
+  *leaf*. Messages in a parent folder with selectable children do not train the model.
+- Select the leaves individually or enable recursion on their parent. Training needs at
+  least two leaves with two usable messages each.
 
-Every poll refreshes the IMAP listing. An empty or failed listing blocks
-moves for that pass. Changes to source folders alone can reuse the model.
-Changed destination classes or an incompatible embedding profile require
-a compatible model before sorting can resume.
+The daemon checks the folder list on every pass. If the list is empty or the check
+fails, the daemon blocks moves for that pass.
+
+A change to source folders alone permits model reuse. A change to destinations or the
+embedding profile requires a compatible model.
 
 ## Confidence thresholds
 
@@ -75,41 +85,54 @@ a compatible model before sorting can resume.
 | `classification_probability_threshold` | `0.55` | Best probability strictly above the threshold |
 | `classification_runner_up_gap_threshold` | `0.15` | Best probability minus second best at least the threshold |
 
-For example, scores of 0.56 and 0.44 pass the first check but the gap of
-0.12 is too small. The message stays in place. Both the sorter and account
-preview accept numeric environment overrides
-`ISH_CLASSIFICATION_PROBABILITY_THRESHOLD` and
-`ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD`. Valid overrides take precedence
-over the YAML or registry defaults in each process.
+For example, the top scores are 0.56 and 0.44. The best score exceeds 0.55. The gap of
+0.12 falls below 0.15. The message stays in place.
+
+Valid numeric values in these environment variables override the YAML or registry
+settings for the process.
+
+- `ISH_CLASSIFICATION_PROBABILITY_THRESHOLD`
+- `ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD`
 
 ## Environment and storage
 
-The sorter enables `ISH_DRY_RUN`, `ISH_DAEMON`, `ISH_INTERACTIVE`,
-`ISH_LEARN_FOLDERS` and `ISH_DEBUG` by **presence**. Even `0` or an empty
-value enables the option. Unset the variable to disable it. Either a true
-YAML `dry_run` or the command-line flag also enforces simulation.
+The sorter enables these options whenever the variable exists, even with an empty value
+or `0`.
 
-The Prometheus listener defaults to `0.0.0.0:9100`. Set `ISH_METRICS_ADDR`
-and `ISH_METRICS_PORT` to change it, or use `ISH_METRICS_PORT=` to disable it.
-Metrics can include folder names. Restrict access to the listener.
+- `ISH_DRY_RUN`
+- `ISH_DAEMON`
+- `ISH_INTERACTIVE`
+- `ISH_LEARN_FOLDERS`
+- `ISH_DEBUG`
 
-The live cache and model are `cache.sqlite` and `model.pkl` under the data
-directory. Dry runs use its `simulation/` subdirectory. Protect these files
-like mail. Keep each mailbox's data separate, especially when changing
-accounts or restoring backups. See [storage and model compatibility](architecture.md#storage-and-model-compatibility).
+Unset the variable to disable it. Either `dry_run: true` or `--dry-run` still forces a
+dry run.
+
+Prometheus metrics can include folder names. Restrict access to the listener. The
+default address is `0.0.0.0:9100`. Use `ISH_METRICS_ADDR` and `ISH_METRICS_PORT` to
+change it. Set `ISH_METRICS_PORT=` to disable it.
+
+The sorter stores `cache.sqlite` and `model.pkl` in the data directory. Dry runs use the
+`simulation/` subdirectory. Protect these files like mail. Keep each mailbox's data
+separate during upgrades and restores. See
+[storage and model compatibility](architecture.md#storage-and-model-compatibility).
 
 ## Registry-backed settings
 
-The [operator import](migration.md#import-settings-into-the-account-registry)
-preserves recursive source, destination and ignored folder selections, the
-embedding model, and confidence thresholds. It seals both credentials to
-the account using the private `ISH_IMAP_KEY_FILE`. The API and account worker
-load imported settings from the registry. Replace a provider key through the
-[operator rotation command](accounts.md#rotate-an-imported-embedding-key).
-The standalone sorter continues to read its own YAML.
+After [import](migration.md#import-settings-into-the-account-registry), the API and
+worker read settings from the registry. The standalone sorter still reads YAML.
 
-The registry and key must be owned by the service user and have mode `0600`.
-Use `ISH_ACCOUNT_REGISTRY` to point the worker or API at the registry, and
-`ISH_ALLOWED_IMAP_HOSTS` to allow exact IMAP hosts on verified TLS port 993.
-`ISH_DRY_RUN` blocks approved moves whenever it is present. The worker always
-simulates, including when a saved account allows manual moves.
+Import preserves folder selections, recursion, the embedding model and confidence
+thresholds. It uses `ISH_IMAP_KEY_FILE` to encrypt both credentials for the account. To
+replace the embedding key, use the
+[rotation command](accounts.md#rotate-an-imported-embedding-key).
+
+The service user must own the registry and key files. Set both files to mode `0600`.
+
+| Variable | Purpose |
+| --- | --- |
+| `ISH_ACCOUNT_REGISTRY` | Path to the registry for the API and worker. |
+| `ISH_ALLOWED_IMAP_HOSTS` | Exact IMAP hosts for verified TLS on port 993. |
+| `ISH_DRY_RUN` | Blocks approved moves whenever the variable exists. |
+
+The worker always simulates sorting, even if the account allows manual moves.

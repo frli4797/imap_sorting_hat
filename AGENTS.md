@@ -42,6 +42,28 @@ Notes:
 - Keep the README as navigation. Update the linked guides alongside changes to the corresponding CLI or API.
 - There is no dedicated formatter config in the repo today. Match the existing style and keep diffs tight.
 
+## User-facing documentation
+
+Use [ASD-STE100 Simplified Technical English](https://www.asd-ste100.org/) as the writing guide.
+Aim for at least 75% adherence to the writing principles below in each guide.
+For a review, count the applicable checklist items that each guide meets.
+Divide by the number of applicable items. Report this as a project checklist
+score only. Formal STE compliance also requires a controlled vocabulary review.
+
+- Start with the reader's task. Use active voice and common words.
+- Give one instruction per sentence. Start with a command verb. Put any necessary condition first.
+- Limit instructions to 20 words and descriptive sentences to 25 words.
+- Cover one subject per paragraph. Use numbered steps for procedures and tables for choices.
+- Use one term for each concept. Keep established technical terms, commands, settings, API fields and UI labels exact.
+- Put safety warnings before the action. Explain mailbox changes, external calls, charges and recovery limits where relevant.
+- Keep the root README under 300 words. Explain the purpose, requirements and first task. Link to the detailed guides.
+- Avoid marketing language and repeated instructions. Keep each procedure in one guide. Link to it from other pages.
+- Preserve the rationale in architecture decisions. Distinguish current behavior from planned changes.
+
+Before submitting, read the changed prose against this checklist. Check links,
+examples and command options against the implementation. Exclude literal code
+and identifiers from prose checks. Use offline checks for commands with side effects.
+
 ## Git and PR Conventions
 
 - Prefer branch names that make the change type obvious.
