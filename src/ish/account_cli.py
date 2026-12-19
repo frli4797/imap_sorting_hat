@@ -128,6 +128,9 @@ def _imap_command(path, args):
                 raise ClientError("Folder selections must be valid JSON lists.") from None
     if args.imap_action == "configure":
         revision = args.revision or _request(path)["revision"]
+        changes.update({field: value for field in (
+            "automatic_sorting", "automatic_live_moves", "poll_interval_seconds",
+        ) if (value := getattr(args, field)) is not None})
         if args.use_legacy:
             changes["use_legacy"] = True
     if args.password:
@@ -163,6 +166,10 @@ def _imap_parser(commands):
         for option in ("source-folders", "destination-folders", "ignore-folders"):
             parser.add_argument("--" + option, metavar="JSON", help="Folder selections as a JSON list")
         if action == "configure":
+            parser.add_argument("--automatic-sorting", action=argparse.BooleanOptionalAction, default=None)
+            parser.add_argument("--poll-interval-seconds", type=int)
+            parser.add_argument("--automatic-live-moves", action=argparse.BooleanOptionalAction, default=None,
+                                help="Allow automatic moves after stopping the legacy sorter for this mailbox")
             parser.add_argument("--revision", help="Save against a specific configuration revision")
             parser.add_argument("--use-legacy", action="store_true", help="Return to the same-identity legacy YAML")
 

@@ -39,7 +39,7 @@ def _inspect(db, path, owner, values, keep_managed):
     if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
         raise _invalid("Choose an ish account registry.")
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1, 2, 3, 4, 5):
+    if version not in (0, 1, 2, 3, 4, 5, 6, 7):
         raise _invalid("This account registry uses an unsupported schema version.")
     row = db.execute("SELECT id, owner_id FROM accounts WHERE config_path = ?", (str(path),)).fetchone()
     if row is None:
@@ -47,7 +47,7 @@ def _inspect(db, path, owner, values, keep_managed):
     account, registered_owner = row
     if owner is not None and registered_owner != owner:
         raise _conflict("That settings file is already registered to another owner.")
-    if version == 5:
+    if version >= 5:
         receipt = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id = ?", (account,)).fetchone()
         if receipt is not None:
             return account, registered_owner, None, receipt[0]

@@ -38,6 +38,22 @@
           <input id="imap-password" type="password" autocomplete="new-password">
           <p>Enter a new password to migrate from YAML, replace the password, or change the host or login.</p>
           <label class="imap-option"><input id="imap-dry-run" type="checkbox">Dry-run mode</label>
+          <fieldset id="automatic-settings" hidden>
+            <legend>Automatic sorting</legend>
+            <label class="imap-option"><input id="automatic-sorting" type="checkbox">Enable scheduled passes</label>
+            <label>Poll interval in seconds
+              <input id="automatic-interval" type="number" min="30" max="86400" step="1" value="30" required>
+            </label>
+            <label class="imap-option">
+              <input id="automatic-live-moves" type="checkbox">Allow automatic moves
+            </label>
+            <p id="automatic-live-warning" role="status" hidden>
+              Automatic moves are possible when permission is saved and the daemon allows live moves.
+              The daemon applies its own startup flags and environment.
+            </p>
+            <p>Stop the legacy sorter for this mailbox before allowing automatic moves.
+              Scheduled passes can read mail and incur embedding charges in dry-run mode.</p>
+          </fieldset>
           <fieldset data-folder-group="source_folders">
             <legend>Source folders</legend>
             <div class="folder-entries"></div>

@@ -81,6 +81,54 @@ uses `BODY.PEEK`. It trains a model in memory within the
 The worker returns its decisions as JSON. It creates no proposals, dispatch claims,
 cache files or model files.
 
+## Run registry automatic sorting
+
+Use this daemon to poll [imported accounts](migration.md#import-settings-into-the-account-registry).
+New imports start with scheduled passes off. The daemon starts in dry-run mode.
+An account with no saved interval becomes due 30 seconds after each pass starts.
+
+**Caution** Each enabled pass can read mail and send excerpts to OpenAI. Embedding
+requests can incur charges. Keep the registry directory private. It holds cached text.
+
+1. [Enable scheduled passes](accounts.md#schedule-automatic-sorting) for one account.
+2. Run the daemon as the API service user.
+3. Check the log for `dry_run` and the proposed move count.
+
+```sh
+ISH_DRY_RUN=1 ish automatic --registry /var/lib/ish/accounts/registry.sqlite
+```
+
+Omit `--registry` if `ISH_ACCOUNT_REGISTRY` points to the database. Use the same
+operator key and IMAP host policy as the API. Use the same registry directory and
+database filename across processes. Start one scheduler per registry. Use the
+one-pass worker for separate simulations. Imported accounts need no YAML mount.
+
+The daemon checks settings, folders and UIDVALIDITY on each pass. It checks up to
+12 source folders and 40 unread messages per pass. The daemon rotates through source
+folders. Each visit checks a recent range for new arrivals and reserves capacity for
+older mail. A visit searches up to 1,000 UIDs across both ranges.
+
+The daemon saves progress across passes and restarts. A UIDVALIDITY change starts a
+fresh scan of that folder. During a large burst, later passes can reach messages
+outside the current sample.
+
+Check `source_coverage_truncated` in the log to see if a pass covered only part of the
+source folders or UID ranges. `limit_reached` includes training sample limits.
+
+Up to four accounts can run in parallel. After a delayed pass, the daemon checks
+whether that account is due again.
+
+Only start with `--allow-live-moves` after the
+[cutover checks](migration.md#switch-to-registry-automatic-sorting).
+An account also needs **Allow automatic moves** and dry-run mode off.
+Any value of `ISH_DRY_RUN` in the daemon environment blocks automatic moves.
+The API service applies its own environment to manual approvals.
+
+Check automatic operation IDs in the daemon log. Use
+`ish accounts operation "$ACCOUNT_ID" "$OPERATION_ID"` to recover an interrupted pass.
+[Inspect uncertain outcomes](accounts.md#recover-an-interrupted-approval) before
+you act on the message.
+
 ## Enable automatic sorting
 
 **Caution** The live sorter can mark messages as read even when it skips them. A local

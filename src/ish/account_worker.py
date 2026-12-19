@@ -11,7 +11,7 @@ from time import monotonic
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import time_remaining
-from .account_registry import AccountRegistry, REGISTRY_APPLICATION_ID
+from .account_registry import AccountRegistry, REGISTRY_APPLICATION_ID, REGISTRY_SCHEMA_VERSION
 from .preview_runner import DEADLINE_SECONDS, ERRORS, PreviewError, run_bounded
 
 
@@ -27,7 +27,7 @@ def simulate_account(registry, account):
         if row is None:
             raise PreviewError("account_not_found")
         owner, = row
-        if db.execute("PRAGMA user_version").fetchone()[0] != 5:
+        if db.execute("PRAGMA user_version").fetchone()[0] not in (5, 6, REGISTRY_SCHEMA_VERSION):
             raise PreviewError("import_required")
     config, revision = sorting_account_config(registry, owner, account, require_imported=True)
     config["dry_run"] = True

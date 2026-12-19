@@ -58,13 +58,20 @@ python -m pytest -q tests
 | Storage and Docker upgrades | `test_cache_migration.py`, `test_docker_upgrade.py` |
 | Ownership, picker and managed credentials | `test_account_api.py`, `test_account_imap_configuration.py` |
 | Registry import, credential rotation and worker simulation | `test_registry_worker.py` |
+| Automatic schedules, scan progress and move permissions | `test_automatic_sorting.py` |
 | Compose mounts and [staging refresh](docker.md#automated-staging-refresh) | `test_docker_compose.py`, `test_staging_refresh.py` |
 | Preview, approval and retry safety | `test_sorting_preview.py`, `test_move_approval.py` |
 
 ## Browser regressions
 
-The four browser tests use temporary registries and local HTTP. They check account
-selection, previews during account changes, approval recovery and IMAP settings.
+The six browser tests use temporary registries and local HTTP. They check these tasks.
+
+- Select an account.
+- Run a preview and switch accounts while it runs.
+- Confirm, cancel and recover approvals.
+- Edit, test and discover IMAP settings.
+- Save an imported account's automatic schedule.
+- Check manual dry-run protection and automatic move permissions in the same account.
 
 To run these tests locally, install Chromium and enable the browser tests.
 
@@ -79,7 +86,7 @@ executable.
 
 For the full suite with browser tests, run
 `ISH_TEST_BROWSER=1 python -m pytest -ra tests`. The
-[CI workflow](../.github/workflows/main.yaml) requires all four browser tests to pass.
+[CI workflow](../.github/workflows/main.yaml) requires all six browser tests to pass.
 
 ## Live simulation
 

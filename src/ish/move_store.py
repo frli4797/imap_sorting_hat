@@ -31,7 +31,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (1, 2, 3, 4, 5):
+    if version in (1, 2, 3, 4, 5, 6, 7):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -169,7 +169,7 @@ class MoveStore:
             db.execute("BEGIN IMMEDIATE")
             learn_ipv6_dispatch_aliases(db, config)
 
-    def publish(self, owner, account, result):
+    def publish(self, owner, account, result, *, automatic=False):
         """Attach expiring preview and opaque proposal IDs to a read-only result."""
         binding = result.pop("_mailbox_binding")
         revision = result.pop("_configuration_revision")
@@ -201,14 +201,18 @@ class MoveStore:
                 (preview_id, account, owner, binding, expiry, revision),
             )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            if automatic:
+                db.execute("INSERT INTO automatic_previews VALUES (?, ?)", (preview_id, json.dumps(generations)))
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
     @staticmethod
-    def _preview(db, owner, account, preview_id):
+    def _preview(db, owner, account, preview_id, *, automatic=False):
         """Look up a currently approvable preview by both account and owner."""
         row = db.execute(
-            "SELECT binding, expires_at FROM sorting_previews WHERE id = ? AND account_id = ? AND owner_id = ?",
-            (preview_id, account, owner),
+            """SELECT p.binding, p.expires_at FROM sorting_previews p
+               LEFT JOIN automatic_previews a ON a.preview_id = p.id
+               WHERE p.id = ? AND p.account_id = ? AND p.owner_id = ? AND (a.preview_id IS NOT NULL) = ?""",
+            (preview_id, account, owner, automatic),
         ).fetchone()
         if row is None:
             raise _missing()
@@ -230,7 +234,7 @@ class MoveStore:
             "proposals": [_proposal(row) for row in proposals],
         }
 
-    def start(self, owner, account, preview_id, selection, key):
+    def start(self, owner, account, preview_id, selection, key, *, automatic=False):
         """Validate all IDs and reserve a new operation, or return an existing one."""
         canonical = json.dumps(sorted(selection), separators=(",", ":"))
         now = int(time.time())
@@ -248,7 +252,7 @@ class MoveStore:
                     raise MoveRequestError(409, "key_conflict", "This key already refers to a different selection.")
                 return existing[0], False
 
-            binding, _ = self._preview(db, owner, account, preview_id)
+            binding, _ = self._preview(db, owner, account, preview_id, automatic=automatic)
             selected = {
                 row[0]: row[1:] for row in db.execute(
                     "SELECT id, source_folder, uidvalidity, uid FROM sorting_proposals WHERE preview_id = ?",
@@ -270,10 +274,15 @@ class MoveStore:
             ).fetchone()
             if active:
                 raise MoveRequestError(409, "operation_busy", "A move operation is already in progress.")
+            eligible = []
             for proposal_id in selection:
                 folder, validity, uid = selected[proposal_id]
-                if self._dispatched(db, account, binding, folder, validity, uid):
+                if not self._dispatched(db, account, binding, folder, validity, uid):
+                    eligible.append(proposal_id)
+                elif not automatic:
                     raise MoveRequestError(409, "already_dispatched", "A selected message already has a move attempt.")
+            if not eligible:
+                return None, False
 
             operation = str(uuid4())
             db.execute(
@@ -282,7 +291,7 @@ class MoveStore:
             )
             db.executemany(
                 "INSERT INTO sorting_items VALUES (?, ?, ?, 'pending', NULL, NULL)",
-                [(operation, proposal_id, position) for position, proposal_id in enumerate(selection)],
+                [(operation, proposal_id, position) for position, proposal_id in enumerate(eligible)],
             )
         return operation, True
 
@@ -343,8 +352,10 @@ class MoveStore:
         """Read a newly started worker's owner, binding, and ordered item metadata."""
         with self.registry._connect() as db:
             row = db.execute(
-                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at, p.configuration_revision
+                """SELECT p.owner_id, o.account_id, o.binding, p.expires_at, p.configuration_revision,
+                          a.training_generations
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
+                   LEFT JOIN automatic_previews a ON a.preview_id = p.id
                    WHERE o.id = ? AND o.status = 'running'""",
                 (operation,),
             ).fetchone()

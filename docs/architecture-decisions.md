@@ -5,8 +5,8 @@
 First recorded 2026-12-14. Updated 2026-12-19 through
 [#40](https://github.com/frli4797/imap_sorting_hat/pull/40).
 
-The main branch includes the account API, preview and manual approvals. The standalone
-daemon still handles automatic sorting.
+The account API supports preview and manual approvals. Registry-backed automatic
+sorting is available for imported accounts. The standalone daemon still supports YAML.
 
 ## Keep simulation separate from live state
 
@@ -71,15 +71,19 @@ Back up the registry. Keep a separate backup of the operator key.
 After import, the API and [one-pass worker](usage.md#run-an-account-worker) can run
 without the YAML mount. The worker only simulates sorting. It creates no proposals.
 
-The daemon still uses its own YAML, cache and model. Use only one method to move mail in
-each mailbox. [#40](https://github.com/frli4797/imap_sorting_hat/pull/40)
+The standalone daemon uses its own YAML, cache and model.
+[#40](https://github.com/frli4797/imap_sorting_hat/pull/40)
 
-**Future work**
+New imports start with scheduled passes off. The schema 6 to 7 upgrade retains
+schedules, saved intervals and valid exclusive live permissions. It revokes
+conflicting permissions.
 
-Automatic sorting from the registry needs separate schedules and storage for each
-account. Reuse requires checks on account identity, UIDVALIDITY, the embedding profile
-and model compatibility. Rebuild data of uncertain origin. A local restore cannot undo
-IMAP moves.
+Live moves require a per-account opt-in and a daemon startup flag. Stop other mail
+movers before the cutover.
+
+The scheduler isolates schedules and data by account. It reuses the verified dispatch
+path for automatic and manual moves. Applications outside the shared registry cannot
+use its locks. A local restore cannot undo IMAP moves.
 
 ## Share the image and isolate staging
 
