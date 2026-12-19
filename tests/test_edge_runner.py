@@ -44,7 +44,7 @@ def test_selects_only_an_unambiguous_online_idle_runner(monkeypatch, runners, co
         return json.dumps({"total_count": count, "runners": runners})
 
     monkeypatch.setattr(subprocess, "check_output", api)
-    assert select_runner("workflow_dispatch", MAIN, "", "prefer-nuc09", REPO, "fixture-only") == expected
+    assert select_runner("workflow_dispatch", MAIN, "", True, REPO, "fixture-only") == expected
 
 
 @pytest.mark.parametrize("failure", [
@@ -60,38 +60,35 @@ def test_api_failures_fall_back(monkeypatch, failure):
         return failure
 
     monkeypatch.setattr(subprocess, "check_output", api)
-    assert select_runner("workflow_dispatch", MAIN, "", "prefer-nuc09", REPO, "fixture-only") == "hosted"
+    assert select_runner("workflow_dispatch", MAIN, "", True, REPO, "fixture-only") == "hosted"
 
 
-@pytest.mark.parametrize(("event", "ref", "target_ref", "preference", "token", "expected"), [
-    ("pull_request", "refs/pull/42/merge", "", "queue-nuc09", "fixture-only", "hosted"),
-    ("pull_request_target", MAIN, "", "queue-nuc09", "fixture-only", "hosted"),
-    ("push", MAIN, "", "queue-nuc09", "fixture-only", "hosted"),
-    ("workflow_dispatch", "refs/heads/feature", "", "queue-nuc09", "fixture-only", "hosted"),
-    ("workflow_dispatch", MAIN, "feature", "queue-nuc09", "fixture-only", "hosted"),
-    ("workflow_dispatch", MAIN, "feature", "prefer-nuc09", "fixture-only", "hosted"),
-    ("workflow_dispatch", MAIN, "", "hosted", "fixture-only", "hosted"),
-    ("workflow_dispatch", MAIN, "", "prefer-nuc09", "", "hosted"),
-    ("workflow_dispatch", MAIN, "", "queue-nuc09", "", "nuc09"),
-    ("workflow_dispatch", MAIN, "", "invalid", "fixture-only", "hosted"),
+@pytest.mark.parametrize(("event", "ref", "target_ref", "allowed", "token"), [
+    ("pull_request", "refs/pull/42/merge", "", True, "fixture-only"),
+    ("pull_request_target", MAIN, "", True, "fixture-only"),
+    ("push", MAIN, "", True, "fixture-only"),
+    ("workflow_dispatch", "refs/heads/feature", "", True, "fixture-only"),
+    ("workflow_dispatch", MAIN, "feature", True, "fixture-only"),
+    ("workflow_dispatch", MAIN, "", False, "fixture-only"),
+    ("workflow_dispatch", MAIN, "", True, ""),
 ])
-def test_hosted_and_queue_options_do_not_query_inventory(monkeypatch, event, ref, target_ref,
-                                                         preference, token, expected):
+def test_ineligible_events_and_missing_opt_in_do_not_query_inventory(monkeypatch, event, ref, target_ref,
+                                                                     allowed, token):
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: pytest.fail("API called"))
-    assert select_runner(event, ref, target_ref, preference, REPO, token) == expected
+    assert select_runner(event, ref, target_ref, allowed, REPO, token) == "hosted"
 
 
 def test_workflow_routes_only_manual_main_build_and_keeps_publish_gate():
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "main.yaml").read_text())
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert inputs["build_runner"]["type"] == "choice"
-    assert inputs["build_runner"]["default"] == "hosted"
-    assert inputs["build_runner"]["options"] == ["hosted", "prefer-nuc09", "queue-nuc09"]
+    assert "build_runner" not in inputs
+    assert inputs["allow_nuc09"]["type"] == "boolean"
+    assert inputs["allow_nuc09"]["default"] is False
     selector = workflow["jobs"]["select-runner"]
     tests = workflow["jobs"]["test"]
     build = workflow["jobs"]["build"]
     manual_main = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
-    assert manual_main in selector["if"] and "!inputs.target_ref" in selector["if"]
+    assert manual_main in selector["if"] and "!inputs.target_ref && inputs.allow_nuc09" in selector["if"]
     assert selector["runs-on"] == tests["runs-on"] == "ubuntu-latest"
     assert selector["needs"] == "test"
     assert build["needs"] == ["test", "select-runner"]
@@ -99,7 +96,8 @@ def test_workflow_routes_only_manual_main_build_and_keeps_publish_gate():
     assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in build["if"]
     assert "inputs.push_to_docker == 'true' || inputs.validate_build" in build["if"]
     assert build["runs-on"] == (
-        "${{ fromJSON(" + manual_main + " && !inputs.target_ref && needs.select-runner.outputs.runner == 'nuc09' "
+        "${{ fromJSON(" + manual_main + " && !inputs.target_ref && inputs.allow_nuc09 "
+        "&& needs.select-runner.outputs.runner == 'nuc09' "
         "&& '[\"self-hosted\",\"linux\",\"nuc09\"]' || '[\"ubuntu-latest\"]') }}"
     )
     steps = {step["name"]: step for step in build["steps"]}

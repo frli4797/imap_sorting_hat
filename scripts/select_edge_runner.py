@@ -11,13 +11,12 @@ RUNNER = "nuc09"
 LABELS = {"self-hosted", "linux", RUNNER}
 
 
-def select_runner(event, ref, target_ref, preference, repo, token):
-    """Queue explicitly, or prefer Nuc09 only on a successful idle lookup."""
-    if event != "workflow_dispatch" or ref != "refs/heads/main" or target_ref:
-        return HOSTED
-    if preference == "queue-nuc09":
-        return RUNNER
-    if preference != "prefer-nuc09" or not token:
+def select_runner(event, ref, target_ref, allow_nuc09, repo, token):
+    """Use Nuc09 only on an explicit request and a successful idle lookup."""
+    if not (
+        event == "workflow_dispatch" and ref == "refs/heads/main"
+        and not target_ref and allow_nuc09 and token
+    ):
         return HOSTED
 
     try:
@@ -45,7 +44,7 @@ def main():
     """Emit a fixed workflow output without exposing inventory or credentials."""
     runner = select_runner(
         os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"],
-        os.environ.get("EDGE_TARGET_REF", ""), os.environ.get("EDGE_RUNNER", HOSTED),
+        os.environ.get("EDGE_TARGET_REF", ""), os.environ.get("ALLOW_NUC09") == "true",
         os.environ["GITHUB_REPOSITORY"], os.environ.get("RUNNER_READ_TOKEN"),
     )
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

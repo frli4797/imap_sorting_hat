@@ -19,28 +19,24 @@ ish worker --help
 To build a local image for development, run `docker build -t ish:local .`.
 See [Docker](docker.md) for running an existing published sorter image.
 
-### Choose the runner for a manual edge build
+### Allow Nuc09 for a manual edge build
 
-In the **edge build** workflow, choose **Run workflow** from `main` and leave
-`target_ref` blank. The **build_runner** choice controls the Docker build.
+In the **edge build** workflow, choose **Run workflow** from `main`, leave
+`target_ref` blank, and enable **Allow Nuc09 when idle**. The selector checks
+availability after the tests pass. It uses Nuc09 if GitHub reports it online
+and idle. Otherwise it uses GitHub-hosted. The checkbox defaults to off.
 Offline tests, automatic builds and manual runs targeting other revisions
 use GitHub-hosted runners.
-
-| Choice | Behavior |
-| --- | --- |
-| `hosted` (default) | Use GitHub-hosted. |
-| `prefer-nuc09` | Select Nuc09 if the inventory check finds it online and idle. Otherwise, use GitHub-hosted. |
-| `queue-nuc09` | Wait for Nuc09, including when it is busy or offline. |
 
 Set `validate_build` to true for a cold, dual-platform build without publishing.
 Compare the build step and queue time separately when measuring performance.
 
-For `prefer-nuc09`, set the GitHub repository secret `EDGE_RUNNER_READ_TOKEN`
+To enable the availability check, set the GitHub repository secret `EDGE_RUNNER_READ_TOKEN`
 to a fine-grained token scoped to this repository with
 `Administration: Read`, as required by the
 [runner inventory endpoint](https://docs.github.com/en/rest/actions/self-hosted-runners#list-self-hosted-runners-for-a-repository).
 Only the hosted selector receives this credential. A missing credential or
-failed lookup routes to GitHub-hosted. `queue-nuc09` needs no inventory token.
+failed lookup routes to GitHub-hosted.
 If Nuc09 becomes unavailable after selection, GitHub can leave the job in its
 queue. Each dispatch schedules one Docker build.
 

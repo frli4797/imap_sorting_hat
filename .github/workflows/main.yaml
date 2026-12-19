@@ -9,14 +9,10 @@ on:
       - main
   workflow_dispatch:
     inputs:
-      build_runner:
-        description: "Docker runner for manual builds from main with target_ref blank"
-        type: choice
-        default: hosted
-        options:
-          - hosted
-          - prefer-nuc09
-          - queue-nuc09
+      allow_nuc09:
+        description: "Allow Nuc09 when idle (main with target_ref blank)"
+        type: boolean
+        default: false
       push_to_docker:
         description: "Build and push Docker images as part of this run"
         required: false
@@ -106,7 +102,7 @@ jobs:
   select-runner:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-      !inputs.target_ref && (inputs.build_runner == 'prefer-nuc09' || inputs.build_runner == 'queue-nuc09') &&
+      !inputs.target_ref && inputs.allow_nuc09 &&
       (inputs.validate_build || inputs.push_to_docker == 'true')
     needs: test
     runs-on: ubuntu-latest
@@ -123,9 +119,9 @@ jobs:
       - name: Choose the manual Docker runner
         id: select
         env:
-          EDGE_RUNNER: ${{ inputs.build_runner }}
+          ALLOW_NUC09: ${{ inputs.allow_nuc09 }}
           EDGE_TARGET_REF: ${{ inputs.target_ref }}
-          RUNNER_READ_TOKEN: ${{ inputs.build_runner == 'prefer-nuc09' && secrets.EDGE_RUNNER_READ_TOKEN || '' }}
+          RUNNER_READ_TOKEN: ${{ secrets.EDGE_RUNNER_READ_TOKEN }}
         run: python3 scripts/select_edge_runner.py
 
   build:
@@ -136,14 +132,14 @@ jobs:
       (github.event_name == 'workflow_dispatch' &&
       (inputs.push_to_docker == 'true' || inputs.validate_build)))
     needs: [test, select-runner]
-    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && needs.select-runner.outputs.runner == 'nuc09' && '["self-hosted","linux","nuc09"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.select-runner.outputs.runner == 'nuc09' && '["self-hosted","linux","nuc09"]' || '["ubuntu-latest"]') }}
 
     env:
       IMAGE_NAME: ${{ vars.DOCKER_HUB_USER }}/ish
 
     steps:
       - name: Verify the selected self-hosted runner
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && needs.select-runner.outputs.runner == 'nuc09'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.target_ref && inputs.allow_nuc09 && needs.select-runner.outputs.runner == 'nuc09'
         env:
           RUNNER_CONTEXT_NAME: ${{ runner.name }}
         run: test "$RUNNER_CONTEXT_NAME" = nuc09
