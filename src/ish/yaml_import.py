@@ -55,13 +55,17 @@ def _inspect(db, path, owner, values, keep_managed):
             "SELECT settings, sealed_credential FROM account_imap_configuration WHERE account_id = ?", (account,),
         ).fetchone()
         if managed is not None and managed[0] is not None:
+            if managed[1] is None:
+                raise _conflict("Save a verified IMAP credential before importing this account.")
             settings = _settings(json.loads(managed[0]))
             if (settings["host"], settings["username"]) != (values["host"], values["username"]) and not keep_managed:
                 raise _conflict("Managed IMAP identity differs from YAML. Explicitly select --keep-managed-imap to retain it.")
             return account, registered_owner, (settings, managed[1]), None
-        binding = _bound_legacy_identity(db, account)
-        if binding is not None and binding != (values["host"], values["username"]):
-            raise _conflict("Restore the verified legacy host and login before importing its password.")
+    binding = _bound_legacy_identity(db, account) if version >= 2 else None
+    if binding is None:
+        raise _conflict("This legacy IMAP identity is unverified. Verify the account before importing its password.")
+    if binding != (values["host"], values["username"]):
+        raise _conflict("Restore the verified legacy host and login before importing its password.")
     return account, registered_owner, None, None
 
 
@@ -96,7 +100,10 @@ def import_yaml(registry, owner, display_name, source, *, dry_run=False, keep_ma
         return _check_receipt(service.credentials, account, receipt, source_digest)
     if account is None and (owner is None or display_name is None):
         raise _invalid("Supply --owner and --display-name when importing an unregistered settings file.")
-    _allowed_host(managed[0]["host"] if managed else values["host"])
+    imap = managed[0] if managed else dict(values, dry_run=True)
+    if not imap["source_folders"] or not imap["destination_folders"]:
+        raise _invalid("Select at least one source and destination folder before importing.")
+    _allowed_host(imap["host"])
     password = None if managed else _clean_text(legacy.get("password"), 4096, "IMAP password")
     embedding_key = _clean_text(legacy.get("openai_api_key"), 4096, "embedding credential")
     model = _clean_text(legacy.get("openai_model", "text-embedding-ada-002"), 320, "embedding model")
@@ -110,7 +117,6 @@ def import_yaml(registry, owner, display_name, source, *, dry_run=False, keep_ma
     credentials = CredentialProvider(service.credentials._fernet())
     if managed:
         credentials.open(account, (managed[0]["host"], managed[0]["username"]), managed[1])
-    imap = managed[0] if managed else dict(values, dry_run=True)
     if dry_run:
         return {"account_id": account, "status": "would_import", "retains_managed_imap": managed is not None,
                 "dry_run": imap["dry_run"], "automatic_sorting": False}

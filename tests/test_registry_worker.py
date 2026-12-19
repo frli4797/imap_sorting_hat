@@ -336,3 +336,193 @@ def test_import_preserves_manual_move_history_and_invalidates_old_proposals(appr
         fixture.imap_factory.assert_not_called()
     with fixture.registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1
+
+
+def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, capsys):
+    fixture, path, _, _ = import_fixture
+    raw = path.read_bytes()
+    path.unlink()
+    with fixture.registry._connect() as db:
+        db.execute("DROP TABLE account_yaml_imports")
+        db.execute("DROP TABLE account_imap_configuration")
+        db.execute("DROP TABLE legacy_imap_bindings")
+        db.execute("DROP TABLE imap_revision_key")
+        db.execute("ALTER TABLE sorting_previews DROP COLUMN configuration_revision")
+        db.execute("DROP TABLE sorting_binding_checks")
+        db.execute("DROP TABLE sorting_binding_aliases")
+        db.execute("DROP INDEX sorting_dispatches_by_operation")
+        db.execute("PRAGMA user_version=1")
+    app = create_app(fixture.registry.path, preview_runner=fixture.runner)
+    path.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
+    args = ["import-yaml", "--registry", str(fixture.registry.path), "--config", str(path)]
+    for options in (["--dry-run"], []):
+        assert account_cli.main([*args, *options]) == 3
+        assert "verified" in capsys.readouterr().err
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0
+    with app.test_client() as client:
+        attempt = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+        assert attempt.status_code == 422
+    fixture.imap_factory.assert_not_called()
+    path.write_bytes(raw)
+    fixture.registry.bootstrap("alice", "Work", path)
+    assert account_cli.main(args) == 0
+    path.unlink()
+    with app.test_client() as client:
+        recovered = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
+        assert recovered.status_code == 200
+        assert {item["uidvalidity"] for item in recovered.json["decisions"]} == {31}
+
+
+@pytest.mark.parametrize(("field", "missing"), [
+    ("source_folders", True), ("destination_folders", True),
+    ("source_folders", False), ("destination_folders", False),
+])
+def test_import_requires_effective_folder_selections(import_fixture, field, missing, capsys):
+    fixture, path, _, _ = import_fixture
+    raw = path.read_bytes()
+    settings = yaml.safe_load(raw)
+    if missing:
+        settings.pop(field)
+    else:
+        settings[field] = []
+    path.write_text(yaml.safe_dump(settings))
+    for options in (["--dry-run"], []):
+        assert import_account(fixture.registry.path, path, *options) == 1
+        assert "source and destination" in capsys.readouterr().err
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
+    path.write_bytes(raw)
+    assert import_account(fixture.registry.path, path) == 0
+
+
+def test_repeated_config_rejects_both_accounts_before_writing(import_fixture, tmp_path, capsys):
+    fixture, first, _, _ = import_fixture
+    second = fixture.root / "bob" / "settings.yaml"
+    registry = tmp_path / "repeated-options.sqlite"
+
+    for options in (["--dry-run"], []):
+        with pytest.raises(SystemExit) as failure:
+            import_account(registry, first, *options, f"--config={second}")
+        assert failure.value.code == 2 and not registry.exists()
+        assert "one --config" in capsys.readouterr().err
+    assert import_account(registry, first) == 0
+    assert import_account(registry, second, owner="bob") == 0
+    from ish.account_registry import AccountRegistry
+
+    restored = AccountRegistry(registry)
+    alice, = restored.list_accounts("alice")
+    bob, = restored.list_accounts("bob")
+    assert alice.id != bob.id
+    assert import_account(registry, first) == 0
+
+
+def test_embedding_rotation_preserves_history_and_never_uses_yaml(approval_fixture, tmp_path, monkeypatch, capsys):
+    from test_move_approval import approve, preview, proposals
+    from ish import account_configuration, sorting_preview
+    from ish.account_configuration import AccountConfigurationService, ConfigurationError, CredentialProvider
+
+    fixture = approval_fixture
+    key = tmp_path / "operator.key"
+    key.write_bytes(Fernet.generate_key())
+    key.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
+    account = fixture.accounts[0].id
+    source = fixture.root / "alice" / "settings.yaml"
+    assert import_account(fixture.registry.path, source) == 0
+    other_source = fixture.root / "bob" / "settings.yaml"
+    other_account = fixture.accounts[1].id
+    assert import_account(fixture.registry.path, other_source, owner="bob") == 0
+    other_source.unlink()
+    source.unlink()
+    secret_file = tmp_path / "new-embedding.key"
+    secret_file.write_text("synthetic-rotated-embedding-token\n")
+    secret_file.chmod(0o600)
+    service = AccountConfigurationService(fixture.registry)
+
+    def rotate(owner):
+        return account_cli.main(["rotate-embedding-key", "--registry", str(fixture.registry.path),
+                                 "--owner", owner, "--account", account, "--key-file", str(secret_file)])
+
+    with fixture.app.test_client() as client:
+        headers = {"Authorization": f"Bearer {fixture.tokens[0]}"}
+        url = f"/v1/accounts/{account}/imap"
+        before = client.get(url, headers=headers).json
+        assert client.patch(url, headers=headers, json={
+            "revision": before["revision"], "dry_run": False, "password": "later-imap-override",
+        }).status_code == 200
+        prepared = preview(client, fixture)
+        selection = [proposals(prepared)[1]]
+        completed = approve(client, fixture, prepared, selection).json
+        assert completed["items"][0]["status"] == "applied"
+        prior_revision = service.resolve("alice", account).revision
+        with monkeypatch.context() as unauthorized:
+            forbid_read = Mock(side_effect=AssertionError("foreign rotation opened key file"))
+            unauthorized.setattr(account_configuration, "_read_embedding_key", forbid_read)
+            assert rotate("bob") == 1
+            forbid_read.assert_not_called()
+        secret_file.chmod(0o644)
+        assert rotate("alice") == 1
+        secret_file.chmod(0o600)
+        assert service.resolve("alice", account).revision == prior_revision
+        with fixture.registry._connect() as db:
+            prior_receipts = db.execute("SELECT account_id, sealed_source FROM account_yaml_imports ORDER BY account_id").fetchall()
+        with monkeypatch.context() as broken:
+            broken.setattr(CredentialProvider, "seal", Mock(side_effect=ConfigurationError(
+                503, "credential_unavailable", "Could not encrypt the embedding credential.",
+            )))
+            assert rotate("alice") == 1
+        assert service.resolve("alice", account).revision == prior_revision
+        assert rotate("alice") == 0
+        assert service.resolve("alice", account).revision != prior_revision
+        assert approve(client, fixture, prepared, selection).json == completed
+        denied = approve(client, fixture, prepared, [proposals(prepared)[2]], key="old-after-rotation")
+        assert denied.json["items"][0]["reason"] == "configuration_changed"
+        assert fixture.mailboxes[0].native_moves == [("INBOX", 1, "INBOX/Work/A")]
+        fixture.imap_factory.reset_mock()
+        response = request_preview(client, account, fixture.tokens[0])
+        assert response.status_code == 200
+        assert sorting_preview.OpenAI.call_args.kwargs["api_key"] == "synthetic-rotated-embedding-token"
+        result = client.get(url, headers=headers)
+        assert not result.json["dry_run"] and "synthetic-rotated-embedding-token" not in result.text
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT account_id, sealed_source FROM account_yaml_imports ORDER BY account_id").fetchall() == prior_receipts
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1
+    other, _ = service.network_config("bob", other_account, include_embeddings=True)
+    assert other["openai_api_key"] == "embedding-secret"
+    config, _ = service.network_config("alice", account, include_embeddings=True)
+    assert config["openai_api_key"] == "synthetic-rotated-embedding-token"
+    assert config["password"] == "later-imap-override"
+    assert b"synthetic-rotated-embedding-token" not in fixture.registry.path.read_bytes()
+    output = capsys.readouterr()
+    assert "synthetic-rotated-embedding-token" not in output.out + output.err
+
+
+def test_import_validates_retained_managed_folders(import_fixture, capsys):
+    fixture, path, _, _ = import_fixture
+    account = fixture.accounts[0].id
+    url = f"/v1/accounts/{account}/imap"
+    headers = {"Authorization": f"Bearer {fixture.tokens[0]}"}
+    with fixture.app.test_client() as client:
+        before = client.get(url, headers=headers).json
+        bad = client.patch(url, headers=headers, json={
+            "revision": before["revision"], "password": "retained-key", "destination_folders": [],
+        }).json
+        assert import_account(fixture.registry.path, path, "--dry-run") == 1
+        assert import_account(fixture.registry.path, path) == 1
+        capsys.readouterr()
+
+        legacy = yaml.safe_load(path.read_text())
+        legacy.pop("source_folders")
+        legacy.pop("destination_folders")
+        path.write_text(yaml.safe_dump(legacy))
+        revision = client.get(url, headers=headers).json["revision"]
+        assert revision != bad["revision"]
+        repaired = client.patch(url, headers=headers, json={
+            "revision": revision, "destination_folders": [{"name": "INBOX/Work", "include_subfolders": True}],
+        })
+        assert repaired.status_code == 200
+        assert import_account(fixture.registry.path, path, "--dry-run") == 0
+        assert import_account(fixture.registry.path, path) == 0
+    assert fixture.imap_factory.call_count == 0

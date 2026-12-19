@@ -188,6 +188,24 @@ a valid registered YAML file. An external identity edit or an unverified
 legacy identity requires a fresh password for a test or a managed save
 before the API can connect.
 
+### Rotate an imported embedding key
+
+Run this as the account registry service user. Supply the registered owner,
+account ID, and a private regular file owned by the service user with mode
+`0600`. Store the new provider key as a single line in that file. Pass the
+path on the command line and use your secret manager to populate the file.
+
+```sh
+ish accounts rotate-embedding-key --registry "$REGISTRY" \
+  --owner alice --account "$ACCOUNT_ID" --key-file /run/ish-keys/embedding-new.key
+```
+
+This updates the encrypted credential for one imported account and advances
+its configuration revision. The first subsequent preview or worker run uses
+the new key. Run a fresh preview before approving moves. Existing completed
+operations retain their status and can still be recovered by their original
+operation IDs.
+
 ### Start the local service
 
 Replace the example host with your approved IMAP hostname. This starts the

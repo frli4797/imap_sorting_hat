@@ -219,14 +219,7 @@ class CredentialProvider:
         if not path:
             raise _credential_error()
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as file:
-                info = os.fstat(file.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600):
-                    raise ValueError
-                token = file.read(128).strip()
-            return Fernet(token)
+            return Fernet(_read_private_file(path, 128).strip())
         except (OSError, ValueError):
             raise _credential_error() from None
 
@@ -399,6 +392,19 @@ class AccountConfigurationService:
             )
             return self.resolve(owner, account, db).public()
 
+    def rotate_embedding_key(self, owner, account, key_file):
+        """Replace one imported account's embedding credential and advance its revision."""
+        with self.write_lock(owner, account), self.registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = self.resolve(owner, account, db, require_imported=True)
+            secret = _read_embedding_key(key_file)
+            model = existing.base_settings["openai_model"]
+            sealed = self.credentials.seal(account, embedding_identity(model), secret)
+            db.execute("UPDATE account_yaml_imports SET sealed_embedding_key = ? WHERE account_id = ?",
+                       (sealed, account))
+            db.execute("UPDATE account_imap_configuration SET version = version + 1 WHERE account_id = ?",
+                       (account,))
+
     def network_config(
         self, owner, account, changes=None, *, expected_revision=None, require_writable=False,
         include_embeddings=False, require_imported=False,
@@ -439,3 +445,28 @@ class AccountConfigurationService:
 def embedding_identity(model):
     """Bind the embedding envelope to the account, provider, and model."""
     return ("embedding", "openai", model)
+
+
+
+def _read_private_file(path, limit):
+    """Read bounded data from a nonsymlink private file owned by the operator."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    return raw
+
+
+def _read_embedding_key(path):
+    """Read one credential followed by at most one line ending."""
+    try:
+        raw = _read_private_file(path, 4098)
+        return _clean_text(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"),
+                           4096, "embedding credential")
+    except (OSError, ValueError):
+        raise _invalid("Supply a readable, operator-owned embedding key file with mode 0600.") from None

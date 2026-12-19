@@ -403,9 +403,20 @@ docker compose run --rm --no-deps -T api ish accounts import-yaml \
 ```
 
 Run one command per account and supply a single `--config` path. For a
-new registration, add `--owner your-owner-id --display-name Work`.
-Verify the registered owner, IMAP host and login before importing an
-existing account. Review the resolved folder selections before cutover.
+new registration, add `--owner your-owner-id --display-name Work`. The
+command rejects multiple `--config` options before opening the registry.
+The effective configuration needs at least one source and one destination
+selection. A recursive root can satisfy either requirement. The importer
+validates the saved selections when retaining managed IMAP settings.
+Review the resolved leaf destinations before cutover.
+
+For a legacy registration with an unverified identity, verify the mailbox
+owner, IMAP host and login against your account inventory. Restore the correct
+settings at the registered path and repeat `ish accounts bootstrap` with
+the registered owner and display name to establish the missing binding.
+Another recovery path is to save a fresh IMAP credential through the
+[account settings](accounts.md#edit-imap-settings). Retry the import after
+verification. The command keeps any existing legacy binding.
 If the registered account has a managed IMAP identity that differs from the
 YAML, review the target and add `--keep-managed-imap` to explicitly preserve
 that managed identity, credential and folder selections. The importer takes
@@ -438,8 +449,9 @@ See [run an account worker](usage.md#run-an-account-worker) for the simulation l
 ### Recover or restore an installation
 
 Keep the registry and key together for recovery, with the key backed up
-separately. Recover a missing key from that backup before retrying. Imported
-accounts stay registry-only. The standalone sorter can resume independently
+separately. Recover a missing operator key from that backup before retrying.
+To replace a provider credential, use [embedding key rotation](accounts.md#rotate-an-imported-embedding-key).
+Imported accounts stay registry-only. The standalone sorter can resume independently
 using its retained YAML and data. For an older API rollback, preserve the
 current registry and its operation history. Only use a pre-upgrade snapshot
 if you can account for every later move and durable claim. Unconverted accounts

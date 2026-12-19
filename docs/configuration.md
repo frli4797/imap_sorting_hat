@@ -104,8 +104,9 @@ The [operator import](migration.md#import-settings-into-the-account-registry)
 preserves recursive source, destination and ignored folder selections, the
 embedding model, and confidence thresholds. It seals both credentials to
 the account using the private `ISH_IMAP_KEY_FILE`. The API and account worker
-load imported settings from the registry. The standalone sorter continues
-to read its own YAML.
+load imported settings from the registry. Replace a provider key through the
+[operator rotation command](accounts.md#rotate-an-imported-embedding-key).
+The standalone sorter continues to read its own YAML.
 
 The registry and key must be owned by the service user and have mode `0600`.
 Use `ISH_ACCOUNT_REGISTRY` to point the worker or API at the registry, and

@@ -61,8 +61,10 @@ The test endpoint returns `{"connected":true}` on success. Discovery also
 returns selectable `folders` and `resolved` source and destination folder
 lists. The 12-second probes do not fetch messages or call OpenAI.
 
-The [YAML import](migration.md#import-settings-into-the-account-registry)
-and [dry-run worker](usage.md#run-an-account-worker) are operator CLI commands.
+[YAML import](migration.md#import-settings-into-the-account-registry),
+[embedding key rotation](accounts.md#rotate-an-imported-embedding-key) and
+the [dry-run worker](usage.md#run-an-account-worker) are operator CLI commands.
+Embedding key rotation advances the revision and invalidates earlier proposals.
 
 ## Sorting preview
 
