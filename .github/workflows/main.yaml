@@ -200,3 +200,16 @@ jobs:
                   sys.exit(f"Missing {'/'.join(platform)} image in the OCI export")
               print(f"Verified {'/'.join(platform)} image: {images[platform]}")
           PY
+
+      - name: Smoke-test the installed sorter and API on both platforms
+        if: github.event.inputs.validate_build == 'true'
+        run: |
+          for arch in amd64 arm64; do
+            image="ish-validation:$arch"
+            docker buildx build --platform "linux/$arch" --provenance=false --load --tag "$image" .
+            test "$(docker image inspect --format '{{json .Config.Cmd}}' "$image")" = '["python","-m","ish.app"]'
+            docker run --rm --platform "linux/$arch" --network none \
+              --mount "type=bind,src=$PWD/tests/docker_image_smoke.py,dst=/smoke.py,readonly" \
+              --mount "type=bind,src=$PWD/docs/compose.accounts.example.yaml,dst=/compose.yaml,readonly" \
+              "$image" python /smoke.py /compose.yaml
+          done

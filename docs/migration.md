@@ -21,7 +21,7 @@ settings in the web UI.
 ## Migration checklist
 
 1. [Check for exposed credentials](#review-existing-debug-logs) and [back up the installation](#1-find-the-existing-mounts-and-back-up).
-2. [Prepare the API image](#2-build-the-api-image).
+2. [Check image compatibility](#2-check-image-compatibility).
 3. [Set up storage, host restrictions and the encryption key](#3-prepare-the-mounts-and-environment).
 4. [Register new accounts or upgrade the registry](#4-register-or-upgrade-using-one-deployment-method).
 5. [Verify account isolation and preview in dry-run](#5-verify-in-dry-run).
@@ -30,15 +30,8 @@ settings in the web UI.
 The examples use a Linux Docker host and a host-based HTTPS reverse proxy.
 Run steps 2–6 from a dedicated stack directory in the same shell. Choose
 [Compose](#docker-compose) or [plain Docker](#plain-docker) in step 4.
-No Python installation is needed on the host. Substitute your own paths,
-image tags, user IDs and hostnames.
-
-[PR #33](https://github.com/frli4797/imap_sorting_hat/pull/33) added move
-approvals. [PR #34](https://github.com/frli4797/imap_sorting_hat/pull/34)
-added managed IMAP settings and the registry upgrade described here.
-Choose an image built from `8e497ac` or later for the full procedure.
-The simulation Compose file runs a sorter against a test mailbox and is
-unsuitable for this migration.
+You need Docker and the example files for your selected release. Substitute
+your own paths, user IDs and hostnames.
 
 ### Review existing debug logs
 
@@ -104,29 +97,24 @@ Verify a restore to a separate location before proceeding. Keep the old
 API stopped. The unchanged daemon can resume while the new API is in
 dry-run. Never run `docker compose down -v` during migration.
 
-## 2. Build the API image
+## 2. Check image compatibility
 
-The stock image starts `python -m ish.app`. Starting a second copy with
-the default command could start another sorter. Build this small derivative
-with Gunicorn and the API entry point. The build reads only the Dockerfile
-from stdin. Choose a pinned ish release or digest that includes the account
-CLI. Use a distinct local tag for each upgrade.
+The shared setup requires the first published release that includes Gunicorn,
+or a later compatible release. The published v0.2.1 image lacks Gunicorn.
+Use v0.2.1 for the [standalone sorter upgrade](sorter-upgrade/README.md).
+
+Follow [Select and promote one image](docker.md#select-and-promote-one-image)
+to verify the published image and approve its digest. Use that same
+`ISH_IMAGE_SHA256` in the shell for the commands below.
 
 ```sh
-ISH_BASE='your-registry/ish:replace-with-release'
-API_IMAGE=ish-accounts:rollout-1
-docker build --build-arg ISH_BASE="$ISH_BASE" -t "$API_IMAGE" - <<'DOCKERFILE'
-ARG ISH_BASE
-FROM ${ISH_BASE}
-RUN python -m pip install --no-cache-dir gunicorn
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--timeout", "60", "--graceful-timeout", "45", "ish.account_api:create_app()"]
-DOCKERFILE
-docker run --rm --network none "$API_IMAGE" ish accounts --help
+: "${ISH_IMAGE_SHA256:?Set the image index SHA-256}"
+ISH_IMAGE="frli4797/ish@sha256:$ISH_IMAGE_SHA256"
 ```
 
-Check for `bootstrap`, `list` and `preview`. For managed settings also
-check for `imap`. The built-in `ish accounts serve` binds to container
-loopback and is intended for development.
+Each API launch below gives Gunicorn an explicit command. The image's
+default command runs the standalone sorter. Record the previous verified
+digest alongside the backup for rollback.
 
 ## 3. Prepare the mounts and environment
 
@@ -172,7 +160,7 @@ already have a key. The command refuses to overwrite an existing file.
 
 ```sh
 docker run --rm -i --network none --user "$API_UID:$API_GID" \
-  --mount "type=bind,src=$PWD/keys,dst=/keys" "$API_IMAGE" python - <<'PY'
+  --mount "type=bind,src=$PWD/keys,dst=/keys" "$ISH_IMAGE" python - <<'PY'
 import os
 from cryptography.fernet import Fernet
 
@@ -205,9 +193,10 @@ the API stack directory as `compose.yaml`. Save the shell values from steps
 directory stable on subsequent deployments.
 
 ```sh
-printf 'API_IMAGE=%s\nAPI_UID=%s\nAPI_GID=%s\nWORK_YAML=%s\n' \
-  "$API_IMAGE" "$API_UID" "$API_GID" "$WORK_YAML" > .env
-docker compose config --quiet
+printf 'ISH_IMAGE_SHA256=%s\nAPI_UID=%s\nAPI_GID=%s\nWORK_YAML=%s\n' \
+  "$ISH_IMAGE_SHA256" "$API_UID" "$API_GID" "$WORK_YAML" > .env
+docker compose config --quiet &&
+docker compose pull api
 ```
 
 If an existing registry lives in a named volume, replace the entire `./registry`
@@ -277,19 +266,21 @@ run_ish_api_container() {
 For a first installation only, run the following in a private terminal.
 
 ```sh
-run_ish_api_container --rm "$API_IMAGE" ish accounts bootstrap \
+run_ish_api_container --rm "$ISH_IMAGE" ish accounts bootstrap \
   --registry /var/lib/ish/accounts/registry.sqlite \
   --owner alice --display-name Work --config /config/work/settings.yaml
-run_ish_api_container --rm "$API_IMAGE" ish accounts issue-token \
+run_ish_api_container --rm "$ISH_IMAGE" ish accounts issue-token \
   --registry /var/lib/ish/accounts/registry.sqlite --owner alice
 ```
 
 Keep a stopped previous container under a different name for rollback.
-Start the new container with the API image's default command.
+Start the new container with Gunicorn.
 
 ```sh
 run_ish_api_container -d --name ish-api --restart unless-stopped \
-  --stop-timeout 60 -p 127.0.0.1:8000:8000 "$API_IMAGE"
+  --stop-timeout 60 -p 127.0.0.1:8000:8000 "$ISH_IMAGE" \
+  gunicorn --bind 0.0.0.0:8000 --workers 1 --timeout 60 \
+  --graceful-timeout 45 'ish.account_api:create_app()'
 docker logs --tail 50 ish-api
 ```
 
@@ -323,9 +314,9 @@ HTTPS URL must resolve from the client container.
 
 ```sh
 export ISH_ACCOUNT_API_URL=https://ish.example.com
-docker run --rm -e ISH_ACCOUNT_API_URL -e ISH_ACCOUNT_TOKEN "$API_IMAGE" ish accounts list
+docker run --rm -e ISH_ACCOUNT_API_URL -e ISH_ACCOUNT_TOKEN "$ISH_IMAGE" ish accounts list
 ACCOUNT_ID=replace-with-returned-id
-docker run --rm -e ISH_ACCOUNT_API_URL -e ISH_ACCOUNT_TOKEN "$API_IMAGE" \
+docker run --rm -e ISH_ACCOUNT_API_URL -e ISH_ACCOUNT_TOKEN "$ISH_IMAGE" \
   ish accounts show "$ACCOUNT_ID"
 ```
 

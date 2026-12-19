@@ -18,15 +18,14 @@ as an operator with Docker access who can read the entire old mount.
 Confirm the image, command and mount first. Save your original run command
 and record any custom network, logging, metrics or restart settings.
 
-From the repo root, replace `ish-live` with the old container name. Keep
-the new private directory outside the repository and the old mount.
-Use a unique directory name per mailbox.
+Copy the contents of `docs/sorter-upgrade/` from the source archive into a
+private directory on the Docker host. Keep it outside the old mount and
+use a unique directory per mailbox. Replace `ish-live` with the old
+container name.
 
 ```bash
 docker inspect ish-live --format '{{.Config.Image}} {{.Image}}'
-mkdir -m 700 "$HOME/ish-upgrade" &&
-  cp docs/sorter-upgrade/* "$HOME/ish-upgrade/" &&
-  cd "$HOME/ish-upgrade"
+cd "$HOME/ish-upgrade"
 ```
 
 Let active moves finish and pause any other writers or automatic updates.

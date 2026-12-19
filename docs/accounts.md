@@ -120,7 +120,8 @@ Never submit an uncertain move under a new ID.
 
 ## Operator setup
 
-For Docker, follow the [migration guide](migration.md). For local development,
+For Docker, [select a published image with Gunicorn](docker.md#select-and-promote-one-image)
+and follow the [migration guide](migration.md). For local development,
 install ish, use a private directory and register an existing
 [settings file](configuration.md#create-the-settings-file). Run the following
 as the API service user in a private terminal.
