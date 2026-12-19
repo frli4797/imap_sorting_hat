@@ -9,20 +9,56 @@
 | Upgrade an existing standalone container | [Three-step upgrade](sorter-upgrade/README.md) |
 | Add the API and web UI, or reuse existing volumes | [Docker migration guide](migration.md) and [Compose example](compose.accounts.example.yaml) |
 
+## Select and promote one image
+
+The sorter, simulation services and API can use the same published
+multi-platform image. The image defaults to the sorter. The API Compose
+example explicitly runs Gunicorn. See the [API compatibility requirements](migration.md#2-check-image-compatibility)
+before choosing a release.
+
+On an operator machine with Docker Buildx, set `ISH_RELEASE_TAG` to an
+already published compatible image tag. Inspect its index and check that
+it lists both `linux/amd64` and `linux/arm64`.
+
+```sh
+: "${ISH_RELEASE_TAG:?Set the published compatible release tag}"
+docker buildx imagetools inspect "frli4797/ish:$ISH_RELEASE_TAG"
+```
+
+Set `ISH_IMAGE_SHA256` to the 64 hex characters after `sha256:` on the
+top-level `Digest:` line. The multi-platform index lets each host pull the
+right platform from the same reference.
+
+```sh
+: "${ISH_IMAGE_SHA256:?Set the image index SHA-256}"
+ISH_IMAGE="frli4797/ish@sha256:$ISH_IMAGE_SHA256"
+docker buildx imagetools inspect "$ISH_IMAGE" &&
+docker pull "$ISH_IMAGE" &&
+docker run --rm --network none "$ISH_IMAGE" gunicorn --version &&
+docker run --rm --network none "$ISH_IMAGE" ish accounts --help
+```
+
+Check for `bootstrap`, `list`, `preview` and `imap`. Verify the dry-run
+sorter and API on staging with that digest. Promote the exact approved
+`ISH_IMAGE_SHA256` to production and record the previous digest for
+[rollback](migration.md#6-cut-over-or-roll-back).
+
 ## Production in Docker
 
-These commands use the published v0.2.1 sorter. For a new installation,
+These commands use the staging-approved digest. The published v0.2.1
+sorter also has a [standalone upgrade path](sorter-upgrade/README.md).
+For a new installation,
 [create a private settings file](configuration.md#create-the-settings-file)
 in `$HOME/.ish`. Leave `data_directory` empty to keep the cache and model
 under the mounted directory. Use a separate directory for each mailbox.
 
 First run one **read-only** pass. It can send message text to OpenAI and
-incur embedding charges. The image reference matches the
-[standalone upgrade](sorter-upgrade/compose.yaml).
+incur embedding charges.
 
 ```sh
-ISH_IMAGE=frli4797/ish:0.2.1@sha256:41e42fb211446c02e60f59f9116ea4c7c71920c80882fd9fb87d0440888aa8a0
-docker pull "$ISH_IMAGE"
+: "${ISH_IMAGE_SHA256:?Set the approved image index SHA-256}"
+ISH_IMAGE="frli4797/ish@sha256:$ISH_IMAGE_SHA256"
+docker pull "$ISH_IMAGE" &&
 docker run --rm \
   --mount "type=bind,src=$HOME/.ish,dst=/opt/ish/config" \
   -e ISH_CONFIG_PATH=/opt/ish/config -e ISH_METRICS_PORT= \
@@ -44,29 +80,33 @@ docker logs -f ish-live
 
 The live daemon uses its own cache and model and publishes metrics on
 host loopback. Use `docker stop -t 120 ish-live` to stop it. To add the
-account API, [prepare its Gunicorn image](migration.md#2-build-the-api-image).
-The default command in the v0.2.1 image starts the sorter.
+account API, follow the [migration guide](migration.md) with the same digest.
 
 ## Simulation with Docker Compose
 
-The [simulation stack](../compose.simulation.yaml) builds from the checkout.
-Both services use real IMAP and OpenAI with isolated local volumes. For a
-test without external services, use the [offline fixtures](development.md#offline-tests).
+The [simulation stack](../compose.simulation.yaml) pulls the selected
+published digest. Both services use real IMAP and OpenAI with isolated
+local volumes. For a test without external services, use the
+[offline fixtures](development.md#offline-tests).
 
-From the repository root, create a private copy of the
-[simulation settings](../config/settings.simulation.example.yaml).
+Copy `compose.simulation.yaml` and the
+[example settings](../config/settings.simulation.example.yaml)
+from the compatible release's source archive into a dedicated staging
+directory. Set the selected index's `ISH_IMAGE_SHA256` in the shell or the
+Compose `.env` file. From that directory, create a private settings file.
 
 ```sh
 mkdir -p -m 700 .ish-simulation
-(umask 077 && set -C && cat config/settings.simulation.example.yaml > .ish-simulation/settings.yaml)
+(umask 077 && set -C && cat settings.simulation.example.yaml > .ish-simulation/settings.yaml)
 ```
 
 Fill in the dedicated test mailbox credentials, folders, and staging OpenAI
 key. Keep `data_directory: /var/lib/ish` to use the Compose volumes. For initial
 training, put at least two messages in each of two destination folders. Leave
 unread samples in a source folder to exercise classification. The config
-file is ignored by Git and mounted read-only. You can point another checkout
-at the same staging settings using `ISH_SIMULATION_SETTINGS=/absolute/path/to/settings.yaml`.
+file is mounted read-only. Set
+`ISH_SIMULATION_SETTINGS=/absolute/path/to/settings.yaml` to use existing
+staging settings.
 When reusing settings with an absolute `data_directory`, set
 `ISH_SIMULATION_DATA_DIR` to that container path so the named volume covers it.
 If the settings omit `data_directory` or leave it empty, use
@@ -75,21 +115,48 @@ If the settings omit `data_directory` or leave it empty, use
 Run the staging service continuously.
 
 ```sh
-docker compose -f compose.simulation.yaml up --build -d simulation
+docker compose -f compose.simulation.yaml pull simulation &&
+docker compose -f compose.simulation.yaml up -d --no-build simulation
 docker compose -f compose.simulation.yaml logs -f simulation
 ```
 
-For a one-shot check of the current checkout, build and run a single read-only
-pass in the foreground.
+For a one-shot check of the selected image, run a single read-only pass in
+the foreground.
 
 ```sh
-docker compose -f compose.simulation.yaml run --build --rm -T simulation-check
+docker compose -f compose.simulation.yaml run --rm -T simulation-check
 ```
 
 The check exits after one pass and removes its container. It uses its own
 persistent cache and model volume, so it can run alongside the daemon and reuse
 embeddings on later checks. Use a distinct Compose project name with `-p` for
-concurrent worktrees or a check with fresh state. Both services use the
+concurrent stacks or a check with fresh state. Both services use the
 configured test mailbox and call OpenAI for uncached embeddings.
 
 With the standalone Compose binary, use `docker-compose` in the commands above.
+
+### Automated staging refresh
+
+For the existing `ish-staging` project, keep the current QA eligibility
+checks and run [the refresh helper](../scripts/refresh_staging.py) from a
+controller checkout containing the tested commit. The controller needs Git,
+authenticated `gh` with read access to Actions runs and artifacts, Python 3
+and batch SSH. The staging host uses Python 3, Docker and Compose.
+
+```sh
+python3 scripts/refresh_staging.py TESTED_FULL_MAIN_SHA --host STAGING_SSH_TARGET
+```
+
+The helper takes the digest from the successful main push build's
+`published-image` artifact. It transfers the Compose file from that exact
+commit, verifies the registry index and current staging mounts under the
+staging lock, and checks the latest main tip again before restarting
+`simulation`. Use `--expected-digest sha256:…` if an operator has
+already recorded the digest for promotion. Refusals leave the running
+simulation in place.
+
+Until main contains the digest-recording workflow and a successful main
+push has produced a record, keep the existing refresh instructions for
+the pre-transition checkout. After that point, the external Nuc01
+scheduler needs to call this helper in place of its local-build step.
+Use the existing project directory, dry-run settings and named volume.

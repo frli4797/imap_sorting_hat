@@ -40,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -112,7 +112,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target_ref != '' && github.event.inputs.target_ref || (github.event_name == 'push' && github.sha) || github.ref }}
 
       - name: Login to Docker Hub
         if: github.event.inputs.validate_build != 'true'
@@ -151,6 +151,7 @@ jobs:
 
       - name: Build and push (main)
         if: github.event.inputs.validate_build != 'true'
+        id: publish
         uses: docker/build-push-action@v7
         with:
           push: true
@@ -161,6 +162,40 @@ jobs:
           # Caching to speed up builds
           cache-from: type=gha,scope=ish-builder
           cache-to: type=gha,mode=max,scope=ish-builder
+
+      - name: Record the published image digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PUBLISHED_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          digest = os.environ["PUBLISHED_DIGEST"]
+          if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+              raise SystemExit("The publishing build did not return an image digest")
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]:
+              raise SystemExit("The publishing checkout did not match the main push")
+          record = {
+              "sha": os.environ["GITHUB_SHA"],
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "image": os.environ["IMAGE_NAME"],
+              "digest": digest,
+          }
+          (Path(os.environ["RUNNER_TEMP"]) / "published-image.json").write_text(json.dumps(record))
+          PY
+
+      - name: Upload the main push image record
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v6
+        with:
+          name: published-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-image.json
+          if-no-files-found: error
 
       - name: Build both platforms without publishing
         if: github.event.inputs.validate_build == 'true'
@@ -200,3 +235,16 @@ jobs:
                   sys.exit(f"Missing {'/'.join(platform)} image in the OCI export")
               print(f"Verified {'/'.join(platform)} image: {images[platform]}")
           PY
+
+      - name: Smoke-test the installed sorter and API on both platforms
+        if: github.event.inputs.validate_build == 'true'
+        run: |
+          for arch in amd64 arm64; do
+            image="ish-validation:$arch"
+            docker buildx build --platform "linux/$arch" --provenance=false --load --tag "$image" .
+            test "$(docker image inspect --format '{{json .Config.Cmd}}' "$image")" = '["python","-m","ish.app"]'
+            docker run --rm --platform "linux/$arch" --network none \
+              --mount "type=bind,src=$PWD/tests/docker_image_smoke.py,dst=/smoke.py,readonly" \
+              --mount "type=bind,src=$PWD/docs/compose.accounts.example.yaml,dst=/compose.yaml,readonly" \
+              "$image" python /smoke.py /compose.yaml
+          done

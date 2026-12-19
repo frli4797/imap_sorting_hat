@@ -1,9 +1,9 @@
 # Copy to compose.yaml in a dedicated directory alongside api.env and .env.
-# The local API image and its Gunicorn command are built in docs/migration.md.
+# Select a published digest that includes Gunicorn as described in migration.md.
 services:
   api:
-    image: ${API_IMAGE:?Set API_IMAGE in .env}
-    pull_policy: never
+    image: "frli4797/ish@sha256:${ISH_IMAGE_SHA256:?Set ISH_IMAGE_SHA256 to the approved image index SHA-256}"
+    command: ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--timeout", "60", "--graceful-timeout", "45", "ish.account_api:create_app()"]
     user: "${API_UID:?Set API_UID}:${API_GID:?Set API_GID}"
     env_file: ./api.env
     ports:

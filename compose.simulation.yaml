@@ -1,6 +1,5 @@
 x-simulation: &simulation-defaults
-  build:
-    context: .
+  image: "frli4797/ish@sha256:${ISH_IMAGE_SHA256:?Set ISH_IMAGE_SHA256 to the approved image index SHA-256}"
   environment:
     ISH_CONFIG_PATH: /etc/ish-simulation
     ISH_METRICS_PORT: ""

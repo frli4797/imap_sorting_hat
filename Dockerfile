@@ -32,5 +32,5 @@ WORKDIR /app
 # Copy installed site-packages from builder
 COPY --from=builder /usr/local /usr/local
 
-# Default command — adjust to your app’s entrypoint
+# Keep the standalone sorter as the default. API deployments explicitly run Gunicorn.
 CMD ["python", "-m", "ish.app"]
