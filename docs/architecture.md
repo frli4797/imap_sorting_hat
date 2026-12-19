@@ -183,6 +183,4 @@ arbitrary server aliases.
 
 ## Planned direction
 
-- Add user controls for retraining, re-indexing and operational visibility.
-- Explore development containers and alternative embedding providers.
-  Earlier Ollama experiments gave lower precision on multilingual mail.
+See the [feature roadmap](roadmap.md) for work in progress and future priorities.

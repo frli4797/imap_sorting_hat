@@ -5,6 +5,7 @@ This is the main repo guidance for Codex and similar coding agents.
 ## Project Summary
 
 The account API supports multiple owners and IMAP accounts. The web picker and account client share the API for configuration, previews and explicit move approvals. The registry worker simulates one imported account per invocation.
+The automatic sorter runs scheduled passes for imported accounts.
 
 The standalone `ish` sorter:
 
@@ -34,7 +35,7 @@ The standalone `ish` sorter:
   - `pytest tests/test_settings.py tests/test_metrics.py`
   - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
 - With explicit authorization to use the staging mailbox and OpenAI, set the approved image digest and run one pass with `docker compose -f compose.simulation.yaml run --rm -T simulation-check`. See [staging setup](docs/docker.md#simulation-with-docker-compose).
-- `ish` and `python -m ish` dispatch standalone, `accounts` and `worker` commands. `python -m ish.app` runs the standalone sorter.
+- `ish` and `python -m ish` dispatch standalone, `accounts`, `worker` and `automatic` commands. `python -m ish.app` runs the standalone sorter.
 
 Notes:
 
@@ -128,6 +129,7 @@ For longer-lived context, see:
 - Preserve YAML, registry and environment threshold handling across sorter and preview paths. The standalone polling interval is fixed in the runtime.
 - If you change behavior that a user will notice, update the related docs in the same change.
 - Keep business logic and stateful operations in services shared by the CLI, API and UI.
+- Keep terminal interaction in the CLI. Scope persistent data to its owner and account.
 - Preserve owner and account isolation. Test with overlapping UIDs across mailboxes.
 
 ## Safe Validation
@@ -154,20 +156,20 @@ For longer-lived context, see:
 - `ClassificationService.move_messages()` is the last step before side effects on a mailbox. Changes there need careful tests.
 - Interactive vs unattended classification changes which IMAP search criteria are used and how moved messages are flagged.
 
-## Future Direction
+## Feature planning
 
-These points are intentional product direction, not claims about current implementation.
+Use [docs/roadmap.md](docs/roadmap.md) as the single source of truth for planned features and priorities.
+Link to it from other guides. Keep current behavior in the [architecture overview](docs/architecture.md)
+and design rationale in the [decision record](docs/architecture-decisions.md).
 
-- Extend registry-backed configuration to automatic sorting.
-- Isolate persistent caches, models and schedules by account.
-- Extend the web UI with retraining, re-indexing and operational visibility.
-
-Implications for current changes:
-
-- Prefer separating core application logic from CLI-only concerns.
-- Avoid embedding terminal interaction into business logic that will later need to be called from API or UI layers.
-- Prefer service boundaries and data models that can be reused across CLI, REST, and UI entry points.
-- When changing persistence or user-scoped state, avoid assumptions that make future per-user isolation harder.
+1. Check the roadmap before planning or reviewing a feature.
+2. When priorities change, update the affected entries in the same PR.
+   Keep ideas under **Later** and agreed priorities under **Next**.
+3. When work starts, move the entry to **Now**. Link the PR when available.
+4. In the PR that completes a feature, remove its entry. Update the relevant guides.
+   For partial delivery, describe only the remaining work. Remove cancelled items.
+5. Before merge, verify that the roadmap matches the proposed changes.
+   Leave it unchanged for unrelated work.
 
 ## Architecture Feedback
 

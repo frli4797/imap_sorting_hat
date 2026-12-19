@@ -18,3 +18,4 @@
 
 - Design or architecture observations:
 - Follow-up ideas or risks:
+- Roadmap review (see `docs/roadmap.md`): updated or no change needed

@@ -8,6 +8,9 @@ First recorded 2026-12-14. Updated 2026-12-19 through
 The account API supports preview and manual approvals. Registry-backed automatic
 sorting is available for imported accounts. The standalone daemon still supports YAML.
 
+This record explains why the team chose each design.
+See the [feature roadmap](roadmap.md) for planned work and priorities.
+
 ## Keep simulation separate from live state
 
 A dry run must preserve folders and flags. The standalone sorter opens folders read-only
