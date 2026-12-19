@@ -53,6 +53,40 @@ def _message_text(parts: dict) -> str | None:
         return None
 
 
+def _search_uids(imap, first, last, deadline, *, unread, undeleted):
+    """Search one bounded UID range without fetching message content."""
+    if first > last:
+        return []
+    criteria = ["UID", f"{first}:{last}"]
+    if unread:
+        criteria.append("UNSEEN")
+    if undeleted:
+        criteria.append("UNDELETED")
+    time_remaining(deadline)
+    return sorted({uid for uid in imap.search(criteria) if first <= uid <= last}, reverse=True)
+
+
+def _automatic_source_uids(imap, folder, validity, newest, cap, deadline, state):
+    """Share the UID search and message budgets between arrivals and older mail."""
+    observed, older_ceiling = state.source_position(folder, validity, newest)
+    arrival_window = UID_WINDOW // 2 if older_ceiling else UID_WINDOW
+    arrival_first = max(observed + 1, newest - arrival_window + 1)
+    arrivals = _search_uids(imap, arrival_first, newest, deadline, unread=True, undeleted=True)
+
+    older_window = UID_WINDOW - (newest - arrival_first + 1)
+    older_first = max(1, older_ceiling - older_window + 1)
+    older = _search_uids(imap, older_first, older_ceiling, deadline, unread=True, undeleted=True)
+
+    # Reserve room for both ranges when both contain unread messages.
+    arrival_share = min(len(arrivals), (cap + 1) // 2)
+    older_sample = older[:cap - arrival_share]
+    arrival_sample = arrivals[:cap - len(older_sample)]
+    remaining_ceiling = older_sample[-1] - 1 if len(older_sample) < len(older) else older_first - 1
+    truncated = (arrival_first > observed + 1 or older_ceiling < observed or older_first > 1
+                 or len(arrival_sample) < len(arrivals) or len(older_sample) < len(older))
+    return arrival_sample + older_sample, remaining_ceiling, truncated
+
+
 def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, state=None):
     """Select read-only, read a bounded UID range, and confirm UIDVALIDITY."""
     time_remaining(deadline)
@@ -63,20 +97,15 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
             raise PreviewError("uidvalidity_unavailable")
         next_uid = uid_field(selected, b"UIDNEXT", "mailbox_read_failed")
         newest = next_uid - 1
-        highest = state.source_ceiling(folder, validity, newest) if unread and state is not None else newest
-        first = max(1, highest - UID_WINDOW + 1)
-        found = []
-        if highest >= first:
-            criteria = ["UID", f"{first}:{highest}"]
-            if unread:
-                criteria.append("UNSEEN")
-            if unread or state is not None:
-                criteria.append("UNDELETED")
-            time_remaining(deadline)
-            found = sorted(
-                {uid for uid in imap.search(criteria) if first <= uid <= highest}, reverse=True
+        if unread and state is not None:
+            uids, remaining_ceiling, truncated = _automatic_source_uids(
+                imap, folder, validity, newest, cap, deadline, state,
             )
-        uids = found[:cap]
+        else:
+            first = max(1, newest - UID_WINDOW + 1)
+            found = _search_uids(imap, first, newest, deadline, unread=unread, undeleted=unread or state is not None)
+            uids = found[:cap]
+            truncated = first > 1 or len(found) > cap
         time_remaining(deadline)
         texts = {} if state is None else {
             uid: text for uid in uids if (text := state.cached_text(folder, validity, uid)) is not None
@@ -98,9 +127,8 @@ def _read_folder(imap, folder: str, *, unread: bool, cap: int, deadline: float, 
     if state is not None:
         state.remember_texts(folder, validity, texts)
         if unread:
-            remaining_ceiling = uids[-1] - 1 if len(found) > cap else first - 1
-            state.advance_source(folder, validity, remaining_ceiling)
-    return validity, uids, texts, (highest < newest or first > 1 or len(found) > cap)
+            state.advance_source(folder, validity, newest, remaining_ceiling)
+    return validity, uids, texts, truncated
 
 
 def _embed(client, model: str, texts: list[str], deadline: float) -> list:
@@ -143,7 +171,8 @@ def _preview(imap, config: dict, deadline: float, *, state=None) -> dict:
     limited = len(source_folders) > MAX_SOURCE_FOLDERS
     for folder in source_folders[:MAX_SOURCE_FOLDERS]:
         remaining = MAX_SOURCE_MESSAGES - len(sources)
-        if not remaining:
+        # Automatic folder visits reserve room for arrivals and older mail.
+        if remaining < (2 if state is not None else 1):
             limited = True
             break
         validity, uids, texts, truncated = _read_folder(

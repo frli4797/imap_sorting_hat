@@ -69,22 +69,21 @@ class AutomaticState:
         }
         return ordered[start:] + ordered[:start]
 
-    def source_ceiling(self, folder, validity, newest):
-        """Resume a bounded UID sweep only in the same generation."""
+    def source_position(self, folder, validity, newest):
+        """Return the last observed UID and the next older range in this generation."""
         position = self.source_positions.get(folder)
-        if isinstance(position, tuple) and len(position) == 2:
-            generation, ceiling = position
-            if generation == validity and type(ceiling) is int and 1 <= ceiling <= newest:
-                return ceiling
-        return newest
+        if isinstance(position, tuple) and len(position) in (2, 3) and position[0] == validity:
+            ceiling = position[1]
+            # Older snapshots stored only the descending cursor.
+            observed = position[-1]
+            if type(ceiling) is int and type(observed) is int and 0 <= ceiling <= observed <= newest:
+                return observed, ceiling or observed
+        return newest, newest
 
-    def advance_source(self, folder, validity, remaining_ceiling):
-        """Save the next UID range or wrap to the newest messages on the next visit."""
+    def advance_source(self, folder, validity, newest, remaining_ceiling):
+        """Save the arrival watermark and the next older range."""
         self.last_source = folder
-        if remaining_ceiling > 0:
-            self.source_positions[folder] = (validity, remaining_ceiling)
-        else:
-            self.source_positions.pop(folder, None)
+        self.source_positions[folder] = (validity, remaining_ceiling, newest)
 
     def cached_text(self, folder, validity, uid):
         """Reuse only parsed text from the current UID namespace."""

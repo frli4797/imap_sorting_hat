@@ -74,9 +74,12 @@ without the YAML mount. The worker only simulates sorting. It creates no proposa
 The standalone daemon uses its own YAML, cache and model.
 [#40](https://github.com/frli4797/imap_sorting_hat/pull/40)
 
-Import and schema upgrade leave scheduled passes off. Live moves require a per-account
-opt-in and a daemon startup flag. The operator must stop other mail movers before the
-cutover.
+New imports start with scheduled passes off. The schema 6 to 7 upgrade retains
+schedules, saved intervals and valid exclusive live permissions. It revokes
+conflicting permissions.
+
+Live moves require a per-account opt-in and a daemon startup flag. Stop other mail
+movers before the cutover.
 
 The scheduler isolates schedules and data by account. It reuses the verified dispatch
 path for automatic and manual moves. Applications outside the shared registry cannot

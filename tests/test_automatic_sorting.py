@@ -222,11 +222,16 @@ def test_cache_reuses_training_then_rebuilds_for_generation_and_profile(automati
 def test_uncertain_move_is_never_resent_and_other_messages_continue(automatic_fixture):
     from ish.account_registry import AccountRegistry
     from test_move_approval import approve, preview, proposals
+    from test_sorting_preview import message
 
     fixture = automatic_fixture
     enable_live(fixture)
     mailbox = fixture.mailboxes[0]
     client = fixture.clients["alice.example.test"]
+    mailbox.folders["INBOX"] = {1: message("Invoice", [b"\\Seen"])}
+    tick(fixture, 1000, live=True)
+    mailbox.folders["INBOX"][1].flags.clear()
+    mailbox.folders["INBOX"][2] = message("Memo")
 
     def lost_reply(uids, destination):
         assert uids == [2]
@@ -234,14 +239,14 @@ def test_uncertain_move_is_never_resent_and_other_messages_continue(automatic_fi
         raise OSError("reply unavailable")
 
     client.move.side_effect = lost_reply
-    first = tick(fixture, 1000, live=True)[fixture.accounts[0].id]
+    first = tick(fixture, 1030, live=True)[fixture.accounts[0].id]
     assert first["outcomes"][0]["status"] == "outcome_unknown"
     assert first["outcomes"][1]["status"] == "not_attempted"
     assert 2 in mailbox.folders["INBOX"]
 
     fixture.registry = AccountRegistry(fixture.registry.path)
     client.move.side_effect = None
-    tick(fixture, 1030, live=True)
+    tick(fixture, 1060, live=True)
     assert mailbox.native_moves == [("INBOX", 2, "INBOX/Work/B"), ("INBOX", 1, "INBOX/Work/A")]
     with fixture.app.test_client() as http:
         proposal = preview(http, fixture)
@@ -680,3 +685,68 @@ def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_
     assert not mailbox.native_moves
     assert tick(fixture, 1090, live=True)[account]["proposed"] == 1
     assert mailbox.native_moves == [(sources[-1], 1, "INBOX/Work/A")]
+
+
+def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixture):
+    from ish.account_registry import AccountRegistry
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"] = {1_000_000: message("Seen", [b"\\Seen"])}
+    enable_live(fixture)
+    account = fixture.accounts[0].id
+    assert tick(fixture, 1000, live=True)[account]["source_coverage_truncated"]
+    assert not mailbox.native_moves
+
+    mailbox.folders["INBOX"][1_000_001] = message("Invoice", [b"\\Flagged"])
+    fixture.registry = AccountRegistry(fixture.registry.path)
+    result = tick(fixture, 1030, live=True)[account]
+    assert result["source_coverage_truncated"] and result["examined"] == 1
+    assert mailbox.native_moves == [("INBOX", 1_000_001, "INBOX/Work/A")]
+    assert mailbox.folders["INBOX/Work/A"][3].flags == {b"\\Flagged"}
+    tick(fixture, 1060, live=True)
+    assert len(mailbox.native_moves) == 1
+
+
+def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automatic_fixture, monkeypatch):
+    from ish.account_registry import AccountRegistry
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"] = {
+        2600: message("Seen", [b"\\Seen"]), 1500: message("Invoice"), 100: message("Memo"),
+    }
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.65")
+    enable_live(fixture)
+    account = fixture.accounts[0].id
+    tick(fixture, 1000, live=True)
+    assert not mailbox.native_moves
+
+    for poll, last in enumerate((2640, 2680), start=1):
+        mailbox.folders["INBOX"].update({
+            uid: message("Ambiguous") for uid in range(last - 39, last)
+        })
+        mailbox.folders["INBOX"][last] = message("Invoice")
+        fixture.registry = AccountRegistry(fixture.registry.path)
+        search_count = len(mailbox.searches)
+        result = tick(fixture, 1000 + poll * 30, live=True)[account]
+        inbox_ranges = [
+            tuple(map(int, criteria[1].split(":")))
+            for folder, criteria in mailbox.searches[search_count:] if folder == "INBOX"
+        ]
+        assert len(inbox_ranges) == 2
+        assert sum(last - first + 1 for first, last in inbox_ranges) <= 1000
+        assert result["examined"] <= 40 and result["source_coverage_truncated"]
+        assert ("INBOX", last, "INBOX/Work/A") in mailbox.native_moves
+
+    # A new generation can reuse a low UID even when the previous scan had a high watermark.
+    mailbox.generations["INBOX"] += 1
+    mailbox.folders["INBOX"] = {100: message("Invoice")}
+    tick(fixture, 1090, live=True)
+    moves = mailbox.native_moves
+    assert moves.count(("INBOX", 1500, "INBOX/Work/A")) == 1
+    assert moves.count(("INBOX", 100, "INBOX/Work/B")) == 1
+    assert moves.count(("INBOX", 100, "INBOX/Work/A")) == 1
+    assert len(moves) == 5

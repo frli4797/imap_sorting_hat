@@ -104,9 +104,13 @@ database filename across processes. Start one scheduler per registry. Use the
 one-pass worker for separate simulations. Imported accounts need no YAML mount.
 
 The daemon checks settings, folders and UIDVALIDITY on each pass. It checks up to
-12 source folders and 40 unread messages per pass. It rotates through folders and
-bounded UID ranges across passes and restarts. A new UIDVALIDITY starts a fresh scan
-of that folder. Each UID sweep returns to new mail after it reaches the oldest range.
+12 source folders and 40 unread messages per pass. The daemon rotates through source
+folders. Each visit checks a recent range for new arrivals and reserves capacity for
+older mail. A visit searches up to 1,000 UIDs across both ranges.
+
+The daemon saves progress across passes and restarts. A UIDVALIDITY change starts a
+fresh scan of that folder. During a large burst, later passes can reach messages
+outside the current sample.
 
 Check `source_coverage_truncated` in the log to see if a pass covered only part of the
 source folders or UID ranges. `limit_reached` includes training sample limits.

@@ -137,9 +137,10 @@ The registry grants one automatic live permission per canonical mailbox identity
 The settings transaction acquires or releases it. Dispatch checks the saved
 permission again before claiming a UID. Manual approvals share the mailbox lock.
 
-The scan rotates through the current source folders. It saves the last folder and
-each visited folder's next UID ceiling with the snapshot. A UIDVALIDITY change
-resets the folder's sweep. Each pass reports partial coverage.
+The scan rotates through the current source folders. Each folder visit shares the
+UID search and message budgets between arrivals and older mail. The snapshot saves
+the last folder, latest observed UID and next older UID ceiling. A UIDVALIDITY change
+resets the folder's progress. Each pass reports partial coverage.
 
 The scheduler shares prediction and dispatch with previews and approvals. It checks
 the current revision before it publishes work. Automatic proposals are internal.
