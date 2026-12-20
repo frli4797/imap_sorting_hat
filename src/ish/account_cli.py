@@ -237,6 +237,8 @@ def main(argv: list[str]) -> int:
     training.add_argument("--source-host", required=True)
     training.add_argument("--source-username", required=True)
     training.add_argument("--destination", action="append", required=True, help="Exact historical destination; repeat per folder")
+    training.add_argument("--source-provider", choices=("openai",),
+                          help="Assert independently verified historical provider for all structured vectors")
     training.add_argument("--embedding-profile", help="Structured profile to check for immediate reuse")
     training.add_argument("--dry-run", action="store_true", help="Reconcile the import without writing files")
 
@@ -286,7 +288,7 @@ def main(argv: list[str]) -> int:
                 result = import_cache(
                     registry, args.owner, args.account, args.source[0], host=args.source_host,
                     username=args.source_username, destinations=args.destination,
-                    profile=args.embedding_profile, dry_run=args.dry_run,
+                    profile=args.embedding_profile, source_provider=args.source_provider, dry_run=args.dry_run,
                 )
             except TrainingConflict as exc:
                 print(str(exc), file=sys.stderr)

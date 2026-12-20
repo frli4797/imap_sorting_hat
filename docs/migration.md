@@ -710,8 +710,10 @@ docker run --rm --network none --user "$SERVICE_UID:$SERVICE_GID" \
 4. Repeat the import after restart to verify that the records show as reused.
 
 An interrupted import can be retried with the same backup and options.
-The command commits the library in one transaction. A different snapshot or
-destination list for the same library returns exit code 3.
+The command commits the library in one transaction.
+On a repeat, it checks the retained content, folder evidence and embeddings.
+It also checks that the label records exist and keeps later label corrections.
+A mismatch returns exit code 3. Preserve the affected registry for recovery.
 
 ### Read the verification report
 
@@ -720,6 +722,7 @@ destination list for the same library returns exit code 3.
 | `records` | Each record type has source, imported, reused and unresolved counts. Imported plus reused must equal source. Dry-run imported counts are planned writes. |
 | `preserved_examples` | Count of distinct messages with historical folder evidence. Unmapped content is also retained. |
 | `labeled_examples` | Count of source messages with one unambiguous historical destination. Cross-folder evidence needs review. |
+| `decodable_embeddings` | Count of vectors that pass the format and dimension checks for a known structured profile. This count can include unverified providers. |
 | `immediately_usable_examples` | Count with an eligible label and a usable vector for the requested profile. The automatic sorter does not consume this library yet. |
 
 Every historical folder observation is unresolved for live use because the
@@ -727,10 +730,20 @@ source lacks UIDVALIDITY. Identical content does not prove that a message moved.
 
 v0.1.1 vectors have no provider or model metadata. The report counts them as
 unresolved. Their original bytes remain in the library. Current settings cannot
-establish compatibility. For a newer cache, select an exact known profile such
-as `--embedding-profile structured-message-v1:text-embedding-ada-002`.
-The importer checks the encoding and vector length. It preserves unsupported
-vectors for review. Without a selected profile, the usable count is zero.
+establish compatibility.
+
+Newer cache profiles record the input format and model name.
+They do not record which service produced the vectors.
+Use `--source-provider openai` only if historical records verify that OpenAI
+produced all structured vectors in the snapshot.
+Leave the provider unverified if the cache used another endpoint or if its history is unclear.
+Use the same provider assertion and destination list on a repeat.
+
+Select an exact profile to report usable examples.
+For example, use `--embedding-profile structured-message-v1:text-embedding-ada-002`.
+The importer checks the encoding and vector length.
+It preserves unsupported vectors for review.
+Without a selected profile and verified provider, the usable count is zero.
 
 ### Roll back the training import
 

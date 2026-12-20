@@ -26,6 +26,7 @@ _SCHEMA = (
         binding TEXT NOT NULL,
         source_digest TEXT NOT NULL,
         source_format TEXT NOT NULL,
+        source_provider TEXT CHECK (source_provider = 'openai'),
         destinations TEXT NOT NULL,
         imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (account_id, owner_id, binding)
@@ -151,9 +152,31 @@ def _count(source, *, reused, unresolved):
                 reused=source if reused else 0, unresolved=unresolved)
 
 
-def _rows(source, destination, library_id, source_format, destinations, reused, profile):
-    """Validate/stream source records and optionally write the new library."""
+def _retained_rows(db, library_id):
+    """Read immutable library data in the same order as the source snapshot."""
+    queries = {
+        "content": """SELECT msg_hash, from_addr, to_addr, subject, body FROM training_content
+                      WHERE library_id = ? ORDER BY msg_hash""",
+        "observations": """SELECT folder, uid, msg_hash, uidvalidity, evidence FROM training_observations
+                           WHERE library_id = ? ORDER BY folder, uid""",
+        "labels": "SELECT msg_hash FROM training_labels WHERE library_id = ? ORDER BY msg_hash",
+        "embeddings": """SELECT msg_hash, profile, data, input_format, model, provider,
+                                source_created_at, source_updated_at, vector
+                         FROM training_embeddings WHERE library_id = ? ORDER BY msg_hash, profile""",
+    }
+    return {name: db.execute(query, (library_id,)) for name, query in queries.items()}
+
+
+def _match(retained, table, row):
+    """Refuse reuse if a retained row is missing, extra or different."""
+    if retained and next(retained[table], None) != row:
+        raise TrainingConflict("The retained records differ from the source snapshot.")
+
+
+def _rows(source, destination, library_id, source_format, destinations, retained, profile, source_provider):
+    """Validate and reconcile source rows, or write a new library."""
     digest = hashlib.sha256(source_format.encode("ascii"))
+    reused = bool(retained)
 
     def fingerprint(row):
         # Encode types and row boundaries. Hash opaque blobs without hex expansion.
@@ -163,7 +186,7 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
         ).encode("ascii") + b"\n")
 
     messages = {}
-    counts = dict(observations=0, embeddings=0, unresolved_embeddings=0)
+    counts = dict(observations=0, embeddings=0, decodable=0, unresolved_embeddings=0)
     for row in source.execute("SELECT msg_hash, from_addr, to_addr, subject, body FROM messages_content ORDER BY msg_hash"):
         key, *fields = row
         if (type(key) is not str or key in messages
@@ -171,6 +194,7 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
                 or Message(None, *fields).hash() != key):
             raise ValueError("The cache has invalid or conflicting message content.")
         fingerprint(row)
+        _match(retained, "content", row)
         messages[key] = set()
         if destination is not None:
             destination.execute("INSERT INTO training_content VALUES (?, ?, ?, ?, ?, ?)", (library_id, *row))
@@ -186,6 +210,7 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
         fingerprint((folder, uid, key))
         messages[key].add(folder)
         counts["observations"] += 1
+        _match(retained, "observations", (folder, uid, key, None, "historical"))
         if destination is not None:
             destination.execute(
                 "INSERT INTO training_observations VALUES (?, ?, ?, ?, NULL, 'historical')",
@@ -207,6 +232,7 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
                 folder, state = candidate, "imported"
                 eligible.add(key)
         mapped += bool(folders)
+        _match(retained, "labels", (key,))
         if destination is not None:
             destination.execute(
                 """INSERT INTO training_labels (library_id, msg_hash, folder, state, provenance)
@@ -227,21 +253,28 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
         previous = key, saved_profile
         dimension = vector_dimension(saved_profile)
         vector = inspect_vector(data, dimension)
+        if dimension:
+            input_format, model = saved_profile.split(":", 1)
+            provider = source_provider
+        else:
+            input_format = "body-only-8192" if saved_profile in ("", LEGACY_EMBEDDING_PROFILE) else "unknown"
+            model = provider = None
+        compatible = vector is not None and provider == "openai"
         counts["embeddings"] += 1
-        counts["unresolved_embeddings"] += vector is None
-        usable += vector is not None and saved_profile == profile and key in eligible
+        counts["decodable"] += vector is not None
+        counts["unresolved_embeddings"] += not compatible
+        usable += compatible and saved_profile == profile and key in eligible
         fingerprint(row)
+        retained_row = (key, saved_profile, data, input_format, model, provider, created, updated, vector)
+        _match(retained, "embeddings", retained_row)
         if destination is not None:
-            if dimension:
-                input_format, model = saved_profile.split(":", 1)
-                provider = "openai"
-            else:
-                input_format = "body-only-8192" if saved_profile in ("", LEGACY_EMBEDDING_PROFILE) else "unknown"
-                model = provider = None
             destination.execute(
                 "INSERT INTO training_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (library_id, key, saved_profile, data, input_format, model, provider, created, updated, vector),
+                (library_id, *retained_row),
             )
+
+    if any(next(rows, None) is not None for rows in retained.values()):
+        raise TrainingConflict("The retained records differ from the source snapshot.")
 
     return digest.hexdigest(), {
         "records": {
@@ -252,11 +285,13 @@ def _rows(source, destination, library_id, source_format, destinations, reused, 
         },
         "preserved_examples": mapped,
         "labeled_examples": len(eligible),
+        "decodable_embeddings": counts["decodable"],
         "immediately_usable_examples": usable,
     }
 
 
-def import_cache(registry, owner, account, source, *, host, username, destinations, profile, dry_run=False):
+def import_cache(registry, owner, account, source, *, host, username, destinations, profile,
+                 source_provider=None, dry_run=False):
     """Bind one verified offline snapshot to one owner, account and mailbox."""
     binding = mailbox_binding({"host": normalize_host(host), "username": username})
     destinations = sorted(set(destinations))
@@ -264,6 +299,8 @@ def import_cache(registry, owner, account, source, *, host, username, destinatio
         raise ValueError("Supply exact historical destination folder names.")
     if profile is not None and vector_dimension(profile) is None:
         raise ValueError("Select a supported structured embedding profile.")
+    if source_provider not in (None, "openai"):
+        raise ValueError("Use a supported source provider or leave the provider unverified.")
 
     with registry._connect(read_only=dry_run) as db:
         db.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
@@ -272,33 +309,38 @@ def import_cache(registry, owner, account, source, *, host, username, destinatio
         installed = _library_exists(db)
         scope = account, owner, binding
         existing = db.execute(
-            """SELECT id, source_digest, destinations FROM training_libraries
+            """SELECT id, source_digest, destinations, source_provider FROM training_libraries
                WHERE account_id = ? AND owner_id = ? AND binding = ?""", scope,
         ).fetchone() if installed else None
         destination = None if dry_run or existing else db
-        library_id = str(uuid4())
+        library_id = existing[0] if existing else str(uuid4())
         selected = json.dumps(destinations)
+        if existing and existing[2:] != (selected, source_provider):
+            raise TrainingConflict("A different label selection or source provider is already bound to this library.")
+        retained = _retained_rows(db, library_id) if existing else {}
         with _cache_snapshot(source, registry.path) as cache:
             source_format = _cache_format(cache)
+            if source_format == "v0.1.1-layout" and source_provider is not None:
+                raise ValueError("A provider assertion cannot establish compatibility for unprofiled caches.")
             if destination is not None:
                 if not installed:
                     for statement in _SCHEMA:
                         db.execute(statement)
                 db.execute(
                     """INSERT INTO training_libraries (id, account_id, owner_id, binding,
-                       source_digest, source_format, destinations) VALUES (?, ?, ?, ?, '', ?, ?)""",
-                    (library_id, *scope, source_format, selected),
+                       source_digest, source_format, source_provider, destinations) VALUES (?, ?, ?, ?, '', ?, ?, ?)""",
+                    (library_id, *scope, source_format, source_provider, selected),
                 )
             digest, report = _rows(cache, destination, library_id, source_format,
-                                   set(destinations), existing is not None, profile)
-        if existing and existing[1:] != (digest, selected):
-            raise TrainingConflict("A different snapshot or label selection is already bound to this library.")
+                                   set(destinations), retained, profile, source_provider)
+        if existing and existing[1] != digest:
+            raise TrainingConflict("A different snapshot is already bound to this library.")
         if existing:
             report["immediately_usable_examples"] = db.execute(
                 """SELECT COUNT(*) FROM training_labels l JOIN training_embeddings e
                    ON e.library_id = l.library_id AND e.msg_hash = l.msg_hash
                    WHERE l.library_id = ? AND l.state = 'imported'
-                   AND e.profile = ? AND e.vector IS NOT NULL""", (existing[0], profile),
+                   AND e.profile = ? AND e.provider = 'openai' AND e.vector IS NOT NULL""", (existing[0], profile),
             ).fetchone()[0]
         if destination is not None:
             db.execute("UPDATE training_libraries SET source_digest = ? WHERE id = ?", (digest, library_id))
@@ -325,7 +367,7 @@ def retained_examples(registry, owner, account, profile=None):
                JOIN training_content c ON c.library_id = b.id
                JOIN training_labels l ON l.library_id = c.library_id AND l.msg_hash = c.msg_hash
                LEFT JOIN training_embeddings e ON e.library_id = c.library_id AND e.msg_hash = c.msg_hash
-                   AND e.profile = ? AND l.state = 'imported'
+                   AND e.profile = ? AND e.provider = 'openai' AND l.state = 'imported'
                WHERE b.account_id = ? AND b.owner_id = ? AND b.binding = ?
                ORDER BY c.msg_hash""", (profile, account, owner, binding),
         ):

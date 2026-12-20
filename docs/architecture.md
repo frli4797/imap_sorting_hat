@@ -97,8 +97,9 @@ It stores content, folder observations, labels and embeddings separately.
 Legacy observations lack UIDVALIDITY. They provide evidence for training labels.
 They cannot authorize a move.
 
-The library keeps original vector bytes, source profile and available timestamps.
-It keeps unprofiled vectors even when there is no compatible model.
+The library keeps original vector bytes, source profiles and available timestamps.
+A profile names the model and input format. The operator must verify the historical provider.
+The library keeps vectors with unknown provenance for later review.
 The sorter continues to sample IMAP within the limits below.
 
 

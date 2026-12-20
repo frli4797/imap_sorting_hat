@@ -159,7 +159,8 @@ def test_profiled_cache_preserves_copies_and_selects_only_compatible_vectors(tmp
     cache.close()
 
     original = source.read_bytes()
-    assert command(registry, account, source, "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
+    assert command(registry, account, source, "--source-provider", "openai",
+                   "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["immediately_usable_examples"] == 2
     assert report["preserved_examples"] == 6
@@ -181,7 +182,8 @@ def test_profiled_cache_preserves_copies_and_selects_only_compatible_vectors(tmp
     assert source.read_bytes() == original
     with registry._connect() as db:
         db.execute("UPDATE training_labels SET state = 'ambiguous', folder = NULL WHERE msg_hash = ?", (uids[1],))
-    assert command(registry, account, source, "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
+    assert command(registry, account, source, "--source-provider", "openai",
+                   "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
     assert json.loads(capsys.readouterr().out)["immediately_usable_examples"] == 1
 
 
@@ -272,3 +274,49 @@ def test_shelf_wrong_schema_and_empty_cache_do_not_start_empty(tmp_path, capsys)
     assert command(registry, account, registry.path) == 1
     assert command(registry, account, empty) == 1
     assert registry.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", [
+    "DELETE FROM training_embeddings WHERE msg_hash = (SELECT MIN(msg_hash) FROM training_embeddings)",
+    "DELETE FROM training_observations WHERE uid = 1",
+    "UPDATE training_embeddings SET data = zeroblob(length(data))",
+    "UPDATE training_content SET subject = 'changed'",
+])
+def test_repeat_and_dry_run_verify_retained_records(tmp_path, capsys, damage):
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    account = register(registry, tmp_path, "owner", "primary")
+    source = tmp_path / "backup.sqlite"
+    legacy_cache(source)
+    assert command(registry, account, source) == 0
+    capsys.readouterr()
+    with registry._connect() as db:
+        db.execute(damage)
+    before = registry.path.read_bytes()
+    for options in (("--dry-run",), ()):
+        assert command(registry, account, source, *options) == 3
+        output = capsys.readouterr()
+        assert "retained records" in output.err
+        assert not output.out
+    assert registry.path.read_bytes() == before
+
+
+def test_matching_profile_does_not_establish_provider(tmp_path, capsys):
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    account = register(registry, tmp_path, "owner", "primary")
+    source = tmp_path / "alternate-endpoint.sqlite"
+    # The cache contains no endpoint field. A different endpoint can store
+    # the exact same profile string and vector dimensions.
+    cache = SQLiteCache(str(source))
+    key = cache.store_message(DESTINATIONS[0], 1, Message(1, "", "", "", "synthetic"))
+    cache.store_embedding(key, [0.125] * 1536, EMBEDDING_INPUT_PROFILE)
+    cache.close()
+
+    assert command(registry, account, source, "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decodable_embeddings"] == 1
+    assert report["immediately_usable_examples"] == 0
+    assert report["records"]["embeddings"]["unresolved"] == 1
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT provider FROM training_embeddings").fetchone() == (None,)
+    example, = retained_examples(registry, "owner", account, EMBEDDING_INPUT_PROFILE)
+    assert example.vector is None

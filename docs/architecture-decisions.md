@@ -44,6 +44,9 @@ embedded only message bodies. Its [SQLite schema](https://github.com/frli4797/im
 recorded neither the model nor the provider. Preserve these vectors separately
 from embeddings that include headers. Verify compatibility before reuse.
 Current settings alone cannot prove which model created an old vector.
+A profiled cache also omits provider identity. A matching model name and
+vector length can come from different endpoints. Require separate provenance
+for reuse.
 
 The [offline importer](migration.md#preserve-training-history-from-v011) records a
 single snapshot for each owner, account and mailbox binding. It keeps every
