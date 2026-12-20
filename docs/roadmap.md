@@ -8,9 +8,6 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 Work in progress.
 
-- **Separate the frontend source from Python services.** Move browser files to
-  `web/`. Keep the responsive inbox, the shared account API and one Docker image.
-
 ## Next
 
 Planned work, in priority order.

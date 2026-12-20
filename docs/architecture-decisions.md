@@ -2,8 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-19 through
-[#40](https://github.com/frli4797/imap_sorting_hat/pull/40).
+First recorded 2026-12-14. Updated 2026-12-19.
 
 The account API supports preview and manual approvals. Registry-backed automatic
 sorting is available for imported accounts. The standalone daemon still supports YAML.
@@ -48,6 +47,33 @@ The API binds managed passwords to the account, host and login. Clients can set 
 password but cannot retrieve it. Revision checks protect saves and login tests. A
 settings change invalidates earlier proposals and preserves operation history.
 [#34](https://github.com/frli4797/imap_sorting_hat/pull/34)
+
+## Separate frontend source and keep one deployment
+
+The original picker script handled requests, account selection, rendering and
+move approval together. This made it hard to change one view without affecting
+the others.
+
+**Decision.** Keep one repository and one published Docker image. Use the same
+origin for the browser and the API. This preserves session handling and lets
+operators upgrade the UI and API together.
+
+The browser and account CLI use the same [account API](api.md) at `/v1/accounts`.
+The browser uses `/session` for sign-in and sign-out. The UI manages presentation,
+selection and confirmation. Python services enforce ownership, classify messages
+and check each move before dispatch. The browser never accesses IMAP, embedding
+providers or stored mailbox credentials directly.
+
+**Implementation.** The [browser source](../web/) uses native JavaScript modules
+for HTTP requests, views and message review controls. Styles live in a CSS file.
+The picker keeps the responsive review layout introduced in
+[#49](https://github.com/frli4797/imap_sorting_hat/pull/49).
+
+Setuptools packages `web/` under `ish/account_web/` in the wheel. Docker installs
+the same package layout. Flask uses `web/` in a source checkout and
+`ish/account_web/` in a wheel or image install. The picker is at `/` and serves
+its files under `/assets`. The same Compose commands start the API and worker.
+See [offline validation](development.md#check-the-picker-assets).
 
 ## Separate prediction from permission to move
 
