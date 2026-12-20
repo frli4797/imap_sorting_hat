@@ -47,6 +47,7 @@ Check the proposed moves. Back up your mailbox before you enable automatic sorti
 - [HTTP API](docs/api.md)
 - [Architecture](docs/architecture.md) and
   [design decisions](docs/architecture-decisions.md)
+- [Feature roadmap](docs/roadmap.md)
 - [Development and offline tests](docs/development.md#offline-tests)
 
 Based on
