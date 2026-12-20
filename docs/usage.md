@@ -81,6 +81,71 @@ uses `BODY.PEEK`. It trains a model in memory within the
 The worker returns its decisions as JSON. It creates no proposals, dispatch claims,
 cache files or model files.
 
+## Index an imported account
+
+Use indexing to keep training examples from read and unread mail, even when the inbox is empty.
+
+**Caution** Indexing reads real mail and stores decoded message content in the private registry.
+It leaves mailbox folders and flags intact. The default run makes no embedding provider calls.
+
+1. [Import the account settings](migration.md#import-settings-into-the-account-registry).
+2. Run as the registry owner with the API's operator key and IMAP host policy.
+3. Replace `OWNER_ID` and `ACCOUNT_ID` with the IDs from the import.
+4. Run one indexing pass.
+
+```sh
+ish index --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once
+```
+
+Use `poll` in place of `once` to repeat the pass. Run one polling process for each account.
+The default interval is 30 seconds. The command uses the account's saved poll interval when set.
+It runs independently of automatic sorting. The sorting dry-run setting does not control index writes.
+For containers, see [Index a registry account in Docker](docker.md#index-a-registry-account-in-docker).
+
+Each pass lists folders again. It checks up to 12 configured sources and destination leaves.
+It skips ignored folders. The next pass resumes the saved UID scan.
+Repeated passes check older UID ranges and observe mail that has left the mailbox.
+
+Check the JSON result for `indexed` and `embeddings.pending`. A `complete` pass can have more history to scan.
+Without an active embedding profile, the index keeps content pending. Relabeling reuses existing content.
+The index records messages larger than 4 MiB as `oversized_pending`. Indexing continues around those messages.
+If the pass reports a read or identity error, check the account and rerun the pass.
+
+When the embedding recovery service is available, select a profile before you authorize provider calls.
+
+**Caution** Provider calls can send decoded mail to OpenAI and incur charges.
+With `poll`, the provider limit applies to each pass.
+
+1. Save the provider key in an operator-owned file with mode `0600`.
+2. Add `--allow-provider --embedding-key-file PATH --embedding-limit COUNT` after `once` or `poll`.
+3. Set `COUNT` to an integer from 1 to 16.
+
+If the pass reports `embedding_credential_rejected`, check the key file and its permissions.
+The registry encryption key and provider key must differ. The pass leaves rejected requests pending.
+
+### Confirm a manual filing or correction
+
+Confirm a change only when you can identify the exact two copies and verify that a person moved the mail.
+Equal content or a missing UID alone can also result from copying and deletion.
+The index keeps those cases ambiguous until you confirm the change.
+
+1. Run `observations` in place of `once`.
+2. Find the previous and replacement observation IDs.
+3. Wait until `absent_checks` reaches `2` for the previous copy.
+4. Check that the replacement has `0` absence checks in an eligible destination.
+5. Record the correction.
+
+```sh
+ish index --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID \
+  confirm --previous PREVIOUS_ID --replacement REPLACEMENT_ID
+```
+
+Confirmation checks both exact UIDs with a fresh read-only IMAP connection.
+If the previous UID exists or the replacement UID is absent, confirmation leaves both labels intact.
+A successful confirmation retires the previous label and keeps an audit record.
+The new label appears in `observations` as `manual_correction`. Exact ISH move receipts appear as `ish_move`.
+The index does not claim that a legacy observation without UIDVALIDITY identifies a live copy.
+
 ## Run registry automatic sorting
 
 Use this daemon to poll [imported accounts](migration.md#import-settings-into-the-account-registry).

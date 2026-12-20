@@ -1,0 +1,110 @@
+"""Run explicit index passes and record operator-confirmed corrections."""
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+from threading import Event
+import time
+
+from .account_configuration import AccountConfigurationService, ConfigurationError
+from .account_indexing import EMBEDDINGS_PER_PASS, PASS_SECONDS, index_account, recovery_adapter
+from .account_registry import AccountRegistry
+from .index_library import confirm_correction, indexed_examples
+from .preview_runner import PreviewError, run_bounded
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
+    """Run isolated passes on the account cadence without involving the sorter."""
+    while not stopped.is_set():
+        started = time.monotonic()
+        try:
+            result = run_bounded(
+                "ish.index_cli", [str(registry.path), owner, account, str(key_file) if key_file else None, limit],
+                timeout=PASS_SECONDS + 5,
+            )
+        except PreviewError as exc:
+            result = {"status": exc.code}
+        if once:
+            print(json.dumps(result))
+            return 0 if result["status"] == "complete" else 1
+        LOGGER.info("Account %s %s", account, json.dumps(result))
+        snapshot = AccountConfigurationService(registry).resolve(owner, account, require_imported=True)
+        interval = snapshot.automation["poll_interval_seconds"]
+        stopped.wait(max(0, interval - (time.monotonic() - started)))
+    return 0
+
+
+def main(argv):
+    """Expose persistent indexing, observation inspection and label confirmation."""
+    parser = argparse.ArgumentParser(prog="ish index")
+    parser.add_argument("--registry", type=Path, default=os.environ.get("ISH_ACCOUNT_REGISTRY"),
+                        required=not os.environ.get("ISH_ACCOUNT_REGISTRY"))
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--account", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command, help_text in (("once", "Run one bounded read-only pass"),
+                               ("poll", "Repeat read-only passes on the account cadence")):
+        work = commands.add_parser(command, help=help_text)
+        work.add_argument("--allow-provider", action="store_true", help="Allow the selected embedding provider")
+        work.add_argument("--embedding-key-file", type=Path, help="Private file containing the provider key")
+        work.add_argument("--embedding-limit", type=int, help="Maximum provider attempts per pass")
+    commands.add_parser("observations", help="List copy IDs and label states")
+    confirm = commands.add_parser("confirm", help="Record a verified manual move as a label correction")
+    confirm.add_argument("--previous", type=int, required=True, help="Observation ID in the former folder")
+    confirm.add_argument("--replacement", type=int, required=True, help="Observation ID in the new folder")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    registry = AccountRegistry(args.registry)
+    try:
+        if args.command in ("once", "poll"):
+            key_file = args.embedding_key_file
+            limit = args.embedding_limit
+            if args.allow_provider:
+                if key_file is None or limit is None or not 1 <= limit <= EMBEDDINGS_PER_PASS:
+                    parser.error(f"--allow-provider requires a key file and a limit from 1 to {EMBEDDINGS_PER_PASS}")
+            elif key_file is not None or limit is not None:
+                parser.error("Embedding provider options require --allow-provider")
+            stopped = Event()
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(signum, lambda *_: stopped.set())
+            return _poll(registry, args.owner, args.account, stopped, once=args.command == "once",
+                         key_file=key_file, limit=limit or 0)
+        if args.command == "observations":
+            for copy in indexed_examples(registry, args.owner, args.account):
+                print(json.dumps({"id": copy.observation_id, "folder": copy.folder, "uidvalidity": copy.uidvalidity,
+                                  "uid": copy.uid, "absent_checks": copy.absent_checks,
+                                  "state": copy.state, "label": copy.label}))
+        else:
+            confirm_correction(registry, args.owner, args.account, args.previous, args.replacement, time.time())
+    except (ConfigurationError, PreviewError) as exc:
+        LOGGER.error("%s", exc.code)
+        return 1
+    except (OSError, sqlite3.Error, ValueError):
+        LOGGER.error("Could not access the account index.")
+        return 1
+    return 0
+
+
+def _worker():
+    """Report only sanitized results from an isolated indexing pass."""
+    logging.disable(logging.CRITICAL)
+    path, owner, account, key_file, limit = json.load(sys.stdin)
+    try:
+        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
+        result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embedding=ensure)
+    except PreviewError as exc:
+        result = {"status": exc.code}
+    except Exception:
+        result = {"status": "index_pass_failed"}
+    print(json.dumps({"result": result}, allow_nan=False))
+
+
+if __name__ == "__main__":
+    _worker()
