@@ -20,16 +20,12 @@ Before production use, complete these checks with offline fixtures.
 The registry sorter currently uses the [preview sample limits](architecture.md#training-data-today).
 With nine destinations, it selects at most 63 examples.
 
-1. **Restore independent training.** Train and evaluate the random forest on a schedule,
-   even with an empty inbox. Remove preview limits from automatic training.
-2. **Use the trained model.** Score new mail with the latest compatible account model.
-   Keep the 30-second default and existing move safeguards.
+**Use the trained model.** Score new mail with the latest compatible account model.
+Keep the 30-second default and existing move safeguards.
+See [Independent account training](architecture.md#independent-account-training) for the published model.
 
 ### Verify recovery with offline fixtures
 
-- Train from at least 16,000 eligible examples across nine folders before the evaluation split.
-  Report how many examples reach model fitting.
-- Check that the next training run uses corrected labels and retains unrelated examples.
 - Compare both sorters on the same held-out messages. Check results by folder.
 - Verify that the automatic sorter loads the trained model after a restart.
 - Test account isolation, retries and rollback. Verify that dry runs preserve folders and flags.

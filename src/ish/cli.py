@@ -26,6 +26,11 @@ def main() -> None:
 
         raise SystemExit(index_main(args[1:]))
 
+    if args[:1] == ["train"]:
+        from .training_cli import main as training_main
+
+        raise SystemExit(training_main(args[1:]))
+
     from .app import sort_cli
 
     sort_cli(args)

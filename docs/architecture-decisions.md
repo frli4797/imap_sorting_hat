@@ -96,9 +96,10 @@ Train the random forest on a schedule and on request, even with no unread mail.
 Make the retained, eligible examples available before the training and evaluation split.
 Keep preview limits independent of training capacity.
 
-Check for new mail every 30 seconds by default. Score eligible messages on discovery
-with the latest compatible model. Require a score above the configured threshold
-and the minimum gap over the second choice.
+Independent training publishes the model and its evaluation together in the registry.
+The current automatic sorter checks for new mail every 30 seconds by default.
+Connecting it to the latest compatible account model is [planned](roadmap.md).
+Keep the configured score threshold and minimum gap over the second choice.
 
 When live sorting is enabled, move each qualifying message as soon as it passes all safety checks.
 

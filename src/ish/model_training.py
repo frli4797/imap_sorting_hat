@@ -20,11 +20,16 @@ def split_training_data(
     return X_train, X_test, y_train, y_test
 
 
+def balanced_forest() -> RandomForestClassifier:
+    """Create the deterministic forest shared by the training workflows."""
+    return RandomForestClassifier(n_estimators=100, random_state=0, class_weight="balanced")
+
+
 def fit_classifier(
     X_train: np.ndarray, y_train: np.ndarray
 ) -> RandomForestClassifier | CalibratedClassifierCV:
     """Fit the balanced forest and calibrate when each class can support it."""
-    forest = RandomForestClassifier(n_estimators=100, random_state=0, class_weight="balanced")
+    forest = balanced_forest()
     calibration_folds = min(3, min(Counter(y_train).values()))
     classifier = CalibratedClassifierCV(forest, cv=calibration_folds) if calibration_folds >= 2 else forest
     classifier.fit(X_train, y_train)

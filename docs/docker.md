@@ -8,6 +8,7 @@
 | Try a staging mailbox | [Simulation with Docker Compose](#simulation-with-docker-compose) |
 | Simulate an imported registry account | [Registry import](migration.md#import-settings-into-the-account-registry) · [Account worker](usage.md#run-an-account-worker) |
 | Upgrade an existing standalone container | [Three-step upgrade](sorter-upgrade/README.md) |
+| Train a registry account offline | [Run the offline training container](#train-a-registry-account-in-docker) |
 | Preserve a standalone training cache | [Direct offline import](migration.md#preserve-training-history-from-v011) · [Assess and activate embeddings](migration.md#assess-and-activate-recovered-embeddings) |
 | Add the API and web UI, or reuse existing volumes | [Docker migration guide](migration.md) and [Compose example](compose.accounts.example.yaml) |
 
@@ -121,6 +122,27 @@ docker compose run --rm --no-deps api ish index \
 Replace `once` with `poll` for continuous indexing. Stop the foreground command with Ctrl+C.
 Use the same registry mount on restart to resume progress.
 See [Index an imported account](usage.md#index-an-imported-account) for results and corrections.
+
+## Train a registry account in Docker
+
+Use an approved image that includes `ish train`. Mount the existing registry directory with write access.
+The container needs no network, settings file or key mounts.
+
+1. Use the same UID and GID as the registry service.
+2. Run the command from the directory that holds `registry/`.
+3. Supply the approved image index SHA-256 and the account IDs.
+
+```sh
+docker run --rm --network none --user "${API_UID}:${API_GID}" \
+  --mount "type=bind,src=$PWD/registry,dst=/var/lib/ish/accounts" \
+  "frli4797/ish@sha256:${ISH_IMAGE_SHA256}" ish train \
+  --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once
+```
+
+If indexing sets `ISH_DRY_RUN` or classification threshold variables, pass the same values to this container.
+These values contribute to the account configuration revision.
+Use `poll` to run on a schedule. Keep the registry mount on restart.
+See [Train a registry account offline](usage.md#train-a-registry-account-offline) for commands and results.
 
 ## Simulation with Docker Compose
 
