@@ -146,6 +146,39 @@ A successful confirmation retires the previous label and keeps an audit record.
 The new label appears in `observations` as `manual_correction`. Exact ISH move receipts appear as `ish_move`.
 The index does not claim that a legacy observation without UIDVALIDITY identifies a live copy.
 
+## Train a registry account offline
+
+Train and evaluate an imported account from its saved examples. Training uses the latest indexed
+destination list for the current configuration. It works with an empty inbox.
+The training process uses only the registry. It requires no YAML file, IMAP connection or provider key.
+
+1. [Index the imported account](#index-an-imported-account).
+2. [Activate the embedding profile](migration.md#assess-and-activate-recovered-embeddings).
+3. Make sure two or more destinations each have at least two eligible examples.
+4. Make sure every indexed destination meets that minimum.
+5. Run training as the registry owner.
+
+```sh
+ish train --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once
+```
+
+| Command | Result |
+| --- | --- |
+| `once` | Train now and print the result as JSON. |
+| `poll` | Run on the account schedule. The default interval is 24 hours after a successful run. |
+| `poll --interval-seconds 43200` | Set a 12-hour interval for this process. |
+| `report` | Print the latest compatible model's evaluation as JSON. |
+
+Run one `poll` process per account. Keep the same registry on restart to retain the last successful run time.
+The process checks for due work and retries failures at least once per minute.
+After a fit or publication error, the previous model stays in the registry.
+The automatic sorter still uses its existing prediction path.
+
+Check `eligible_by_source` for retained, indexed and confirmed correction counts.
+Check `excluded` for missing vectors, ambiguous labels and other exclusions.
+Check `fit`, `held_out` and `folders` for evaluation counts, precision and recall.
+For containers, see [Train a registry account in Docker](docker.md#train-a-registry-account-in-docker).
+
 ## Run registry automatic sorting
 
 Use this daemon to poll [imported accounts](migration.md#import-settings-into-the-account-registry).

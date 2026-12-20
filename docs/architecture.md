@@ -133,6 +133,20 @@ Both sorters fetch missing embeddings for the messages they process.
 A manual move can affect training if the next sample includes that message.
 Neither sorter reconciles all manual moves across the full history.
 
+## Independent account training
+
+[Account training](../src/ish/account_training.py) runs offline on request or on an independent schedule.
+It uses current indexed destinations and verified vectors for the selected embedding profile.
+Confirmed corrections replace earlier labels for the same content. Import receipts remain intact.
+Training selects one example per exact embedding input before it splits the data.
+It reports excluded rows and evaluates each destination on held-out examples.
+
+The registry stores the latest model, compatibility metadata and evaluation in one transaction.
+The model is scoped to the owner, account and mailbox binding.
+Training releases the read snapshot before fitting. It checks for stale inputs before publication.
+A per-account process lock prevents concurrent fits for that account.
+The automatic sorter still uses its preview-based model. See the [roadmap](roadmap.md).
+
 ## Account API
 
 The [WSGI app](../src/ish/account_api.py) serves the [web picker](../web/).
