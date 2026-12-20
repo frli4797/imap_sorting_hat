@@ -2,12 +2,15 @@
 
 from dataclasses import dataclass
 import json
+from time import monotonic
+
+from imapclient.exceptions import IMAPClientError
 
 from .account_configuration import AccountConfigurationService
-from .account_mailbox import mailbox_binding
+from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .folders import mailbox_name_key
 from .message import Message
-from .preview_runner import PreviewError
+from .preview_runner import DEADLINE_SECONDS, PreviewError
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS index_scopes (
@@ -150,36 +153,90 @@ def indexed_examples(registry, owner, account):
             yield from examples_in_scope(db, scope, snapshot, owner, account)
 
 
-def confirm_correction(registry, owner, account, previous, replacement, now):
-    """Record an operator-attested copy transition with current UID evidence."""
-    service = AccountConfigurationService(registry)
-    with service.operation_lock("index-pass", account), registry._connect() as db:
-        db.execute("BEGIN IMMEDIATE")
-        initialize_library(db)
-        scope, snapshot = scoped_id(db, registry, owner, account)
-        saved = db.execute(
-            "SELECT replacement FROM index_corrections WHERE scope=? AND previous=?", (scope, previous),
-        ).fetchone()
-        if saved == (replacement,):
-            return
-        rows = {}
-        for row in db.execute(
-            """SELECT o.id, o.hash, o.folder, o.validity, o.uid, o.first_seen, o.absent, f.eligible
-               FROM index_observations o JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
-               AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision=?
-               WHERE o.scope=? AND o.id IN (?, ?)""", (snapshot.revision, scope, previous, replacement),
-        ):
-            rows[row[0]] = row[1:]
-        old, new = rows.get(previous), rows.get(replacement)
-        if (saved or not old or not new or old[0] != new[0] or old[1] == new[1]
-                or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
+def _correction_evidence(db, scope, snapshot, owner, account, previous, replacement):
+    """Resolve the same two indexed copies and enforce persisted correction rules."""
+    if scope is None:
+        raise PreviewError("correction_evidence_unavailable")
+    saved = db.execute(
+        "SELECT replacement FROM index_corrections WHERE scope=? AND previous=?", (scope, previous),
+    ).fetchone()
+    if saved == (replacement,):
+        return None
+    rows = {}
+    for row in db.execute(
+        """SELECT o.id, o.hash, o.folder, o.validity, o.uid, o.first_seen, o.absent, f.eligible
+           FROM index_observations o JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
+           AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision=?
+           WHERE o.scope=? AND o.id IN (?, ?)""", (snapshot.revision, scope, previous, replacement),
+    ):
+        rows[row[0]] = row[1:]
+    old, new = rows.get(previous), rows.get(replacement)
+    if (saved or not old or not new or old[0] != new[0] or old[1] == new[1]
+            or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
+        raise PreviewError("correction_evidence_unavailable")
+    binding = mailbox_binding(snapshot.values)
+    if new[1:4] in _move_receipts(db, owner, account, binding):
+        raise PreviewError("correction_is_ish_move")
+    if db.execute(
+        "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
+        (scope, replacement, replacement),
+    ).fetchone():
+        raise PreviewError("correction_conflict")
+    return old[1:4], new[1:4]
+
+
+def _check_correction_generation(imap, folder, validity, deadline):
+    """Check that a read-only selection still has the recorded UIDVALIDITY."""
+    time_remaining(deadline)
+    selected = imap.select_folder(folder, readonly=True)
+    if (b"UIDNOTSTICKY" in selected
+            or uid_field(selected, b"UIDVALIDITY", "correction_evidence_unavailable") != validity):
+        raise PreviewError("correction_evidence_unavailable")
+
+
+def _verify_correction_mailbox(imap, config, evidence, deadline):
+    """Confirm exact UID absence and presence without reading bodies or changing flags."""
+    folders = discover_folders(imap, config, deadline)
+    sources = {mailbox_name_key(name): name for name in folders.scan_folders + folders.training_folders}
+    destinations = {mailbox_name_key(name): name for name in folders.training_folders}
+    for (name, validity, uid), available, present in zip(evidence, (sources, destinations), (False, True), strict=True):
+        if name not in available:
             raise PreviewError("correction_evidence_unavailable")
-        binding = mailbox_binding(snapshot.values)
-        if new[1:4] in _move_receipts(db, owner, account, binding):
-            raise PreviewError("correction_is_ish_move")
-        if db.execute(
-            "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
-            (scope, replacement, replacement),
-        ).fetchone():
-            raise PreviewError("correction_conflict")
-        db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))
+        folder = available[name]
+        _check_correction_generation(imap, folder, validity, deadline)
+        time_remaining(deadline)
+        found = imap.search(["UID", f"{uid}:{uid}"])
+        if found != ([uid] if present else []):
+            raise PreviewError("correction_evidence_unavailable")
+        _check_correction_generation(imap, folder, validity, deadline)
+
+
+def confirm_correction(registry, owner, account, previous, replacement, now, *, connection=account_connection):
+    """Record an operator-attested copy transition after a fresh read-only IMAP check."""
+    service = AccountConfigurationService(registry)
+    service.authorize(owner, account)
+    with service.operation_lock("index-pass", account):
+        with registry._connect(read_only=True) as db:
+            db.execute("BEGIN")
+            scope, snapshot = scoped_id(db, registry, owner, account)
+            evidence = _correction_evidence(db, scope, snapshot, owner, account, previous, replacement)
+        if evidence is None:
+            return
+
+        config, revision = service.network_config(
+            owner, account, expected_revision=snapshot.revision, require_imported=True,
+        )
+        deadline = monotonic() + DEADLINE_SECONDS
+        try:
+            with connection(config, deadline) as imap:
+                _verify_correction_mailbox(imap, config, evidence, deadline)
+        except (OSError, IMAPClientError, ValueError):
+            raise PreviewError("correction_evidence_unavailable") from None
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            time_remaining(deadline)
+            current_scope, current = scoped_id(db, registry, owner, account, revision=revision)
+            latest = _correction_evidence(db, current_scope, current, owner, account, previous, replacement)
+            if current_scope != scope or latest != evidence:
+                raise PreviewError("correction_evidence_unavailable")
+            db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))

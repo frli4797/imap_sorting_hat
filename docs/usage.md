@@ -140,7 +140,9 @@ ish index --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --ac
   confirm --previous PREVIOUS_ID --replacement REPLACEMENT_ID
 ```
 
-Confirmation retires the previous label and keeps an audit record. It leaves all mail and imported history intact.
+Confirmation checks both exact UIDs with a fresh read-only IMAP connection.
+If the previous UID exists or the replacement UID is absent, confirmation leaves both labels intact.
+A successful confirmation retires the previous label and keeps an audit record.
 The new label appears in `observations` as `manual_correction`. Exact ISH move receipts appear as `ish_move`.
 The index does not claim that a legacy observation without UIDVALIDITY identifies a live copy.
 

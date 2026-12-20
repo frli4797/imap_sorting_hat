@@ -1,5 +1,6 @@
 """Synthetic IMAP fixtures and safety checks for the account indexer."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from importlib.util import find_spec
 
@@ -90,18 +91,21 @@ def register_index_account(tmp_path, monkeypatch, *, owner="owner", username="ma
     return registry, account
 
 
-def run_pass(registry, account, mailbox, *, owner="owner", **kwargs):
-    """Use the production workflow with an in-memory IMAP connection."""
-    from contextlib import contextmanager
-
-    from ish.account_indexing import index_account
-
+def index_connection(mailbox):
+    """Inject an in-memory IMAP connection without embedding credentials."""
     @contextmanager
     def connect(config, deadline):
         assert "openai_api_key" not in config
         yield mailbox
 
-    return index_account(registry, owner, account, connection=connect, **kwargs)
+    return connect
+
+
+def run_pass(registry, account, mailbox, *, owner="owner", **kwargs):
+    """Use the production workflow with an in-memory IMAP connection."""
+    from ish.account_indexing import index_account
+
+    return index_account(registry, owner, account, connection=index_connection(mailbox), **kwargs)
 
 
 def test_full_unchanged_mailbox_and_flags_beyond_preview(tmp_path, monkeypatch):
@@ -188,10 +192,12 @@ def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, mon
     del mailbox.folders[old_folder][1]
     run_pass(registry, account, mailbox, **service)
     with pytest.raises(PreviewError, match="correction_evidence_unavailable"):
-        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10)
+        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10,
+                           connection=index_connection(mailbox))
     run_pass(registry, account, mailbox, **service)
     for _ in range(2):
-        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10)
+        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10,
+                           connection=index_connection(mailbox))
     corrected = list(indexed_examples(registry, "owner", account))
     labels = {copy.observation_id: (copy.label, copy.state) for copy in corrected}
     assert labels[old.observation_id] == (None, "retired")
@@ -550,7 +556,8 @@ def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkey
     for _ in range(2):
         run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=authorized)
     replacement, = [item for item in indexed_examples(registry, "owner", account) if item.folder == new_folder]
-    confirm_correction(registry, "owner", account, original.observation_id, replacement.observation_id, 10)
+    confirm_correction(registry, "owner", account, original.observation_id, replacement.observation_id, 10,
+                           connection=index_connection(mailbox))
     assert len(provider_calls) == 1
     assert {item.label for item in indexed_examples(registry, "owner", account)} == {None, new_folder}
 
@@ -630,3 +637,69 @@ def test_arrival_tail_does_not_skip_the_contiguous_cursor(tmp_path, monkeypatch)
     run_pass(registry, account, mailbox)
     run_pass(registry, account, mailbox)
     assert arrivals <= indexed_uids()
+
+
+def test_correction_refuses_stale_replacement_outside_reconciliation_window(tmp_path, monkeypatch):
+    from ish.index_library import confirm_correction, indexed_examples
+    from ish.preview_runner import PreviewError
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    former, destination = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
+    raw = mailbox.folders[former].pop(1)
+    target_uid = mailbox.append(destination, raw)
+    run_pass(registry, account, mailbox)
+    rows = list(indexed_examples(registry, "owner", account))
+    old, = [row for row in rows if row.folder == former]
+    target, = [row for row in rows if row.folder == destination and row.uid == target_uid]
+
+    del mailbox.folders[destination][target_uid]
+    mailbox.next_uids[destination] = 1_000_001
+    assert run_pass(registry, account, mailbox)["status"] == "complete"
+    state = {row.observation_id: row for row in indexed_examples(registry, "owner", account)}
+    assert state[old.observation_id].absent_checks == 2
+    assert state[target.observation_id].absent_checks == 0
+    with pytest.raises(PreviewError, match="correction_evidence_unavailable"):
+        confirm_correction(registry, "owner", account, old.observation_id, target.observation_id, 10,
+                           connection=index_connection(mailbox))
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_corrections").fetchone() == (0,)
+
+    # A new exact UID can be verified without waiting for a full sparse-folder sweep.
+    fresh_uid = mailbox.append(destination, raw)
+    run_pass(registry, account, mailbox)
+    fresh, = [row for row in indexed_examples(registry, "owner", account)
+              if row.folder == destination and row.uid == fresh_uid]
+    original_search = mailbox.search
+
+    def incomplete_search(criteria):
+        if mailbox.selected_folder == destination:
+            with registry._connect() as db:
+                db.execute("BEGIN IMMEDIATE")  # The confirmation must hold no registry writer.
+            raise OSError("Synthetic interrupted UID search")
+        return original_search(criteria)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "search", incomplete_search)
+        with pytest.raises(PreviewError, match="correction_evidence_unavailable"):
+            confirm_correction(registry, "owner", account, old.observation_id, fresh.observation_id, 11,
+                               connection=index_connection(mailbox))
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_corrections").fetchone() == (0,)
+
+    snapshot = deepcopy(mailbox.folders)
+    mailbox.commands.clear()
+    confirm_correction(registry, "owner", account, old.observation_id, fresh.observation_id, 11,
+                       connection=index_connection(mailbox))
+    assert mailbox.folders == snapshot
+    assert {command[0] for command in mailbox.commands} == {"EXAMINE", "UID SEARCH"}
+    assert ("UID SEARCH", "UID", f"{fresh_uid}:{fresh_uid}") in mailbox.commands
+    saved = {row.observation_id: row.state for row in indexed_examples(registry, "owner", account)}
+    assert saved[old.observation_id] == "retired" and saved[fresh.observation_id] == "manual_correction"
+
+    # A retry returns the saved correction without consulting any newer mailbox state.
+    mailbox.commands.clear()
+    confirm_correction(registry, "owner", account, old.observation_id, fresh.observation_id, 11,
+                       connection=index_connection(mailbox))
+    assert not mailbox.commands

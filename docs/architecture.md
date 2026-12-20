@@ -185,7 +185,9 @@ An observation scopes a UID to its folder and UIDVALIDITY. Copies can share one 
 A missing UID contributes absence evidence only after a complete reconciliation window.
 Folder removal and UIDVALIDITY resets do not erase examples.
 Use exact move receipts to identify ISH assignments. Preserve ambiguous copies for review.
-An operator can confirm a manual move after two absence checks and a current replacement observation.
+An operator can confirm a manual move after two recorded absence checks.
+Confirmation checks the exact former and replacement UIDs in a fresh read-only IMAP session.
+The registry rechecks the account revision and both observations before recording the correction.
 An append-only correction links the two observations and retires the previous label.
 
 The index writes to its own tables. It leaves import receipts and replay checks intact.
