@@ -1,3 +1,5 @@
+from .embedding_compatibility import PROFILES
+
 MODEL_BUNDLE_VERSION = 1
 
 
@@ -47,5 +49,9 @@ def unpack_model_bundle(payload, expected_embedding_profile: str, expected_desti
 
     if not has_destination_classes(classifier, payload.get("destination_folders")):
         return None, "fitted classes differ from saved destination folders"
+
+    recovery = PROFILES.get(expected_embedding_profile)
+    if recovery and getattr(classifier, "n_features_in_", None) != recovery.dimension:
+        return None, "classifier dimensions differ from the embedding profile"
 
     return classifier, None

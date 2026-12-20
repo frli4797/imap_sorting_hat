@@ -267,6 +267,12 @@ class CredentialProvider:
     def for_embedding_rotation(cls, secret):
         """Keep validation and sealing on one key and reject its reuse as a provider credential."""
         key, cipher = cls._load_operator_key()
+        cls.check_embedding_separation(key, secret)
+        return cls(cipher)
+
+    @staticmethod
+    def check_embedding_separation(key, secret):
+        """Reject use of the loaded registry key as an embedding credential."""
         candidate = secret.strip().encode()
         # Equivalent base64 encodings can represent the same registry key.
         candidate += b"=" * (-len(candidate) % 4)
@@ -276,7 +282,6 @@ class CredentialProvider:
             candidate_value = b""
         if hmac.compare_digest(urlsafe_b64decode(key), candidate_value):
             raise _invalid("The embedding credential must differ from the registry encryption key.")
-        return cls(cipher)
 
     def seal(self, account, identity, password):
         """Seal a supplied password without copying an existing legacy secret."""

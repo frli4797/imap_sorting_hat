@@ -4,12 +4,10 @@ import pickletools
 
 import numpy as np
 
-from .embedding_store import EMBEDDING_INPUT_FORMAT
+from .embedding_compatibility import MODEL_DIMENSIONS, STRUCTURED_INPUT
 
 _DIMENSIONS = {
-    f"{EMBEDDING_INPUT_FORMAT}:text-embedding-ada-002": 1536,
-    f"{EMBEDDING_INPUT_FORMAT}:text-embedding-3-small": 1536,
-    f"{EMBEDDING_INPUT_FORMAT}:text-embedding-3-large": 3072,
+    f"{STRUCTURED_INPUT}:{model}": dimension for model, dimension in MODEL_DIMENSIONS.items()
 }
 _NUMERIC = frozenset({"BINFLOAT", "BININT", "BININT1", "BININT2"})
 _ENVELOPE = frozenset({"PROTO", "FRAME", "MEMOIZE"})

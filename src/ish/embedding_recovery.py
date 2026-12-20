@@ -1,0 +1,695 @@
+"""Assess, attest and prepare account embeddings without opening IMAP."""
+
+import hashlib
+import json
+import re
+from contextlib import contextmanager
+from threading import Lock
+from typing import NamedTuple
+from uuid import uuid4
+
+import numpy as np
+
+from .account_configuration import (
+    IMPORT_RECEIPT_IDENTITY, AccountConfigurationService, ConfigurationError, CredentialProvider,
+    _read_embedding_key, embedding_identity,
+)
+from .db import LEGACY_EMBEDDING_PROFILE
+from .embedding_compatibility import LEGACY_INPUT, PROFILES, STRUCTURED_INPUT
+from .message import Message
+from .training_library import TrainingConflict, _identity, _library_exists
+from .training_vectors import inspect_vector
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS training_embedding_scopes (
+           id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL REFERENCES owners(id),
+           account_id TEXT NOT NULL REFERENCES accounts(id), binding TEXT NOT NULL,
+           active_profile TEXT, archive_enabled INTEGER NOT NULL DEFAULT 0,
+           generation INTEGER NOT NULL DEFAULT 0, UNIQUE (owner_id, account_id, binding))""",
+    """CREATE TABLE IF NOT EXISTS archive_embedding_attestations (
+           library_id TEXT REFERENCES training_libraries(id), profile TEXT, msg_hash TEXT,
+           source_profile TEXT NOT NULL, digest TEXT NOT NULL, input_digest TEXT NOT NULL,
+           reference TEXT NOT NULL,
+           PRIMARY KEY (library_id, source_profile, msg_hash)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS generated_training_vectors (
+           scope_id TEXT REFERENCES training_embedding_scopes(id), profile TEXT, input_digest TEXT,
+           vector BLOB NOT NULL, digest TEXT NOT NULL,
+           PRIMARY KEY (scope_id, profile, input_digest)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS embedding_claims (
+           scope_id TEXT REFERENCES training_embedding_scopes(id), profile TEXT, input_digest TEXT,
+           token TEXT NOT NULL, claimed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           PRIMARY KEY (scope_id, profile, input_digest)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS training_embedding_audit (
+           id INTEGER PRIMARY KEY, scope_id TEXT NOT NULL REFERENCES training_embedding_scopes(id),
+           profile TEXT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL,
+           recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+)
+
+
+class _ProfileSelection(NamedTuple):
+    """Mailbox embedding scope and its current activation revision."""
+
+    id: str
+    profile: str | None
+    archive_enabled: bool
+    generation: int
+
+
+def _digest(data):
+    """Fingerprint exact bytes without storing a second copy."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _installed(db):
+    """Detect optional recovery tables in a pre-recovery registry."""
+    return db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'training_embedding_scopes' AND type = 'table'"
+    ).fetchone() is not None
+
+
+def _decode(raw, dimension):
+    """Treat malformed and unsupported archived vectors as unavailable."""
+    if len(raw) < dimension:
+        return None
+    try:
+        return inspect_vector(raw, dimension)
+    except ValueError:
+        return None
+
+
+def _source_matches(source_profile, profile):
+    """Require a compatible source input claim before considering external evidence."""
+    if profile.input_format == LEGACY_INPUT:
+        return source_profile in ("", LEGACY_EMBEDDING_PROFILE)
+    return profile.input_format == STRUCTURED_INPUT and source_profile == f"{STRUCTURED_INPUT}:{profile.model}"
+
+
+def _log(db, scope, profile, action, details):
+    """Keep local audit history even when an approval is revoked."""
+    db.execute(
+        "INSERT INTO training_embedding_audit (scope_id, profile, action, details) VALUES (?, ?, ?, ?)",
+        (scope, profile.id, action, json.dumps(details, sort_keys=True)),
+    )
+
+
+def _input(message, profile):
+    """Bind generated results to the exact input text and its retained message."""
+    text = profile.text(message)
+    return text, _digest(text.encode("utf-8"))
+
+
+def _generated(db, scope, profile, digest):
+    """Read a complete generated vector for the exact profile and input bytes."""
+    row = db.execute(
+        "SELECT vector, digest FROM generated_training_vectors WHERE scope_id=? AND profile=? AND input_digest=?",
+        (scope, profile.id, digest),
+    ).fetchone()
+    if row:
+        raw, expected = row
+        if _digest(raw) == expected and len(raw) == profile.dimension * 8:
+            if np.isfinite(np.frombuffer(raw, dtype="<f8")).all():
+                return raw
+        raise TrainingConflict("A generated vector failed integrity checks.")
+    return None
+
+
+def _approved(db, library, profile, key, input_digest):
+    """Resolve attested bytes from the immutable archive and recheck their fingerprint."""
+    row = db.execute(
+        """SELECT e.data, a.digest, a.source_profile FROM archive_embedding_attestations a
+           JOIN training_embeddings e ON e.library_id=a.library_id AND e.msg_hash=a.msg_hash
+             AND e.profile=a.source_profile
+           WHERE a.library_id=? AND a.profile=? AND a.msg_hash=? AND a.input_digest=?""",
+        (library, profile.id, key, input_digest),
+    ).fetchone()
+    if row and _digest(row[0]) == row[1] and _source_matches(row[2], profile):
+        return _decode(row[0], profile.dimension)
+    return None
+
+
+def _candidate(db, scope, library, profile, key, message):
+    """Resolve generated or individually attested training data in one profile."""
+    if message.hash() != key:
+        raise TrainingConflict("Retained message content failed integrity checks.")
+    if not _has_input(message, profile):
+        return None
+    _, digest = _input(message, profile)
+    archived = _approved(db, library, profile, key, digest) if library else None
+    return archived or _generated(db, scope, profile, digest)
+
+
+def _has_input(message, profile):
+    """Treat absent legacy bodies as unavailable input."""
+    return profile.input_format != LEGACY_INPUT or isinstance(message.body, str)
+
+
+def _install(db):
+    """Create the additive compatibility tables without committing the caller's transaction."""
+    for statement in _SCHEMA:
+        db.execute(statement)
+
+
+def _scope(db, owner, account, binding, *, create=False):
+    """Resolve a profile scope separately from any historical snapshot."""
+    if create:
+        _install(db)
+        db.execute(
+            """INSERT INTO training_embedding_scopes (id, owner_id, account_id, binding)
+               VALUES (?, ?, ?, ?) ON CONFLICT (owner_id, account_id, binding) DO NOTHING""",
+            (str(uuid4()), owner, account, binding),
+        )
+    if _installed(db):
+        row = db.execute(
+            """SELECT id, active_profile, archive_enabled, generation FROM training_embedding_scopes
+               WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
+        ).fetchone()
+        if row:
+            return _ProfileSelection(*row)
+    return None
+
+
+def _library(db, owner, account, binding):
+    """Resolve the optional immutable archive for a verified mailbox."""
+    if _library_exists(db):
+        return db.execute(
+            """SELECT id, source_digest FROM training_libraries
+               WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
+        ).fetchone()
+    return None
+
+
+def _select(db, scope, profile, *, archive):
+    """Advance the activation generation and select a single input contract."""
+    db.execute(
+        """UPDATE training_embedding_scopes
+           SET active_profile=?, archive_enabled=?, generation=generation+1 WHERE id=?""",
+        (profile, archive, scope),
+    )
+
+
+def active_vector(db, library, profile, key, message):
+    """Provide archive vectors only under explicit snapshot activation."""
+    if _installed(db):
+        row = db.execute(
+            """SELECT s.id FROM training_embedding_scopes s JOIN training_libraries l
+               ON s.owner_id=l.owner_id AND s.account_id=l.account_id AND s.binding=l.binding
+               WHERE l.id=? AND s.active_profile=? AND s.archive_enabled=1""", (library, profile.id),
+        ).fetchone()
+        if row:
+            raw = _candidate(db, row[0], library, profile, key, message)
+            if raw is not None:
+                return np.frombuffer(raw, dtype="<f8")
+    return None
+
+
+class EmbeddingRecovery:
+    """Operate on one imported snapshot and one explicit compatibility profile."""
+
+    def __init__(self, registry, owner, account, snapshot, profile):
+        """Keep the caller's scope for revalidation before each batch."""
+        self.registry = registry
+        self.owner = owner
+        self.account = account
+        self.snapshot = snapshot
+        if profile not in PROFILES:
+            raise ValueError("Select a supported recovery embedding profile.")
+        self.profile = PROFILES[profile]
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        """Resolve the current mailbox and snapshot before external I/O."""
+        with self.registry._connect(read_only=not write) as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            binding = _identity(db, self.owner, self.account)
+            archive = _library(db, self.owner, self.account, binding)
+            if archive and archive[1] == self.snapshot:
+                scope = _scope(db, self.owner, self.account, binding, create=write)
+                yield db, archive[0], binding, scope
+                return
+            raise TrainingConflict("No matching training snapshot for the current mailbox.")
+
+    @staticmethod
+    def _messages(db, library, *, after=""):
+        """Iterate retained content and current labels in deterministic order."""
+        for key, sender, to, subject, body, state, folder in db.execute(
+            """SELECT c.msg_hash, c.from_addr, c.to_addr, c.subject, c.body, l.state, l.folder
+               FROM training_content c JOIN training_labels l USING (library_id, msg_hash)
+               WHERE c.library_id=? AND c.msg_hash>? ORDER BY c.msg_hash""", (library, after),
+        ):
+            yield key, Message(None, sender, to, subject, body), state == "imported" and bool(folder)
+
+    def assess(self):
+        """Count retained examples and estimate distinct eligible provider inputs offline."""
+        counts = dict(retained=0, decodable=0, verified_compatible=0, unknown=0,
+                      incompatible_or_damaged=0, missing=0, active=0, unavailable_input=0)
+        pending = set()
+        with self._transaction() as (db, library, binding, scope):
+            active = scope and scope.profile == self.profile.id and scope.archive_enabled
+            counts["uncertain_inputs"] = db.execute(
+                "SELECT COUNT(*) FROM embedding_claims WHERE scope_id=? AND profile=?",
+                (scope.id, self.profile.id),
+            ).fetchone()[0] if scope else 0
+            for key, message, eligible in self._messages(db, library):
+                counts["retained"] += 1
+                archive = db.execute(
+                    "SELECT profile, data FROM training_embeddings WHERE library_id=? AND msg_hash=?",
+                    (library, key),
+                ).fetchall()
+                decodable = [source for source, raw in archive if _decode(raw, self.profile.dimension) is not None]
+                counts["decodable"] += bool(decodable)
+                compatible = scope and _candidate(db, scope.id, library, self.profile, key, message) is not None
+                if compatible:
+                    counts["verified_compatible"] += 1
+                    counts["active"] += bool(active and eligible)
+                elif not archive:
+                    counts["missing"] += 1
+                elif any(_source_matches(source, self.profile) for source in decodable):
+                    counts["unknown"] += 1
+                else:
+                    counts["incompatible_or_damaged"] += 1
+                if eligible and not compatible:
+                    if _has_input(message, self.profile):
+                        pending.add(_input(message, self.profile)[1])
+                    else:
+                        counts["unavailable_input"] += 1
+        return dict(counts, estimated_reembed=len(pending), snapshot=self.snapshot, binding=binding,
+                    profile=self.profile.id)
+
+    def verify(self, load_evidence):
+        """Record operator attestation for explicit archive rows backed by historical evidence."""
+        with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
+                self._transaction(write=True) as (db, library, binding, scope):
+            if scope.profile == self.profile.id and scope.archive_enabled:
+                raise TrainingConflict("Deactivate the archive profile before changing evidence.")
+            evidence = load_evidence()
+            expected_scope = dict(version=1, owner=self.owner, account=self.account, binding=binding,
+                         snapshot=self.snapshot, profile=self.profile.id)
+            if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected_scope.items()):
+                raise TrainingConflict("Evidence does not match the selected recovery scope.")
+            reference = evidence.get("reference")
+            records = evidence.get("records")
+            if (not isinstance(reference, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", reference)
+                    or not isinstance(records, dict) or not records):
+                raise ValueError("Supply a historical evidence reference and explicit record fingerprints.")
+            for key, record in records.items():
+                if not isinstance(record, dict) or set(record) != {"source_profile", "sha256"}:
+                    raise ValueError("Supply the source profile and SHA-256 for each evidence record.")
+                source = record["source_profile"]
+                if not _source_matches(source, self.profile):
+                    raise TrainingConflict("Evidence identifies an incompatible source input.")
+                raw = db.execute(
+                    "SELECT data FROM training_embeddings WHERE library_id=? AND msg_hash=? AND profile=?",
+                    (library, key, source),
+                ).fetchone()
+                if (not raw or record.get("sha256") != _digest(raw[0])
+                        or _decode(raw[0], self.profile.dimension) is None):
+                    raise TrainingConflict("Evidence does not identify a decodable archive record.")
+                content = db.execute(
+                    """SELECT from_addr, to_addr, subject, body FROM training_content
+                       WHERE library_id=? AND msg_hash=?""", (library, key),
+                ).fetchone()
+                if content is None:
+                    raise TrainingConflict("The attested record has no retained content.")
+                message = Message(None, *content)
+                if message.hash() != key or not _has_input(message, self.profile):
+                    raise TrainingConflict("The attested record has incompatible retained content.")
+                previous = db.execute(
+                    "SELECT profile FROM archive_embedding_attestations WHERE library_id=? AND source_profile=? AND msg_hash=?",
+                    (library, source, key),
+                ).fetchone()
+                if previous and previous[0] != self.profile.id:
+                    raise TrainingConflict("Revoke the existing origin attestation before changing this record.")
+                _, input_digest = _input(message, self.profile)
+                db.execute(
+                    "INSERT OR REPLACE INTO archive_embedding_attestations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (library, self.profile.id, key, source, record["sha256"], input_digest, reference),
+                )
+            _log(db, scope.id, self.profile, "verify",
+                 {"snapshot": self.snapshot, "reference": reference, "records": records})
+        return {"verified": len(records)}
+
+    def activate(self):
+        """Validate staged and attested records before selecting a single profile."""
+        with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
+                self._transaction(write=True) as (db, library, _, scope):
+            count = sum(
+                _candidate(db, scope.id, library, self.profile, key, message) is not None
+                for key, message, eligible in self._messages(db, library) if eligible
+            )
+            if not count:
+                raise TrainingConflict("There are no verified, eligible vectors for this profile.")
+            _select(db, scope.id, self.profile.id, archive=True)
+            _log(db, scope.id, self.profile, "activate", {"snapshot": self.snapshot, "eligible": count})
+        return {"active": count}
+
+    def deactivate(self, *, revoke=False):
+        """Deactivate a profile and optionally revoke archive attestations."""
+        with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
+                self._transaction(write=True) as (db, library, _, scope):
+            _deactivate(db, scope, self.profile, library, revoke)
+        return {"status": "revoked" if revoke else "inactive"}
+
+    def _batch(self, db, scope, library, after, size):
+        """Collect distinct eligible inputs and skip durable claims."""
+        pending = {}
+        for key, message, eligible in self._messages(db, library, after=after):
+            if not eligible or not _has_input(message, self.profile):
+                continue
+            after = key
+            if scope is None or _candidate(db, scope, library, self.profile, key, message) is None:
+                text, digest = _input(message, self.profile)
+                if scope is None or not _has_claim(db, scope, self.profile, digest):
+                    pending[digest] = (key, text)
+                    if len(pending) >= size:
+                        break
+        return pending, after
+
+    def _check_batch(self, db, library, pending):
+        """Recheck the label, content key and exact input before storing results."""
+        for digest, (key, _) in pending.items():
+            row = db.execute(
+                """SELECT c.from_addr, c.to_addr, c.subject, c.body FROM training_content c
+                   JOIN training_labels l USING (library_id, msg_hash)
+                   WHERE c.library_id=? AND c.msg_hash=? AND l.state='imported' AND l.folder<>''""",
+                (library, key),
+            ).fetchone()
+            message = Message(None, *row) if row else None
+            if (message is None or message.hash() != key or not _has_input(message, self.profile)
+                    or _input(message, self.profile)[1] != digest):
+                raise TrainingConflict("The claimed training inputs changed during provider work.")
+
+    def reembed(self, embed=None, *, limit, batch_size, prepare=None):
+        """Commit batches independently and leave uncertain inputs claimed."""
+        if not 1 <= limit <= 100_000 or not 1 <= batch_size <= 16:
+            raise ValueError("Use a limit from 1 to 100000 and a batch size from 1 to 16.")
+        completed = 0
+        after = ""
+        while completed < limit:
+            with AccountConfigurationService(self.registry).write_lock(self.owner, self.account):
+                size = min(batch_size, limit - completed)
+                with self._transaction() as (db, library, _, scope):
+                    if scope and scope.profile == self.profile.id:
+                        raise TrainingConflict("Deactivate the profile before adding generated vectors.")
+                    pending, after = self._batch(db, scope.id if scope else None, library, after, size)
+                    if not pending:
+                        break
+                with self._transaction(write=True) as (db, current, _, selection):
+                    if current != library or (scope is not None and selection != scope):
+                        raise TrainingConflict("The training profile or mailbox changed before provider work.")
+                    scope = selection
+                    self._check_batch(db, library, pending)
+                    call = prepare(db, self.owner, self.account, self.profile) if prepare else embed
+                    token = _claim(db, scope.id, self.profile, pending)
+                try:
+                    matrix = self.profile.validate_matrix(
+                        call(self.profile, [text for _, text in pending.values()]), len(pending),
+                    )
+                except Exception:
+                    raise ValueError("Embedding batch is uncertain. Previously committed batches remain available.") from None
+                with self._transaction(write=True) as (db, current, _, selection):
+                    if current != library or selection != scope:
+                        raise TrainingConflict("The training profile or mailbox changed during provider work.")
+                    self._check_batch(db, library, pending)
+                    _finish(db, scope.id, self.profile, pending, token, matrix, "reembed")
+                    completed += len(pending)
+        return {"generated": completed}
+
+
+def _has_claim(db, scope, profile, digest):
+    """Test whether this input might already have incurred a provider charge."""
+    return db.execute(
+        "SELECT 1 FROM embedding_claims WHERE scope_id=? AND profile=? AND input_digest=?",
+        (scope, profile.id, digest),
+    ).fetchone() is not None
+
+
+def _claim(db, scope, profile, inputs):
+    """Persist a claim before any provider I/O."""
+    token = str(uuid4())
+    db.executemany(
+        "INSERT INTO embedding_claims (scope_id, profile, input_digest, token) VALUES (?, ?, ?, ?)",
+        ((scope, profile.id, digest, token) for digest in inputs),
+    )
+    _log(db, scope, profile, "claim", {"inputs": len(inputs)})
+    return token
+
+
+def _finish(db, scope, profile, inputs, token, matrix, action):
+    """Store the batch only if all claims still belong to this operation."""
+    for digest, vector in zip(inputs, matrix, strict=True):
+        removed = db.execute(
+            "DELETE FROM embedding_claims WHERE scope_id=? AND profile=? AND input_digest=? AND token=?",
+            (scope, profile.id, digest, token),
+        ).rowcount
+        if removed != 1:
+            raise TrainingConflict("A provider input claim changed before commit.")
+        raw = vector.tobytes()
+        db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
+                   (scope, profile.id, digest, raw, _digest(raw)))
+    _log(db, scope, profile, action, {"generated": len(inputs)})
+
+
+def _selected_profile(profile):
+    """Resolve only supported compatibility contracts."""
+    if profile not in PROFILES:
+        raise ValueError("Select a supported recovery embedding profile.")
+    return PROFILES[profile]
+
+
+def current_training_binding(registry, owner, account):
+    """Report the saved mailbox binding without reading credentials or YAML."""
+    with registry._connect(read_only=True) as db:
+        return _identity(db, owner, account)
+
+
+def activate_new_messages(registry, owner, account, binding, profile):
+    """Authorize a profile for indexed input without activating any archive evidence."""
+    selected = _selected_profile(profile)
+    with AccountConfigurationService(registry).write_lock(owner, account), registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _identity(db, owner, account) != binding:
+            raise TrainingConflict("The mailbox binding changed.")
+        scope = _scope(db, owner, account, binding, create=True)
+        _select(db, scope.id, selected.id, archive=False)
+        _log(db, scope.id, selected, "activate-new", {})
+    return {"profile": selected.id, "generation": scope.generation + 1}
+
+
+def _deactivate(db, scope, profile, library, revoke):
+    """Withdraw effective activation and optional evidence while retaining vectors."""
+    if scope.profile == profile.id:
+        _select(db, scope.id, None, archive=False)
+    if revoke and library:
+        db.execute("DELETE FROM archive_embedding_attestations WHERE library_id=? AND profile=?", (library, profile.id))
+    _log(db, scope.id, profile, "revoke" if revoke else "deactivate", {})
+
+
+def update_mailbox_embeddings(registry, owner, account, binding, profile, action):
+    """Change selection or acknowledge uncertain charges in one current mailbox scope."""
+    if action not in {"acknowledge-uncertain", "deactivate", "revoke"}:
+        raise ValueError("Select a supported mailbox embedding operation.")
+    selected = _selected_profile(profile)
+    # Reconciliation must never release claims while a request for this account runs.
+    with AccountConfigurationService(registry).write_lock(owner, account), registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if _identity(db, owner, account) != binding:
+            raise TrainingConflict("The mailbox binding changed.")
+        scope = _scope(db, owner, account, binding)
+        if action == "acknowledge-uncertain":
+            count = 0 if scope is None else db.execute(
+                "DELETE FROM embedding_claims WHERE scope_id=? AND profile=?", (scope.id, profile),
+            ).rowcount
+            if scope:
+                _log(db, scope.id, selected, action, {"released": count})
+            return {"released": count}
+        revoke = action == "revoke"
+        archive = _library(db, owner, account, binding)
+        if scope:
+            _deactivate(db, scope, selected, archive[0] if archive else None, revoke)
+        return {"status": "revoked" if revoke else "inactive"}
+
+
+def training_profile_selection(registry, owner, account, binding):
+    """Return one atomic profile and generation for queues and readers."""
+    with registry._connect(read_only=True) as db:
+        db.execute("BEGIN")
+        scope = _scope(db, owner, account, binding) if _identity(db, owner, account) == binding else None
+        return (scope.profile, scope.generation) if scope and scope.profile else None
+
+
+def active_training_profile(registry, owner, account, binding):
+    """Return the explicitly selected profile ID for the current mailbox."""
+    selection = training_profile_selection(registry, owner, account, binding)
+    return selection[0] if selection else None
+
+
+class EmbeddingService:
+    """Resolve indexed content with an offline default and a bounded optional provider."""
+
+    def __init__(self, *, embed=None, prepare=None, allow_provider=False, limit=0):
+        """Set a per-instance provider budget that includes attempted requests."""
+        if allow_provider and ((embed is None) == (prepare is None) or not 1 <= limit <= 100_000):
+            raise ValueError("Authorized embedding use requires a provider and a bounded limit.")
+        self._embed = embed
+        self._prepare = prepare
+        self._remaining = limit if allow_provider else 0
+        self._budget_lock = Lock()
+
+    @staticmethod
+    def _resolve(db, owner, account, binding, msg_hash, message, profile):
+        """Check mailbox, selected profile and claimed content before any callback."""
+        if _identity(db, owner, account) != binding:
+            return None, None
+        scope = _scope(db, owner, account, binding)
+        if not scope or scope.profile != profile or profile not in PROFILES:
+            return None, None
+        if message.hash() != msg_hash:
+            raise TrainingConflict("The supplied content does not match the message key.")
+        archive = _library(db, owner, account, binding)
+        if archive:
+            stored = db.execute(
+                """SELECT from_addr, to_addr, subject, body FROM training_content
+                   WHERE library_id=? AND msg_hash=?""", (archive[0], msg_hash),
+            ).fetchone()
+            if stored and stored != (message.from_addr, message.to_addr, message.subject, message.body):
+                raise TrainingConflict("The content key conflicts with the retained message.")
+        return scope, archive[0] if scope.archive_enabled and archive else None
+
+    def vector_for(self, *, registry, owner, account, binding, msg_hash, message, profile):
+        """Read a compatible active vector for retained or newly indexed content."""
+        with registry._connect(read_only=True) as db:
+            db.execute("BEGIN")
+            scope, library = self._resolve(db, owner, account, binding, msg_hash, message, profile)
+            if scope:
+                raw = _candidate(db, scope.id, library, PROFILES[profile], msg_hash, message)
+                if raw is not None:
+                    return np.frombuffer(raw, dtype="<f8")
+        return None
+
+    def ensure_embedding(self, *, registry, owner, account, binding, msg_hash, message, profile):
+        """Return reused, created or pending for one full decoded message."""
+        vector = self.vector_for(registry=registry, owner=owner, account=account, binding=binding,
+                                 msg_hash=msg_hash, message=message, profile=profile)
+        if vector is not None:
+            return "reused"
+        if not self._remaining or profile not in PROFILES or not _has_input(message, PROFILES[profile]):
+            return "pending"
+        try:
+            with AccountConfigurationService(registry).write_lock(owner, account):
+                return self._generate(registry, owner, account, binding, msg_hash, message, PROFILES[profile])
+        except ConfigurationError as exc:
+            if exc.code != "configuration_busy":
+                raise
+            return "pending"
+
+    def _generate(self, registry, owner, account, binding, key, message, profile):
+        """Claim before calling the provider, then validate and commit in a second transaction."""
+        text, digest = _input(message, profile)
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            scope, library = self._resolve(db, owner, account, binding, key, message, profile.id)
+            if not scope:
+                return "pending"
+            if _candidate(db, scope.id, library, profile, key, message) is not None:
+                return "reused"
+            if _has_claim(db, scope.id, profile, digest):
+                return "pending"
+            with self._budget_lock:
+                if not self._remaining:
+                    return "pending"
+                call = self._prepare(db, owner, account, profile) if self._prepare else self._embed
+                self._remaining -= 1
+            token = _claim(db, scope.id, profile, (digest,))
+        try:
+            matrix = profile.validate_matrix(call(profile, [text]), 1)
+        except Exception:
+            return "pending"
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._resolve(db, owner, account, binding, key, message, profile.id)
+            if current != (scope, library) or _input(message, profile)[1] != digest:
+                return "pending"
+            _finish(db, scope.id, profile, (digest,), token, matrix, "index")
+        return "created"
+
+
+def openai_provider(key_file=None):
+    """Verify the mounted registry key and account credential before claiming billed work."""
+    def prepare(db, owner, account, profile):
+        _, _, settings, imap_key, sorter, sealed_key = AccountConfigurationService._registered(db, owner, account)
+        operator_key, cipher = CredentialProvider._load_operator_key()
+        credentials = CredentialProvider(cipher)
+        if sorter is not None:
+            receipt, = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id=?",
+                                  (account,)).fetchone()
+            credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
+        elif settings is not None and imap_key:
+            mailbox = json.loads(settings)
+            credentials.open(account, (mailbox["host"], mailbox["username"]), imap_key)
+        else:
+            raise TrainingConflict("Use an account whose registry key can be verified.")
+        if key_file:
+            secret = _read_embedding_key(key_file)
+        else:
+            if sorter is None or json.loads(sorter)["openai_model"] != profile.model:
+                raise TrainingConflict("Supply an embedding credential for the selected model.")
+            secret = credentials.open(account, embedding_identity(profile.model), sealed_key)
+        CredentialProvider.check_embedding_separation(operator_key, secret)
+        return lambda selected, texts: _send_embeddings(secret, selected, texts)
+
+    return prepare
+
+
+def _send_embeddings(secret, profile, texts):
+    """Send only to the canonical endpoint with redirects and retries disabled."""
+    from openai import DefaultHttpxClient, OpenAI
+
+    with OpenAI(api_key=secret, base_url=profile.endpoint, max_retries=0,
+                timeout=30, http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False)) as client:
+        response = client.embeddings.create(model=profile.model, input=texts)
+        items = sorted(response.data, key=lambda item: item.index)
+        if response.model != profile.model or [item.index for item in items] != list(range(len(texts))):
+            raise ValueError("The provider did not return the selected model and batch.")
+        return [item.embedding for item in items]
+
+
+def _load_evidence(path):
+    """Read an operator-supplied local manifest with a bounded size."""
+    with path.open("rb") as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError("The evidence manifest exceeds 8 MiB.")
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("The evidence manifest is not valid JSON.") from None
+
+
+def run_recovery(registry, args):
+    """Dispatch offline recovery commands and the explicitly authorized provider path."""
+    action = args.recovery_action
+    if action == "binding":
+        return {"binding": current_training_binding(registry, args.owner, args.account)}
+    if not args.profile:
+        raise ValueError("Select a supported recovery embedding profile.")
+    if args.snapshot and getattr(args, "binding", None):
+        raise ValueError("Supply the snapshot or the mailbox binding for this operation.")
+    if action == "activate-new":
+        return activate_new_messages(registry, args.owner, args.account, args.binding, args.profile)
+    if getattr(args, "binding", None):
+        return update_mailbox_embeddings(registry, args.owner, args.account, args.binding, args.profile, action)
+    if not args.snapshot:
+        raise ValueError("Supply the imported snapshot identifier.")
+    recovery = EmbeddingRecovery(registry, args.owner, args.account, args.snapshot, args.profile)
+    if action == "verify":
+        return recovery.verify(lambda: _load_evidence(args.evidence))
+    if action == "reembed":
+        if not args.allow_provider:
+            raise ValueError("Explicit provider authorization is required.")
+        return recovery.reembed(prepare=openai_provider(args.key_file),
+                                limit=args.limit, batch_size=args.batch_size)
+    if action == "assess":
+        return recovery.assess()
+    if action == "activate":
+        return recovery.activate()
+    return recovery.deactivate(revoke=action == "revoke")

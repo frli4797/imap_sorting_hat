@@ -94,6 +94,12 @@ The registry holds an offline [training library](../src/ish/training_library.py)
 The [cache import](migration.md#preserve-training-history-from-v011) scopes it
 to the registry, owner, account ID and saved mailbox binding.
 It stores content, folder observations, labels and embeddings separately.
+[Embedding recovery](../src/ish/embedding_recovery.py) stores attestations,
+generated vectors and activation separately from the archive. It checks the
+current mailbox binding on every access. The [profile contract](../src/ish/embedding_compatibility.py)
+distinguishes full-body legacy inputs, full structured inputs and bounded preview inputs.
+It validates eligible vectors before profile activation. See the [operator guide](migration.md#assess-and-activate-recovered-embeddings).
+
 Legacy observations lack UIDVALIDITY. They provide evidence for training labels.
 They cannot authorize a move.
 

@@ -720,6 +720,7 @@ A mismatch returns exit code 3. Preserve the affected registry for recovery.
 | Field | What to check |
 | --- | --- |
 | `records` | Each record type has source, imported, reused and unresolved counts. Imported plus reused must equal source. Dry-run imported counts are planned writes. |
+| `snapshot`, `binding` | Private scope identifiers for embedding recovery. |
 | `preserved_examples` | Count of distinct messages with historical folder evidence. Unmapped content is also retained. |
 | `labeled_examples` | Count of source messages with one unambiguous historical destination. Cross-folder evidence needs review. |
 | `decodable_embeddings` | Count of vectors that pass the format and dimension checks for a known structured profile. This count can include unverified providers. |
@@ -744,6 +745,131 @@ For example, use `--embedding-profile structured-message-v1:text-embedding-ada-0
 The importer checks the encoding and vector length.
 It preserves unsupported vectors for review.
 Without a selected profile and verified provider, the usable count is zero.
+
+### Assess and activate recovered embeddings
+
+Use a build with `ish accounts training-embeddings`. Use the same private registry
+and owner as the import. Get the `snapshot` and `binding` values from a repeat import
+with `--dry-run`. Keep reports and evidence with the private backup.
+
+1. Choose one profile based on the input and model that your historical records identify.
+2. Run `assess` to count the retained examples and estimate provider work.
+3. If you have evidence for specific records, prepare the manifest below.
+4. Run `verify --evidence /training/evidence.json` to record the attestation.
+5. Check the report again.
+6. Run `activate` to validate eligible vectors and select the profile.
+
+```sh
+ish accounts training-embeddings \
+  --registry ./private/accounts.sqlite --owner OWNER --account ACCOUNT_ID \
+  --snapshot SNAPSHOT --profile openai/body-only-8192/text-embedding-ada-002/v1 \
+  assess
+```
+
+| Input profile segment | Input to the canonical OpenAI endpoint |
+| --- | --- |
+| `body-only-8192` | First 8,192 Unicode characters of the decoded body, as in v0.1.1. |
+| `structured-message-v1` | First 8,192 Unicode characters of the formatted sender, recipients, subject and body. |
+
+Use the API model name in the profile. Supported models are
+`text-embedding-ada-002` and `text-embedding-3-small` at 1,536 dimensions,
+and `text-embedding-3-large` at 3,072 dimensions. Both inputs use full decoded
+message parts. Preview and automatic sorting use partial fetches and a 6,000-character limit.
+
+Use an independent historical record that identifies the canonical endpoint,
+model, input format and each covered vector. Use only records with clear provenance. Revoke the old attestation before you assert a different origin for a record.
+The current configuration, encoding, vector length and similarity cannot establish provenance.
+The command records your attestation. You must check the historical evidence.
+
+Use the following manifest shape. Replace every placeholder with the matching private value.
+Use the archive's message key and SHA-256 of the original embedding blob.
+Use the empty source profile for a direct v0.1.1 import.
+
+```json
+{
+  "version": 1,
+  "owner": "OWNER",
+  "account": "ACCOUNT_ID",
+  "binding": "BINDING",
+  "snapshot": "SNAPSHOT",
+  "profile": "openai/body-only-8192/text-embedding-ada-002/v1",
+  "reference": "historical-run-record-id",
+  "records": {
+    "MESSAGE_KEY": {"source_profile": "", "sha256": "ORIGINAL_VECTOR_SHA256"}
+  }
+}
+```
+
+| Assessment field | Meaning |
+| --- | --- |
+| `retained` | Messages in the selected snapshot, including unresolved labels. |
+| `decodable` | Messages with an archived vector that decodes at the selected dimension. |
+| `verified_compatible` | Messages with an attested vector or a validated response for this profile. |
+| `unknown` | Messages with a decodable candidate that still needs historical evidence. |
+| `incompatible_or_damaged` | Messages with archived bytes and no decodable candidate for this profile. |
+| `missing` | Messages without archived or verified vectors. |
+| `active` | Eligible messages with a usable vector under the selected active profile. |
+| `estimated_reembed` | Distinct inputs for eligible messages that still need vectors. |
+| `uncertain_inputs` | Claimed inputs awaiting review after a request without a committed result. |
+| `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
+
+Assessment, verification and activation require no network. Activation makes
+verified vectors available to the training library. The preview and automatic
+sorter continue to use their existing models and inputs.
+
+### Fill gaps from retained content
+
+**Caution** This command sends message content to the canonical OpenAI
+endpoint and can incur charges. Mount the registry key that can open the account's
+import receipt or managed IMAP credential. The default uses the sealed embedding
+credential for the selected model. To override it, add `--key-file PATH`. Use a
+separate operator-owned embedding key file with mode `0600`.
+
+1. If this profile is active, run `deactivate` first.
+2. Replace `assess` with `reembed --allow-provider --limit 100 --batch-size 16`.
+3. Run `assess` after processing and check the remaining counts.
+4. Run `activate` when you accept the verified coverage.
+
+Repeat the command to resume. Each complete batch commits before the next request.
+If a request fails or the process stops, the command keeps the affected inputs claimed.
+Later runs skip those inputs. Review provider usage before you allow another request.
+If you accept the possible duplicate charges, run
+`acknowledge-uncertain --binding BINDING` with the same profile and without `--snapshot`.
+This clears the outstanding claims for that mailbox and profile.
+
+For Compose, use the API service's registry mount. Mount the evidence directory
+read-only for verification.
+
+```sh
+docker compose run --rm --no-deps -T \
+  -v "$PWD/private/training:/training:ro" api \
+  ish accounts training-embeddings \
+  --registry /var/lib/ish/accounts/registry.sqlite \
+  --owner OWNER --account ACCOUNT_ID --snapshot SNAPSHOT \
+  --profile openai/body-only-8192/text-embedding-ada-002/v1 \
+  verify --evidence /training/evidence.json
+```
+
+For `reembed`, use the API service's registry key mount. If you use an override,
+mount its key file read-only and use its container path.
+
+To withdraw historical approvals, run `revoke`. To pause reuse and keep the
+approvals, run `deactivate`. To return to a previous profile, activate it again.
+These operations preserve the import, corrected labels, and generated vectors.
+
+### Select a profile for new messages
+
+Use `activate-new` for an account that has no training snapshot or eligible
+archive vectors. This selects the profile for newly indexed messages. It leaves
+archive evidence inactive and requires separate authorization for provider use.
+
+1. Run `ish accounts training-embeddings --registry PATH --owner OWNER --account ACCOUNT_ID binding`.
+2. Copy the reported binding from the offline registry.
+3. Run the same command with `--profile PROFILE activate-new --binding BINDING` in place of `binding`.
+
+Use `deactivate --binding BINDING` to clear the selection without a snapshot.
+Use `revoke --binding BINDING` to also withdraw historical attestations under that profile.
+The current automatic sorter does not use this selection.
 
 ### Roll back the training import
 
