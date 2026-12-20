@@ -18,6 +18,7 @@ import pytest
 
 from werkzeug.serving import make_server
 
+from ish.imap import BODY_KEY, HEADER_KEY
 from test_sorting_preview import PreviewMailbox, message, preview_fixture, request_preview
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
@@ -55,6 +56,15 @@ class ApprovalMailbox(PreviewMailbox):
         return {b"UIDVALIDITY": self.generations[folder]}
 
     def fetch(self, uids, data):
+        if data == ["RFC822.SIZE"] or set(data) == {key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (HEADER_KEY, BODY_KEY)}:
+            assert self.readonly
+            self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
+            parts = {uid: self.folders[self.selected_folder][uid].raw_parts()
+                     for uid in uids if uid in self.folders[self.selected_folder]}
+            if data == ["RFC822.SIZE"]:
+                return {uid: {b"RFC822.SIZE": len(raw[BODY_KEY])}
+                        for uid, raw in parts.items()}
+            return parts
         if data == ["FLAGS"]:
             return {
                 uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}

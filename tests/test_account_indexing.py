@@ -27,6 +27,9 @@ class IndexMailbox(FakeImapClient):
         self.selected_folder = folder
         return {b"UIDVALIDITY": self.validities[folder], b"UIDNEXT": self.next_uids[folder]}
 
+    def folder_status(self, folder, fields):
+        return {b"UIDVALIDITY": self.validities[folder]}
+
     def search(self, criteria):
         assert len(criteria) == 2 and criteria[0] == "UID"
         self.commands.append(("UID SEARCH", *criteria))

@@ -52,8 +52,8 @@ class PreviewMailbox(FakeImapClient):
         self.searches.append((self.selected_folder, tuple(criteria)))
         operands = list(criteria)
         index = operands.index("UID")
-        start, end = map(int, operands[index + 1].split(":"))
-        return [uid for uid in super().search(criteria) if start <= uid <= end]
+        ranges = [tuple(map(int, segment.split(":"))) for segment in operands[index + 1].split(",")]
+        return [uid for uid in super().search(criteria) if any(start <= uid <= end for start, end in ranges)]
 
     def fetch(self, uids, data):
         self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))

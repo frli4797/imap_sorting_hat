@@ -22,17 +22,22 @@ class TrainingScope:
     revision: str
     selection: tuple | None
     destinations: tuple[str, ...]
+    generations: dict[str, int]
+    index: int | None
+    archive: tuple | None
 
 
 def resolve_scope(db, registry, owner, account):
     """Use only destinations from the latest index discovery for this revision."""
     index, settings = scoped_id(db, registry, owner, account)
     binding = mailbox_binding(settings.values)
-    destinations = () if index is None else tuple(name for name, in db.execute(
-        """SELECT name FROM index_folders WHERE scope=? AND revision=? AND eligible=1 AND listed=1
-           ORDER BY name""", (index, settings.revision),
+    generations = {} if index is None else dict(db.execute(
+        """SELECT name, validity FROM index_folders WHERE scope=? AND revision=?
+           AND eligible=1 AND listed=1 ORDER BY name""", (index, settings.revision),
     ))
-    scope = TrainingScope(binding, settings.revision, _scope(db, owner, account, binding), destinations)
+    selection = _scope(db, owner, account, binding)
+    archive = _library(db, owner, account, binding) if selection and selection.archive_enabled else None
+    scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index, archive)
     return scope, index, settings
 
 

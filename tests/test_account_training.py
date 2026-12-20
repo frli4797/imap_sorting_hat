@@ -28,9 +28,11 @@ def vector(number, label):
     return result
 
 
-def corpus(tmp_path, monkeypatch, capsys, historical, indexed):
+def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None):
     """Seed the index output and migrate an authentic v0.1.1 cache schema."""
     registry, account = register_index_account(tmp_path, monkeypatch)
+    if configure is not None:
+        configure(registry, account)
     profile = PROFILES[PROFILE]
     moved = Message(None, "sender@example.test", None, "Correct me", "manual transition")
     archive = [(Message(None, "sender@example.test", None, str(i), f"Archive body {i}"), i % 9)

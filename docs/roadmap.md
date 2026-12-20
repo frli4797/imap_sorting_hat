@@ -15,20 +15,10 @@ Before production use, complete these checks with offline fixtures.
 
 ## Next
 
-### Restore training before adding features
-
-The registry sorter currently uses the [preview sample limits](architecture.md#training-data-today).
-With nine destinations, it selects at most 63 examples.
-
-**Use the trained model.** Score new mail with the latest compatible account model.
-Keep the 30-second default and existing move safeguards.
-See [Independent account training](architecture.md#independent-account-training) for the published model.
-
 ### Verify recovery with offline fixtures
 
 - Compare both sorters on the same held-out messages. Check results by folder.
-- Verify that the automatic sorter loads the trained model after a restart.
-- Test account isolation, retries and rollback. Verify that dry runs preserve folders and flags.
+- Rehearse cutover and rollback with an upgraded copy of the registry.
 
 ### After recovery
 

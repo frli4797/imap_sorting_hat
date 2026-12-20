@@ -18,7 +18,7 @@ that may no longer exist on the server. An IMAP scan cannot recover those exampl
 
 Each account must support **at least 16,000 eligible messages and their embeddings**
 as training input before the evaluation split. Smaller accounts can start earlier.
-The [current sorters](architecture.md#training-data-today) do not guarantee this capacity.
+[Independent training](architecture.md#independent-account-training) supports this capacity.
 
 ### Separate message content, mailbox observations and training labels
 
@@ -52,8 +52,8 @@ Use one versioned profile for recovered training and new messages. The profile
 identifies the provider, endpoint, model, input format and dimension. A body-only
 profile uses exactly the first 8,192 characters of the decoded body.
 Structured standalone input includes headers and uses the same character limit.
-Preview and automatic sorting use partial IMAP fetches and a 6,000-character limit.
-Keep their current predictions independent of activation in the training library.
+Preview uses partial IMAP fetches and a 6,000-character limit.
+Automatic sorting reads full message parts and uses the published model's active profile.
 
 Record approval for each archived vector against its owner, account, mailbox and
 snapshot. Keep approval and generated vectors separate from the import receipt.
@@ -97,9 +97,10 @@ Make the retained, eligible examples available before the training and evaluatio
 Keep preview limits independent of training capacity.
 
 Independent training publishes the model and its evaluation together in the registry.
-The current automatic sorter checks for new mail every 30 seconds by default.
-Connecting it to the latest compatible account model is [planned](roadmap.md).
-Keep the configured score threshold and minimum gap over the second choice.
+The automatic sorter checks for new mail every 30 seconds by default.
+Each pass loads the latest compatible publication and applies the configured score and gap thresholds.
+The indexer handles missing vectors under separate provider authorization.
+Automatic dispatch checks the publication again before it claims each move.
 
 When live sorting is enabled, move each qualifying message as soon as it passes all safety checks.
 

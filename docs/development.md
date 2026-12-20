@@ -43,6 +43,7 @@ python -m pytest -q tests
 | Ownership, picker and managed credentials | `test_account_api.py`, `test_account_imap_configuration.py` |
 | Registry import, credential rotation and worker simulation | `test_registry_worker.py` |
 | Automatic schedules, scan progress and move permissions | `test_automatic_sorting.py` |
+| Published model loading and nine-destination scoring | `test_automatic_account_model.py` |
 | Compose mounts and [staging refresh](docker.md#automated-staging-refresh) | `test_docker_compose.py`, `test_staging_refresh.py` |
 | Preview, approval and retry safety | `test_sorting_preview.py`, `test_move_approval.py` |
 
