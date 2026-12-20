@@ -1,4 +1,4 @@
-import email
+import email.message
 import logging
 import re
 import string

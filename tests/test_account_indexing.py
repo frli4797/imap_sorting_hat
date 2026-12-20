@@ -1,0 +1,592 @@
+"""Synthetic IMAP fixtures and safety checks for the account indexer."""
+
+from copy import deepcopy
+from importlib.util import find_spec
+
+import imapclient
+import pytest
+
+from fake_imap import FakeImapClient, FakeMailboxMessage
+from ish.imap import BODY_KEY, HEADER_KEY
+from test_training_library import DESTINATIONS
+
+
+class IndexMailbox(FakeImapClient):
+    """Reject writes and model UIDNEXT independently of message removal."""
+
+    def __init__(self, folders):
+        super().__init__(folders)
+        self.validities = dict.fromkeys(folders, 1)
+        self.next_uids = {folder: max(rows, default=0) + 1 for folder, rows in folders.items()}
+        self.commands = []
+
+    def select_folder(self, folder, readonly=False):
+        assert readonly and folder in self.folders
+        self.commands.append(("EXAMINE", folder))
+        self.selected_folder = folder
+        return {b"UIDVALIDITY": self.validities[folder], b"UIDNEXT": self.next_uids[folder]}
+
+    def search(self, criteria):
+        assert len(criteria) == 2 and criteria[0] == "UID"
+        self.commands.append(("UID SEARCH", *criteria))
+        first, last = map(int, criteria[1].split(":"))
+        return [uid for uid in self.folders[self.selected_folder] if first <= uid <= last]
+
+    def fetch(self, uids, data):
+        if data == ["RFC822.SIZE"]:
+            self.commands.append(("UID SIZE",))
+            return {uid: {b"RFC822.SIZE": len(self.folders[self.selected_folder][uid].raw_parts()[BODY_KEY])}
+                    for uid in uids}
+        assert set(data) == {key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (BODY_KEY, HEADER_KEY)}
+        self.commands.append(("UID FETCH", *data))
+        return super().fetch(uids, data)
+
+    def append(self, folder, message):
+        uid = self.next_uids[folder]
+        self.folders[folder][uid] = deepcopy(message)
+        self.next_uids[folder] = uid + 1
+        return uid
+
+    def reject_write(self, *args, **kwargs):
+        raise AssertionError("The indexer must never mutate IMAP")
+
+    add_flags = remove_flags = move = copy = uid_expunge = expunge = reject_write
+
+
+def synthetic_mailbox():
+    """Provide an empty inbox and nine destination leaves with read mail."""
+    folders = {folder: {1: FakeMailboxMessage(
+        f"Receipt {folder}", "sender@example.test", "reader@example.test", "Synthetic receipt",
+        {imapclient.SEEN, imapclient.FLAGGED},
+    )} for folder in DESTINATIONS}
+    return IndexMailbox({"INBOX": {}, **folders, "Ignored": deepcopy(folders[DESTINATIONS[0]])})
+
+
+def register_index_account(tmp_path, monkeypatch, *, owner="owner", username="mail@example.test"):
+    """Register only isolated synthetic configuration and credentials."""
+    from cryptography.fernet import Fernet
+    import yaml
+
+    from ish.account_registry import AccountRegistry
+    from test_registry_worker import import_account
+
+    registry = AccountRegistry(tmp_path / "index.sqlite")
+    key = tmp_path / "credential-key"
+    if not key.exists():
+        key.write_bytes(Fernet.generate_key())
+        key.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
+    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", "imap.example.test")
+    path = tmp_path / f"{owner}-{username}.yaml"
+    path.write_text(yaml.safe_dump(dict(
+        host="imap.example.test", username=username, password="synthetic", openai_api_key="synthetic",
+        source_folders=["INBOX", "Ignored"], destination_folders=list(DESTINATIONS),
+        ignore_folders=["Ignored"],
+    )))
+    path.chmod(0o600)
+    before = {item.id for item in registry.list_accounts(owner)} if registry.path.exists() else set()
+    assert import_account(registry.path, path, owner=owner) == 0
+    account, = {item.id for item in registry.list_accounts(owner)} - before
+    return registry, account
+
+
+def run_pass(registry, account, mailbox, *, owner="owner", **kwargs):
+    """Use the production workflow with an in-memory IMAP connection."""
+    from contextlib import contextmanager
+
+    from ish.account_indexing import index_account
+
+    @contextmanager
+    def connect(config, deadline):
+        assert "openai_api_key" not in config
+        yield mailbox
+
+    return index_account(registry, owner, account, connection=connect, **kwargs)
+
+
+def test_full_unchanged_mailbox_and_flags_beyond_preview(tmp_path, monkeypatch):
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    for folder in DESTINATIONS:
+        for i in range(10):
+            mailbox.append(folder, FakeMailboxMessage(
+                f"Read example {i} {folder}", "a@example.test", "b@example.test", "Read", {imapclient.SEEN},
+            ))
+    snapshot = deepcopy(mailbox.folders)
+    for _ in range(3):
+        assert run_pass(registry, account, mailbox)["status"] == "complete"
+    indexed = list(indexed_examples(registry, "owner", account))
+    assert len(indexed) == 99
+    assert {copy.label for copy in indexed} == set(DESTINATIONS)
+    assert mailbox.folders == snapshot
+    assert {command[0] for command in mailbox.commands} == {"EXAMINE", "UID SEARCH", "UID FETCH", "UID SIZE"}
+    assert ("EXAMINE", "Ignored") not in mailbox.commands
+    assert run_pass(registry, account, mailbox)["embeddings"] == {"pending": 99}
+
+
+def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
+    from ish.account_registry import AccountRegistry
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    folder = DESTINATIONS[0]
+    for i in range(30):
+        mailbox.append(folder, FakeMailboxMessage(str(i), "a@example.test", "", "Synthetic"))
+    original_fetch = mailbox.fetch
+
+    def missing_fetch(uids, data):
+        if mailbox.selected_folder == folder and data != ["RFC822.SIZE"]:
+            return {}
+        return original_fetch(uids, data)
+
+    monkeypatch.setattr(mailbox, "fetch", missing_fetch)
+    assert run_pass(registry, account, mailbox)["status"] == "partial"
+    assert folder not in {copy.folder for copy in indexed_examples(registry, "owner", account)}
+    monkeypatch.setattr(mailbox, "fetch", original_fetch)
+    assert run_pass(registry, account, mailbox)["status"] == "complete"
+    newest = mailbox.append(folder, FakeMailboxMessage("New mail", "a@example.test", "", "Arrived while indexing"))
+    reopened = AccountRegistry(registry.path)
+    run_pass(reopened, account, mailbox)
+    indexed = [copy.uid for copy in indexed_examples(reopened, "owner", account) if copy.folder == folder]
+    assert newest in indexed and len(indexed) < newest
+    for _ in range(4):
+        run_pass(reopened, account, mailbox)
+    assert {copy.uid for copy in indexed_examples(reopened, "owner", account) if copy.folder == folder} == set(range(1, newest + 1))
+
+
+def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, monkeypatch):
+    from ish.index_library import confirm_correction, indexed_examples
+    from ish.preview_runner import PreviewError
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    calls = []
+
+    def ensure(**request):
+        calls.append(request["msg_hash"])
+        assert request["message"].hash() == request["msg_hash"]
+        # Check that the request is durable and no writer is held across the call.
+        with request["registry"]._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            assert db.execute("SELECT 1 FROM index_embeddings WHERE hash=?", (request["msg_hash"],)).fetchone()
+        return "reused"
+
+    service = dict(select_profile=lambda *_: ("test/profile/v1", 1), ensure_embedding=ensure)
+    assert run_pass(registry, account, mailbox, **service)["embeddings"]["reused"] == 9
+    old_folder, new_folder = DESTINATIONS[:2]
+    uid = mailbox.append(new_folder, mailbox.folders[old_folder][1])
+    run_pass(registry, account, mailbox, **service)
+
+    rows = list(indexed_examples(registry, "owner", account))
+    old = next(copy for copy in rows if copy.folder == old_folder)
+    new = next(copy for copy in rows if copy.folder == new_folder and copy.uid == uid)
+    assert old.state == new.state == "ambiguous"
+    assert old.observation_id != new.observation_id
+    del mailbox.folders[old_folder][1]
+    run_pass(registry, account, mailbox, **service)
+    with pytest.raises(PreviewError, match="correction_evidence_unavailable"):
+        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10)
+    run_pass(registry, account, mailbox, **service)
+    for _ in range(2):
+        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10)
+    corrected = list(indexed_examples(registry, "owner", account))
+    labels = {copy.observation_id: (copy.label, copy.state) for copy in corrected}
+    assert labels[old.observation_id] == (None, "retired")
+    assert labels[new.observation_id] == (new_folder, "manual_correction")
+    assert len(corrected) == 10
+    assert len(calls) == 9
+
+
+def test_scope_and_revision_are_rechecked_before_commit(tmp_path, monkeypatch):
+    from ish.account_configuration import AccountConfigurationService, ConfigurationError
+    from ish.index_library import indexed_examples
+
+    registry, first = register_index_account(tmp_path, monkeypatch)
+    _, second = register_index_account(tmp_path, monkeypatch, username="second@example.test")
+    _, foreign = register_index_account(tmp_path, monkeypatch, owner="other")
+    mailbox = synthetic_mailbox()
+    for owner, account in (("owner", first), ("owner", second), ("other", foreign)):
+        assert run_pass(registry, account, mailbox, owner=owner)["indexed"] == 9
+    with pytest.raises(ConfigurationError, match="not found"):
+        list(indexed_examples(registry, "other", first))
+    groups = [{row.observation_id for row in indexed_examples(registry, owner, account)}
+              for owner, account in (("owner", first), ("owner", second), ("other", foreign))]
+    assert len(set.union(*groups)) == 27
+    assert run_pass(registry, foreign, mailbox)["status"] == "account_not_found"
+
+    service = AccountConfigurationService(registry)
+    fetch = mailbox.fetch
+
+    def rebind_after_fetch(uids, data):
+        result = fetch(uids, data)
+        if data != ["RFC822.SIZE"]:
+            current = service.resolve("owner", first)
+            service.update("owner", first, current.revision, dict(username="rebound", password="synthetic"))
+        return result
+
+    mailbox.append(DESTINATIONS[0], FakeMailboxMessage("Never persisted", "a@example.test", "", "Synthetic"))
+    monkeypatch.setattr(mailbox, "fetch", rebind_after_fetch)
+    assert run_pass(registry, first, mailbox)["status"] == "configuration_changed"
+    assert not list(indexed_examples(registry, "owner", first))
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_observations").fetchone() == (27,)
+
+
+def test_folder_removal_and_generation_change_preserve_prior_labels(tmp_path, monkeypatch):
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    folder = DESTINATIONS[0]
+    # Place a sparse UID outside the first historical window.
+    mailbox.folders[folder][4097] = FakeMailboxMessage("Sparse", "a@example.test", "", "Synthetic")
+    mailbox.next_uids[folder] = 4098
+    for _ in range(3):
+        run_pass(registry, account, mailbox)
+    old = [row for row in indexed_examples(registry, "owner", account) if row.folder == folder]
+    assert {row.uid for row in old} == {1, 4097}
+
+    select = mailbox.select_folder
+    mailbox.folders[folder][4098] = FakeMailboxMessage("Racing", "a@example.test", "", "Synthetic")
+    mailbox.next_uids[folder] += 1
+    fetch = mailbox.fetch
+
+    def reset_mid_fetch(uids, fields):
+        data = fetch(uids, fields)
+        if mailbox.selected_folder == folder and fields != ["RFC822.SIZE"]:
+            mailbox.validities[folder] += 1
+        return data
+
+    monkeypatch.setattr(mailbox, "fetch", reset_mid_fetch)
+    assert "uidvalidity_changed" in run_pass(registry, account, mailbox)["issues"]
+    assert len([row for row in indexed_examples(registry, "owner", account) if row.folder == folder]) == 2
+    monkeypatch.setattr(mailbox, "fetch", fetch)
+
+    def interrupted_list():
+        raise OSError("Synthetic LIST failure")
+
+    removed = mailbox.folders.pop(folder)
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "list_folders", interrupted_list)
+        assert run_pass(registry, account, mailbox)["status"] == "discovery_failed"
+    assert list(indexed_examples(registry, "owner", account))
+    run_pass(registry, account, mailbox)
+    assert all(row.label == folder for row in indexed_examples(registry, "owner", account) if row.folder == folder)
+    mailbox.folders[folder] = {1: removed[4098]}
+    mailbox.next_uids[folder] = 2
+    assert mailbox.select_folder == select
+    run_pass(registry, account, mailbox)
+    rows = [row for row in indexed_examples(registry, "owner", account) if row.folder == folder]
+    assert {(row.uidvalidity, row.uid) for row in rows} == {(1, 1), (1, 4097), (2, 1)}
+    assert all(row.absent_checks == 0 for row in rows)
+
+
+def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    entered, finish = Event(), Event()
+    requests = []
+
+    def interrupted(**request):
+        requests.append(request)
+        if len(requests) == 1:
+            entered.set()
+            assert finish.wait(5)
+            raise RuntimeError("No details in output")
+        return "pending"
+
+    selected = dict(select_profile=lambda *_: ("test/profile/v1", 1))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run_pass, registry, account, mailbox, ensure_embedding=interrupted, **selected)
+        try:
+            assert entered.wait(5)
+            assert run_pass(registry, account, mailbox, **selected)["status"] == "configuration_busy"
+        finally:
+            finish.set()
+        result = future.result(timeout=5)
+    assert result["embeddings"]["pending"] == 9
+    assert len(requests) == 9
+    retried = run_pass(registry, account, mailbox, ensure_embedding=lambda **_: "created", **selected)
+    assert retried["embeddings"] == {"created": 9, "reused": 0, "pending": 0}
+    assert run_pass(registry, account, mailbox, **selected)["embeddings"]["pending"] == 0
+
+
+def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
+    from ish.account_configuration import AccountConfigurationService
+    from ish.account_mailbox import mailbox_binding
+    from ish.index_library import indexed_examples
+    from ish.move_store import MoveStore
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    destination = DESTINATIONS[0]
+    source_uid = mailbox.append("INBOX", FakeMailboxMessage("Sorted", "a@example.test", "", "Synthetic"))
+    run_pass(registry, account, mailbox)
+    store = MoveStore(registry)
+    config = AccountConfigurationService(registry).resolve("owner", account)
+    result = store.publish("owner", account, {
+        "_mailbox_binding": mailbox_binding(config.values), "_configuration_revision": config.revision,
+        "_destination_generations": {destination: 1}, "decisions": [
+            {"source_folder": "INBOX", "uidvalidity": 1, "uid": source_uid, "destination": destination},
+        ],
+    }, automatic=True)
+    # This fixture records the result of a separate pass. Indexing never invokes the move service.
+    proposal = result["decisions"][0]["proposal_id"]
+    operation, created = store.start("owner", account, result["preview_id"], [proposal], "test", automatic=True)
+    assert created
+    destination_uid = mailbox.append(destination, mailbox.folders["INBOX"].pop(source_uid))
+    with registry._connect() as db:
+        db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
+                   (destination_uid, operation))
+    run_pass(registry, account, mailbox)
+    item, = (row for row in indexed_examples(registry, "owner", account)
+             if row.folder == destination and row.uid == destination_uid)
+    assert item.state == "ish_move" and item.label is None
+
+
+def test_v011_import_reverification_after_indexing(tmp_path, monkeypatch, capsys):
+    import json
+    from ish.index_library import indexed_examples
+    from ish.training_library import retained_examples
+    from test_training_library import command, legacy_cache
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    source = tmp_path / "cache.sqlite"
+    legacy_cache(source, count=18, historic=9)
+    original = source.read_bytes()
+    capsys.readouterr()
+    assert command(registry, account, source) == 0
+    capsys.readouterr()
+    before = list(retained_examples(registry, "owner", account))
+    mailbox = synthetic_mailbox()
+    assert run_pass(registry, account, mailbox)["indexed"] == 9
+    assert len(list(indexed_examples(registry, "owner", account))) == 9
+    assert command(registry, account, source) == 0
+    assert json.loads(capsys.readouterr().out)["records"]["content"]["reused"] == 19
+    assert list(retained_examples(registry, "owner", account)) == before
+    assert source.read_bytes() == original
+
+
+def combined_recovery():
+    """Require the actual sibling service in a combined checkout."""
+    if find_spec("ish.embedding_recovery") is None:
+        pytest.skip("requires the sibling recovery PR")
+    from ish import embedding_recovery
+
+    return embedding_recovery
+
+
+def test_sibling_embedding_adapter_reuses_and_keeps_new_content_pending(tmp_path, monkeypatch, capsys):
+    """Run the combined contract once both recovery branches share a checkout."""
+    import json
+    from ish.account_indexing import recovery_adapter
+    from ish.imap import parse_message
+    from test_training_library import command, legacy_cache
+
+    recovery_module = combined_recovery()
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    historical = parse_message(mailbox.folders[DESTINATIONS[0]][1].raw_parts())
+    source = tmp_path / "cache.sqlite"
+    legacy_cache(source, count=1)
+    # Match the indexed body while keeping the legacy content and observation identity distinct.
+    import sqlite3
+    from ish.message import Message
+    with sqlite3.connect(source) as db:
+        legacy = Message(None, "v011@example.test", None, "Original", historical.body)
+        old_hash, = db.execute("SELECT msg_hash FROM folder_messages").fetchone()
+        db.execute("UPDATE messages_content SET msg_hash=?, from_addr=?, subject=?, body=? WHERE msg_hash=?",
+                   (legacy.hash(), legacy.from_addr, legacy.subject, legacy.body, old_hash))
+        db.execute("UPDATE folder_messages SET msg_hash=? WHERE msg_hash=?", (legacy.hash(), old_hash))
+        db.execute("UPDATE embeddings SET msg_hash=? WHERE msg_hash=?", (legacy.hash(), old_hash))
+    capsys.readouterr()
+    assert command(registry, account, source) == 0
+    imported = json.loads(capsys.readouterr().out)
+    recovery = recovery_module.EmbeddingRecovery(
+        registry, "owner", account, imported["snapshot"], "openai/body-only-8192/text-embedding-ada-002/v1",
+    )
+    recovery.reembed(lambda profile, texts: [[0.25] * profile.dimension for _ in texts], limit=1, batch_size=1)
+    recovery.activate()
+    resolve, ensure = recovery_adapter()
+    result = run_pass(registry, account, mailbox, select_profile=resolve, ensure_embedding=ensure)
+    assert result["embeddings"] == {"reused": 1, "created": 0, "pending": 8}
+    assert command(registry, account, source) == 0
+
+
+def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkeypatch):
+    from ish.account_indexing import MESSAGE_BYTES
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    folder = DESTINATIONS[0]
+    large = mailbox.append(folder, FakeMailboxMessage("Large", "a@example.test", "", "Synthetic"))
+    raw_fetch = mailbox.fetch
+
+    def reported_size(uids, data):
+        if mailbox.selected_folder == folder and large in uids:
+            assert data == ["RFC822.SIZE"]
+            sizes = raw_fetch(uids, data)
+            sizes[large][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
+            return sizes
+        return raw_fetch(uids, data)
+
+    monkeypatch.setattr(mailbox, "fetch", reported_size)
+    result = run_pass(registry, account, mailbox)
+    assert result["status"] == "partial" and result["oversized_pending"] == 1
+    assert result["indexed"] == 9
+    assert large not in {row.uid for row in indexed_examples(registry, "owner", account) if row.folder == folder}
+    del mailbox.folders[folder][large]
+    assert run_pass(registry, account, mailbox)["oversized_pending"] == 0
+
+
+def test_index_cli_help_in_fresh_process():
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-m", "ish", "index", "--help"], check=True,
+                            capture_output=True, text=True)
+    assert "observations" in result.stdout
+    assert "confirm" in result.stdout
+
+
+def test_reactivation_never_uses_stale_completed_queue_entries(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    selection = ("test/profile/v1", 1)
+
+    def select(*_):
+        return selection
+
+    complete = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=lambda **_: "reused")
+    assert complete["embeddings"]["pending"] == 0
+    selection = None
+    assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
+    selection = ("test/profile/v1", 2)
+    assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
+
+
+@pytest.mark.parametrize("with_archive", [False, True])
+def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, capsys, with_archive):
+    """Cover new generation, retrieval, offline corrections and binding isolation."""
+    from ish.account_configuration import AccountConfigurationService
+    from ish.account_mailbox import mailbox_binding
+    from ish.account_registry import AccountRegistry
+    from ish.account_indexing import recovery_adapter
+    from ish.index_library import confirm_correction, indexed_examples
+    from test_training_library import command, legacy_cache
+
+    recovery = combined_recovery()
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    if with_archive:
+        source = tmp_path / "cache.sqlite"
+        legacy_cache(source, count=0)
+        capsys.readouterr()
+        assert command(registry, account, source) == 0
+
+    old_folder, new_folder = DESTINATIONS[:2]
+    mailbox = IndexMailbox({"INBOX": {}, old_folder: {1: FakeMailboxMessage(
+        "First new training example", "a@example.test", "b@example.test", "Synthetic", {imapclient.SEEN},
+    )}, new_folder: {}})
+    configuration = AccountConfigurationService(registry)
+    binding = mailbox_binding(configuration.resolve("owner", account).values)
+    profile = "openai/body-only-8192/text-embedding-ada-002/v1"
+    provider_calls = []
+
+    def embed(selected, texts):
+        provider_calls.extend(texts)
+        assert selected.id == profile
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+        return [[0.125] * selected.dimension for _ in texts]
+
+    service = recovery.EmbeddingService(embed=embed, allow_provider=True, limit=1)
+    select, offline = recovery_adapter()
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embedding=service.ensure_embedding)["embeddings"]["pending"] == 1
+    recovery.activate_new_messages(registry, "owner", account, binding, profile)
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embedding=offline)["embeddings"]["pending"] == 1
+    assert not provider_calls
+
+    if with_archive:
+        from ish.training_library import retained_examples
+
+        archived, = retained_examples(registry, "owner", account)
+        assert service.vector_for(registry=registry, owner="owner", account=account, binding=binding,
+                                  msg_hash=archived.message.hash(), message=archived.message, profile=profile) is None
+
+    registry = AccountRegistry(registry.path)
+    result = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=service.ensure_embedding)
+    assert result["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    original, = indexed_examples(registry, "owner", account)
+    request = dict(registry=registry, owner="owner", account=account, binding=binding,
+                   msg_hash=original.message.hash(), message=original.message, profile=profile)
+    assert service.vector_for(**request).tolist() == [0.125] * 1536
+
+    mailbox.append(new_folder, mailbox.folders[old_folder].pop(1))
+    for _ in range(2):
+        run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=service.ensure_embedding)
+    replacement, = [item for item in indexed_examples(registry, "owner", account) if item.folder == new_folder]
+    confirm_correction(registry, "owner", account, original.observation_id, replacement.observation_id, 10)
+    assert len(provider_calls) == 1
+    assert {item.label for item in indexed_examples(registry, "owner", account)} == {None, new_folder}
+
+    recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "deactivate")
+    assert service.vector_for(**request) is None
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embedding=offline)["embeddings"]["pending"] == 1
+    recovery.activate_new_messages(registry, "owner", account, binding, profile)
+    rechecked = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=offline)
+    assert rechecked["embeddings"]["reused"] == 1
+    recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "revoke")
+    assert service.vector_for(**request) is None
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embedding=offline)["embeddings"]["pending"] == 1
+    recovery.activate_new_messages(registry, "owner", account, binding, profile)
+
+    old = configuration.resolve("owner", account)
+    configuration.update("owner", account, old.revision, dict(username="rebound", password="synthetic"))
+    assert service.vector_for(**request) is None
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embedding=service.ensure_embedding)["embeddings"]["pending"] == 1
+    assert len(provider_calls) == 1
+
+
+def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, monkeypatch):
+    from ish import index_cli
+    from ish.account_configuration import AccountConfigurationService
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    service = AccountConfigurationService(registry)
+    times = []
+
+    class StopAfterFirstWait:
+        """Capture a scheduled delay and stop the supervisor."""
+        def is_set(self):
+            return bool(times)
+
+        def wait(self, delay):
+            times.append(delay)
+
+    def invoke(module, args, *, timeout):
+        assert module == "ish.index_cli"
+        assert args == [str(registry.path), "owner", account, None, 0]
+        assert timeout == index_cli.PASS_SECONDS + 5
+        return {"status": "complete"}
+
+    monkeypatch.setattr(index_cli, "run_bounded", invoke)
+    monkeypatch.setattr(index_cli.time, "monotonic", lambda: 200)
+    for expected in [30, 90]:
+        times.clear()
+        assert index_cli._poll(registry, "owner", account, StopAfterFirstWait(), once=False) == 0
+        assert times == [expected]
+        snapshot = service.resolve("owner", account)
+        assert not snapshot.automation["automatic_sorting"]
+        service.update("owner", account, snapshot.revision, dict(poll_interval_seconds=90))

@@ -1,0 +1,179 @@
+"""Registry storage for indexed mail, independent of imported snapshot evidence."""
+
+from dataclasses import dataclass
+import json
+
+from .account_configuration import AccountConfigurationService
+from .account_mailbox import mailbox_binding
+from .message import Message
+from .preview_runner import PreviewError
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS index_scopes (
+        id INTEGER PRIMARY KEY, owner TEXT NOT NULL REFERENCES owners(id),
+        account TEXT NOT NULL REFERENCES accounts(id), binding TEXT NOT NULL,
+        UNIQUE (owner, account, binding)
+    )""",
+    """CREATE TABLE IF NOT EXISTS index_folders (
+        scope INTEGER NOT NULL REFERENCES index_scopes(id), name TEXT NOT NULL,
+        revision TEXT NOT NULL, eligible INTEGER NOT NULL, listed INTEGER NOT NULL,
+        attempted REAL NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0,
+        disappeared INTEGER NOT NULL DEFAULT 0, validity INTEGER,
+        newest INTEGER NOT NULL DEFAULT 0, history INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS index_content (
+        scope INTEGER NOT NULL REFERENCES index_scopes(id), hash TEXT NOT NULL,
+        payload TEXT NOT NULL, PRIMARY KEY (scope, hash)
+    )""",
+    """CREATE TABLE IF NOT EXISTS index_observations (
+        id INTEGER PRIMARY KEY, scope INTEGER NOT NULL, folder TEXT NOT NULL,
+        validity INTEGER NOT NULL, uid INTEGER NOT NULL, hash TEXT NOT NULL,
+        first_seen REAL NOT NULL, absent INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
+        FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name),
+        UNIQUE (scope, folder, validity, uid)
+    )""",
+    "CREATE INDEX IF NOT EXISTS index_observations_content ON index_observations(scope, hash)",
+    """CREATE TABLE IF NOT EXISTS index_corrections (
+        scope INTEGER NOT NULL REFERENCES index_scopes(id),
+        previous INTEGER NOT NULL REFERENCES index_observations(id),
+        replacement INTEGER NOT NULL REFERENCES index_observations(id),
+        confirmed REAL NOT NULL, PRIMARY KEY (scope, previous), UNIQUE (scope, replacement)
+    )""",
+    """CREATE TABLE IF NOT EXISTS index_gaps (
+        scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL,
+        PRIMARY KEY (scope, folder, validity, uid),
+        FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS index_embeddings (
+        scope INTEGER NOT NULL, hash TEXT NOT NULL, profile TEXT NOT NULL, generation INTEGER NOT NULL,
+        attempted REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
+        PRIMARY KEY (scope, hash, profile, generation)
+    )""",
+)
+
+
+def initialize_library(db):
+    """Add index tables only when the explicit indexing command is used."""
+    for statement in _SCHEMA:
+        db.execute(statement)
+
+
+def scoped_id(db, registry, owner, account, *, revision=None, create=False):
+    """Authorize the owner and resolve the current mailbox scope inside the transaction."""
+    snapshot = AccountConfigurationService(registry).resolve(owner, account, db, require_imported=True)
+    if revision is not None and snapshot.revision != revision:
+        raise PreviewError("configuration_changed")
+    binding = mailbox_binding(snapshot.values)
+    identity = (owner, account, binding)
+    if create:
+        db.execute("INSERT OR IGNORE INTO index_scopes (owner, account, binding) VALUES (?, ?, ?)", identity)
+    if not create and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_scopes'").fetchone():
+        return None, snapshot
+    scope = db.execute("SELECT id FROM index_scopes WHERE owner=? AND account=? AND binding=?", identity).fetchone()
+    return (scope[0] if scope else None), snapshot
+
+
+@dataclass(frozen=True)
+class IndexedExample:
+    """An observed copy with current label eligibility and provenance."""
+
+    observation_id: int
+    folder: str
+    uidvalidity: int
+    uid: int
+    message: Message
+    absent_checks: int
+    state: str
+    label: str | None
+
+
+# Exact COPYUID evidence is stronger than any content or UID correlation.
+_MOVE_RECEIPTS = """SELECT p.destination, p.destination_uidvalidity, i.destination_uid
+    FROM sorting_previews AS v
+    JOIN sorting_operations AS o ON o.preview_id=v.id AND o.account_id=v.account_id
+    JOIN sorting_items AS i ON i.operation_id=o.id
+    JOIN sorting_proposals AS p ON p.id=i.proposal_id AND p.preview_id=v.id
+    WHERE v.owner_id=? AND v.account_id=? AND (
+        o.binding=? OR o.binding IN (
+            SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding=?
+        )
+    ) AND i.destination_uid IS NOT NULL AND i.status IN ('acknowledged', 'applied', 'flags_unverified')"""
+
+
+def examples_in_scope(db, scope, snapshot, owner, account):
+    """Read live-copy labels and retain old observations without changing import rows."""
+    binding = mailbox_binding(snapshot.values)
+    receipts = set(db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding)))
+    for observation, folder, validity, uid, payload, absent, eligible, retired, corrected, ambiguous in db.execute(
+        """SELECT o.id, o.folder, o.validity, o.uid, c.payload, o.absent, f.eligible,
+                  outgoing.previous IS NOT NULL, incoming.replacement IS NOT NULL,
+                  EXISTS (SELECT 1 FROM index_observations peer
+                          WHERE peer.scope=o.scope AND peer.hash=o.hash AND peer.id<>o.id
+                          AND NOT EXISTS (SELECT 1 FROM index_corrections retired
+                                          WHERE retired.scope=peer.scope AND retired.previous=peer.id))
+           FROM index_observations o JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
+           JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
+           LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
+           LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
+           WHERE o.scope=? AND f.revision=? ORDER BY o.id""", (scope, snapshot.revision),
+    ):
+        if retired:
+            state = "retired"
+        elif corrected:
+            state = "manual_correction"
+        elif (folder, validity, uid) in receipts:
+            state = "ish_move"
+        elif ambiguous and eligible:
+            state = "ambiguous"
+        else:
+            state = "observed"
+        label = folder if eligible and state in ("observed", "manual_correction") else None
+        yield IndexedExample(observation, folder, validity, uid, Message(uid, *json.loads(payload)), absent, state, label)
+
+
+def indexed_examples(registry, owner, account):
+    """Yield the indexed half of the training library for the current mailbox."""
+    with registry._connect(read_only=True) as db:
+        db.execute("BEGIN")
+        scope, snapshot = scoped_id(db, registry, owner, account)
+        if scope is not None:
+            yield from examples_in_scope(db, scope, snapshot, owner, account)
+
+
+def confirm_correction(registry, owner, account, previous, replacement, now):
+    """Record an operator-attested copy transition with current UID evidence."""
+    service = AccountConfigurationService(registry)
+    with service.operation_lock("index-pass", account), registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_library(db)
+        scope, snapshot = scoped_id(db, registry, owner, account)
+        saved = db.execute(
+            "SELECT replacement FROM index_corrections WHERE scope=? AND previous=?", (scope, previous),
+        ).fetchone()
+        if saved == (replacement,):
+            return
+        rows = {}
+        for row in db.execute(
+            """SELECT o.id, o.hash, o.folder, o.validity, o.uid, o.first_seen, o.absent, f.eligible
+               FROM index_observations o JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
+               AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision=?
+               WHERE o.scope=? AND o.id IN (?, ?)""", (snapshot.revision, scope, previous, replacement),
+        ):
+            rows[row[0]] = row[1:]
+        old, new = rows.get(previous), rows.get(replacement)
+        if (saved or not old or not new or old[0] != new[0] or old[1] == new[1]
+                or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
+            raise PreviewError("correction_evidence_unavailable")
+        binding = mailbox_binding(snapshot.values)
+        for receipt in db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding)):
+            if receipt == new[1:4]:
+                raise PreviewError("correction_is_ish_move")
+        if db.execute(
+            "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
+            (scope, replacement, replacement),
+        ).fetchone():
+            raise PreviewError("correction_conflict")
+        db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))

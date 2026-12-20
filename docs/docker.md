@@ -103,6 +103,25 @@ account worker uses the registry and key mounts to
 [simulate an imported account](migration.md#import-settings-into-the-account-registry).
 The standalone sorter and Compose simulation use YAML.
 
+## Index a registry account in Docker
+
+Use the [account API Compose deployment](migration.md#docker-compose) with an image that includes `ish index`.
+Keep the existing writable registry mount, operator key and IMAP host policy.
+
+**Caution** This command reads real mail and writes decoded message content to the private registry.
+It uses read-only IMAP commands and leaves message flags intact.
+
+Replace `OWNER_ID` and `ACCOUNT_ID` with the imported account's IDs. Run one pass from the Compose directory.
+
+```sh
+docker compose run --rm --no-deps api ish index \
+  --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once
+```
+
+Replace `once` with `poll` for continuous indexing. Stop the foreground command with Ctrl+C.
+Use the same registry mount on restart to resume progress.
+See [Index an imported account](usage.md#index-an-imported-account) for results and corrections.
+
 ## Simulation with Docker Compose
 
 **Caution** Both [Compose services](../compose.simulation.yaml) read real mail and can

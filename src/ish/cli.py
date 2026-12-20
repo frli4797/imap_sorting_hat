@@ -21,6 +21,11 @@ def main() -> None:
 
         raise SystemExit(automatic_main(args[1:]))
 
+    if args[:1] == ["index"]:
+        from .index_cli import main as index_main
+
+        raise SystemExit(index_main(args[1:]))
+
     from .app import sort_cli
 
     sort_cli(args)

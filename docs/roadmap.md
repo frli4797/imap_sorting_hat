@@ -10,6 +10,9 @@ Verify the [direct cache import](migration.md#preserve-training-history-from-v01
 with independent offline fixtures. Reconcile evidence, isolation and rollback
 before a production release.
 
+Review [continuous indexing and manual corrections](usage.md#index-an-imported-account)
+with offline IMAP fixtures. Verify the shared embedding interface on both recovery branches.
+
 ## Next
 
 ### Restore training before adding features
@@ -18,8 +21,8 @@ The registry sorter currently uses the [preview sample limits](architecture.md#t
 With nine destinations, it selects at most 63 examples. Recover the training
 history and verify its use before starting new features.
 
-1. **Keep the library current.** Index new mail and create missing embeddings on discovery.
-   Record confirmed manual moves. Preserve historical examples when mail leaves IMAP.
+1. **Enable bounded embedding creation for indexed mail.** Verify the embedding service on the
+   combined drafts before enabling a provider for pending requests.
 2. **Restore independent training.** Train and evaluate the random forest on a schedule,
    even with an empty inbox. Remove preview limits from automatic training.
 3. **Use the trained model.** Score new mail with the latest compatible account model.

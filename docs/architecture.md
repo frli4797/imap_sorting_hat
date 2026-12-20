@@ -21,6 +21,9 @@ Web picker / ish accounts client commands
 ish worker --account ACCOUNT_ID
   └─ Registry-backed simulation ── read-only IMAP and OpenAI
 
+ish index --account ACCOUNT_ID
+  └─ Read-only indexing ── registry content, observations and UID progress
+
 ish automatic
   └─ Registry-backed schedules ── account snapshots and durable move claims
        ├─ Prediction ── read-only IMAP and OpenAI
@@ -163,6 +166,34 @@ reporting results. UID mappings, embeddings and the model stay in memory.
 
 The API publishes proposals for approval. The worker sends simulation results directly
 to the operator.
+
+## Registry indexing
+
+The [account indexer](../src/ish/account_indexing.py) polls one imported account on request.
+It uses the account cadence and locks out concurrent index passes.
+It opens selected folders read-only and fetches full message parts with `BODY.PEEK`.
+The separate arrivals and history budgets allow indexing with an empty inbox.
+The history cursor returns to the newest UID after each complete sweep.
+
+Each accepted window confirms UIDVALIDITY after the fetch.
+The registry checks the owner, mailbox binding and configuration revision inside the write transaction.
+That transaction stores content, observations and progress together.
+The indexer releases all registry transactions before external calls.
+
+The [index library](../src/ish/index_library.py) keeps observation IDs separate from content hashes.
+An observation scopes a UID to its folder and UIDVALIDITY. Copies can share one content record.
+A missing UID contributes absence evidence only after a complete reconciliation window.
+Folder removal and UIDVALIDITY resets do not erase examples.
+Use exact move receipts to identify ISH assignments. Preserve ambiguous copies for review.
+An operator can confirm a manual move after two absence checks and a current replacement observation.
+An append-only correction links the two observations and retires the previous label.
+
+The index writes to its own tables. It leaves import receipts and replay checks intact.
+Legacy observations omit UIDVALIDITY, so a matching UID or hash cannot establish copy identity.
+An explicit profile and the embedding service control vector reuse.
+Pending work remains in the registry when the profile or service is unavailable.
+Completions apply to one profile activation. Revocation or reactivation makes old completions ineligible.
+The current classifier and move paths continue to use their existing inputs.
 
 ## Registry automatic sorting
 
