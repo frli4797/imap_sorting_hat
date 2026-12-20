@@ -311,6 +311,7 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
             finish.set()
         result = future.result(timeout=5)
     assert result["embeddings"]["pending"] == 9
+    assert result["status"] == "partial" and result["issues"] == ["embedding_request_failed"]
     assert len(requests) == 9
     retried = run_pass(registry, account, mailbox, ensure_embedding=lambda **_: "created", **selected)
     assert retried["embeddings"] == {"created": 9, "reused": 0, "pending": 0}
@@ -506,13 +507,28 @@ def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkey
             db.execute("BEGIN IMMEDIATE")
         return [[0.125] * selected.dimension for _ in texts]
 
-    service = recovery.EmbeddingService(embed=embed, allow_provider=True, limit=1)
+    key_path = tmp_path / "provider-key"
+    key_path.write_text("synthetic-provider-only")
+    key_path.chmod(0o600)
+    monkeypatch.setattr(recovery, "_send_embeddings", lambda secret, profile, texts: embed(profile, texts))
+    service = recovery.EmbeddingService()
     select, offline = recovery_adapter()
+    _, authorized = recovery_adapter(key_file=key_path, limit=1)
     assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embedding=service.ensure_embedding)["embeddings"]["pending"] == 1
+                    ensure_embedding=authorized)["embeddings"]["pending"] == 1
     recovery.activate_new_messages(registry, "owner", account, binding, profile)
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embedding=offline)["embeddings"]["pending"] == 1
+    # Exercise the canonical provider preflight with an equivalent registry key file.
+    rejected_key = tmp_path / "rejected-provider-key"
+    rejected_key.write_bytes((tmp_path / "credential-key").read_bytes())
+    rejected_key.chmod(0o600)
+    _, rejected = recovery_adapter(key_file=rejected_key, limit=1)
+    failed = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=rejected)
+    assert failed["status"] == "partial" and failed["issues"] == ["embedding_credential_rejected"]
+    assert failed["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
     assert not provider_calls
 
     if with_archive:
@@ -523,7 +539,7 @@ def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkey
                                   msg_hash=archived.message.hash(), message=archived.message, profile=profile) is None
 
     registry = AccountRegistry(registry.path)
-    result = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=service.ensure_embedding)
+    result = run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=authorized)
     assert result["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
     original, = indexed_examples(registry, "owner", account)
     request = dict(registry=registry, owner="owner", account=account, binding=binding,
@@ -532,7 +548,7 @@ def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkey
 
     mailbox.append(new_folder, mailbox.folders[old_folder].pop(1))
     for _ in range(2):
-        run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=service.ensure_embedding)
+        run_pass(registry, account, mailbox, select_profile=select, ensure_embedding=authorized)
     replacement, = [item for item in indexed_examples(registry, "owner", account) if item.folder == new_folder]
     confirm_correction(registry, "owner", account, original.observation_id, replacement.observation_id, 10)
     assert len(provider_calls) == 1
@@ -555,7 +571,7 @@ def test_sibling_indexes_new_messages_under_explicit_activation(tmp_path, monkey
     configuration.update("owner", account, old.revision, dict(username="rebound", password="synthetic"))
     assert service.vector_for(**request) is None
     assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embedding=service.ensure_embedding)["embeddings"]["pending"] == 1
+                    ensure_embedding=authorized)["embeddings"]["pending"] == 1
     assert len(provider_calls) == 1
 
 

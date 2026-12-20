@@ -120,6 +120,9 @@ With `poll`, the provider limit applies to each pass.
 2. Add `--allow-provider --embedding-key-file PATH --embedding-limit COUNT` after `once` or `poll`.
 3. Set `COUNT` to an integer from 1 to 16.
 
+If the pass reports `embedding_credential_rejected`, check the key file and its permissions.
+The registry encryption key and provider key must differ. The pass leaves rejected requests pending.
+
 ### Confirm a manual filing or correction
 
 Confirm a change only when you can identify the exact two copies and verify that a person moved the mail.

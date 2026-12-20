@@ -219,7 +219,7 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
     profile_args = registry, owner, account, binding
     selection = select_profile(*profile_args) if select_profile else None
     if not selection:
-        return _embedding_counts(registry, scope, None, {})
+        return _embedding_counts(registry, scope, None, {}), set()
     profile, generation = selection
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -237,6 +237,7 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
             ((scope, key, profile, generation, time.time()) for key, _ in pending),
         )
     counts = dict(reused=0, created=0)
+    issues = set()
     for key, payload in pending if ensure_embedding is not None else ():
         if select_profile(*profile_args) != selection:
             break
@@ -245,8 +246,12 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                 registry=registry, owner=owner, account=account, binding=binding,
                 msg_hash=key, message=Message(None, *json.loads(payload)), profile=profile,
             )
+        except ConfigurationError:
+            issues.add("embedding_credential_rejected")
+            continue
         except Exception:
-            # Provider failures may include private content. Keep the durable request pending.
+            # Exception details may include message content or credentials.
+            issues.add("embedding_request_failed")
             continue
         if result in counts:
             with registry._connect() as db:
@@ -260,7 +265,7 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                 )
             counts[result] += 1
     current = select_profile(*profile_args)
-    return _embedding_counts(registry, scope, current, counts if current == selection else {})
+    return _embedding_counts(registry, scope, current, counts if current == selection else {}), issues
 
 
 def _embedding_counts(registry, scope, selection, counts):
@@ -320,9 +325,10 @@ def index_account(registry, owner, account, *, connection=account_connection,
                         if exc.code in ("deadline_exceeded", "configuration_changed"):
                             raise
                         errors.append(exc.code)
-            embeddings = _process_embeddings(
+            embeddings, embedding_issues = _process_embeddings(
                 registry, owner, account, scope, binding, revision, select_profile, ensure_embedding,
             )
+            errors.extend(embedding_issues)
             with registry._connect(read_only=True) as db:
                 gaps, = db.execute(
                     """SELECT COUNT(*) FROM index_gaps g JOIN index_folders f
