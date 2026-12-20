@@ -252,7 +252,12 @@ def _rows(source, destination, library_id, source_format, destinations, retained
             raise ValueError("The cache has invalid or conflicting embedding metadata.")
         previous = key, saved_profile
         dimension = vector_dimension(saved_profile)
-        vector = inspect_vector(data, dimension)
+        try:
+            vector = inspect_vector(data, dimension)
+        except ValueError:
+            if source_format != "v0.1.1-layout" or type(data) is not bytes or len(data) > 1024 * 1024:
+                raise
+            vector = None  # Preserve opaque damaged bytes for reconciliation.
         if dimension:
             input_format, model = saved_profile.split(":", 1)
             provider = source_provider
@@ -347,6 +352,8 @@ def import_cache(registry, owner, account, source, *, host, username, destinatio
         return {
             "status": "dry-run" if dry_run else ("unchanged" if existing else "imported"),
             "source_format": source_format,
+            "snapshot": digest,
+            "binding": binding,
             "embedding_profile": profile,
             **report,
         }
@@ -354,15 +361,19 @@ def import_cache(registry, owner, account, source, *, host, username, destinatio
 
 def retained_examples(registry, owner, account, profile=None):
     """Retrieve historical content and labels for the current mailbox only."""
-    if profile is not None and vector_dimension(profile) is None:
-        raise ValueError("Select a supported structured embedding profile.")
+    from .embedding_compatibility import PROFILES
+    from .embedding_recovery import active_vector
+
+    recovery = PROFILES.get(profile)
+    if profile is not None and recovery is None and vector_dimension(profile) is None:
+        raise ValueError("Select a supported embedding profile.")
     with registry._connect(read_only=True) as db:
         db.execute("BEGIN")
         binding = _identity(db, owner, account)
         if not _library_exists(db):
             return
         for row in db.execute(
-            """SELECT c.from_addr, c.to_addr, c.subject, c.body, l.folder, l.state, e.vector
+            """SELECT c.from_addr, c.to_addr, c.subject, c.body, l.folder, l.state, e.vector, b.id, c.msg_hash
                FROM training_libraries b
                JOIN training_content c ON c.library_id = b.id
                JOIN training_labels l ON l.library_id = c.library_id AND l.msg_hash = c.msg_hash
@@ -372,4 +383,7 @@ def retained_examples(registry, owner, account, profile=None):
                ORDER BY c.msg_hash""", (profile, account, owner, binding),
         ):
             vector = np.frombuffer(row[6], dtype="<f8") if row[6] is not None else None
-            yield RetainedExample(Message(None, *row[:4]), row[4], row[5], vector)
+            message = Message(None, *row[:4])
+            if recovery and row[5] == "imported" and row[4]:
+                vector = active_vector(db, row[7], recovery, row[8], message)
+            yield RetainedExample(message, row[4], row[5], vector)

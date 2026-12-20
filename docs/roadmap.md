@@ -8,7 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 Verify the [direct cache import](migration.md#preserve-training-history-from-v011)
 with independent offline fixtures. Reconcile evidence, isolation and rollback
-before a production release.
+before a production release. Rehearse [embedding recovery](migration.md#assess-and-activate-recovered-embeddings) offline before production use.
 
 Review [continuous indexing and manual corrections](usage.md#index-an-imported-account)
 with offline IMAP fixtures. Verify the shared embedding interface on both recovery branches.

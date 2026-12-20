@@ -8,9 +8,10 @@ import numpy as np
 from ish import metrics
 
 from .db import SQLiteCache
+from .embedding_compatibility import STRUCTURED_INPUT, embedding_text
 from .message_repository import MessageRepository
 
-EMBEDDING_INPUT_FORMAT = "structured-message-v1"
+EMBEDDING_INPUT_FORMAT = STRUCTURED_INPUT
 DEFAULT_EMBEDDING_MODEL = "text-embedding-ada-002"
 EMBEDDING_INPUT_PROFILE = f"{EMBEDDING_INPUT_FORMAT}:{DEFAULT_EMBEDDING_MODEL}"
 
@@ -77,7 +78,7 @@ class EmbeddingStore:
                 if message is None:
                     continue
                 ordered_uids.append(uid)
-                texts.append(message.embedding_text()[: self._max_chars])
+                texts.append(embedding_text(message, STRUCTURED_INPUT, max_chars=self._max_chars))
 
             if texts:
                 embeddings_list = self._batch_embeddings(texts)

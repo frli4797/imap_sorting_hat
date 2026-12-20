@@ -195,7 +195,7 @@ def test_bad_cache_rolls_back_partial_inserts_and_retries(tmp_path, capsys):
     good = tmp_path / "good.sqlite"
     shutil.copy2(source, good)
     with sqlite3.connect(source) as db:
-        db.execute("UPDATE embeddings SET data = ?", (b"\x80\x05",))
+        db.execute("UPDATE embeddings SET data = NULL")
     bad = source.read_bytes()
     before = registry.path.read_bytes()
     assert command(registry, account, source) == 1

@@ -22,6 +22,7 @@ from .preview_review import review_fields
 from .model_training import fit_classifier, split_training_data
 from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
+from .embedding_compatibility import PREVIEW_BODY_BYTES, PREVIEW_HEADER_BYTES, PREVIEW_INPUT, embedding_text
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
 
 MAX_SOURCE_FOLDERS = 12
@@ -30,8 +31,7 @@ MIN_TRAINING_PER_DESTINATION = 2
 MAX_SOURCE_MESSAGES = 40
 MAX_TRAINING_PER_DESTINATION = 8
 UID_WINDOW = 1000
-MAX_EMBEDDING_CHARACTERS = 6000
-FETCH_PARTS = {HEADER_KEY: 4096, BODY_KEY: 65536}
+FETCH_PARTS = {HEADER_KEY: PREVIEW_HEADER_BYTES, BODY_KEY: PREVIEW_BODY_BYTES}
 FETCH_FIELDS = [
     field.replace(b"BODY[", b"BODY.PEEK[", 1) + f"<0.{size}>".encode("ascii")
     for field, size in FETCH_PARTS.items()
@@ -54,7 +54,7 @@ def _message_text(parts: dict) -> str | None:
     if not parts:
         return None
     try:
-        return parse_message(parts).embedding_text()[:MAX_EMBEDDING_CHARACTERS]
+        return embedding_text(parse_message(parts), PREVIEW_INPUT)
     except (ValueError, TypeError, LookupError, RecursionError):
         return None
 
