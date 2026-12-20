@@ -88,6 +88,42 @@ destination list and fitted classes must both match the current destinations. A 
 change alone permits reuse. The sorter retrains an incompatible model before
 classification.
 
+## Training data today
+
+The registry holds an offline [training library](../src/ish/training_library.py).
+The [cache import](migration.md#preserve-training-history-from-v011) scopes it
+to the registry, owner, account ID and saved mailbox binding.
+It stores content, folder observations, labels and embeddings separately.
+Legacy observations lack UIDVALIDITY. They provide evidence for training labels.
+They cannot authorize a move.
+
+The library keeps original vector bytes, source profiles and available timestamps.
+A profile names the model and input format. The operator must verify the historical provider.
+The library keeps vectors with unknown provenance for later review.
+The sorter continues to sample IMAP within the limits below.
+
+
+The number of cached messages can exceed the number selected for training.
+Neither sorter guarantees the [required training capacity](architecture-decisions.md#preserve-training-history-for-each-account).
+
+| Behavior | Standalone daemon | Registry automatic sorter |
+| --- | --- | --- |
+| Training inputs | [Selects](../src/ish/training_manager.py) up to the first 1,600 UIDs that IMAP returns per destination. | Shares the [preview limits](../src/ish/sorting_preview.py). Each destination gets up to eight messages within a total budget of 64. |
+| Saved data | Keeps message content and embeddings in SQLite across runs. | Replaces the previous sample when it saves a new prediction snapshot. |
+| Training time | With `--learn-folders`, trains at startup and every 24 hours. Also trains when no compatible model exists. | Checks training inputs only when a pass finds readable unread mail. Reuses a compatible model or trains during that pass. |
+
+With nine destinations, the registry divides 64 slots equally and assigns seven per folder.
+These counts assume enough usable messages in every folder and the current [training split](../src/ish/model_training.py).
+
+| Sorter | Selected | Held out | Available for fitting |
+| --- | ---: | ---: | ---: |
+| Standalone | 14,400 | 3,600 | 10,800 |
+| Registry automatic | 63 | 16 | 47 |
+
+Both sorters fetch missing embeddings for the messages they process.
+A manual move can affect training if the next sample includes that message.
+Neither sorter reconciles all manual moves across the full history.
+
 ## Account API
 
 The [WSGI app](../src/ish/account_api.py) serves the [web picker](../web/).

@@ -13,6 +13,7 @@ affect it.
 | Task | Procedure |
 | --- | --- |
 | Keep automatic sorting | See the [standalone upgrade](sorter-upgrade/README.md) for a single bind mount and fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) first. Keep the existing paths and command. |
+| Preserve training history | [Import the SQLite cache offline](#preserve-training-history-from-v011). |
 | Switch to registry automatic sorting | [Import each account](#import-settings-into-the-account-registry). Follow the [cutover procedure](#switch-to-registry-automatic-sorting). |
 | Add the API | Follow steps 1–5. Keep the API in dry-run mode while the daemon moves mail. |
 | Upgrade the API | Back up first. Keep the registry, key, tokens and container paths. Skip registration. |
@@ -384,6 +385,12 @@ uses its own YAML.
 
 ### Switch to registry automatic sorting
 
+**Check training coverage before you switch.** The YAML import leaves
+`cache.sqlite` and `model.pkl` in place. The registry sorter uses neither file.
+With nine destinations, it selects [at most 63 training examples](architecture.md#training-data-today).
+Keep a backup of the entire standalone data directory.
+If you rely on the larger training set, keep the standalone sorter in service.
+
 **Caution** Stop all other automatic mail movers for a mailbox before you permit live
 moves. The registry cannot detect the standalone daemon or other mail clients.
 
@@ -428,7 +435,6 @@ on one host. Use a local filesystem with SQLite and file locking. Use one
 canonical IMAP host and login per mailbox. Alternate hostnames or logins can
 refer to the same mailbox without sharing a lock.
 
-The first pass builds a new cache and model. Keep the standalone files for rollback.
 The daemon stores separate live and dry-run snapshots. A snapshot can contain mail
 excerpts and embeddings. Restrict its directory to the service user.
 
@@ -624,3 +630,131 @@ standalone sorter can resume with its own YAML and data.
 
 Preserve the current registry and operation history. Use a pre-upgrade snapshot only if
 you can account for every subsequent move and durable claim.
+
+## Preserve training history from v0.1.1
+
+Import the SQLite cache directly into an existing account registry with
+`ish accounts import-training-cache`. Use a build that includes this command.
+You can also import a newer cache with embedding profiles.
+
+This operation reads private mail from a local backup. It makes no IMAP or
+embedding requests. It keeps the old model and the registry's move history.
+The automatic sorter still uses its [current sample limits](architecture.md#training-data-today).
+
+### Prepare offline backups
+
+1. [Back up the installation](#1-find-the-existing-mounts-and-back-up).
+2. Keep the sorter and registry writers stopped during this procedure.
+3. Identify the owner, account ID, historical mailbox login and exact destination folders.
+4. Save a private rollback copy of the current registry and its sidecars.
+5. Keep the matching credential key in a separate private backup.
+6. Prepare one standalone SQLite backup of the mailbox cache.
+
+On a private copy of the cache and its sidecars, use SQLite's backup command.
+Use a new output file. Set DELETE journal mode on the output.
+
+```sh
+umask 077
+sqlite3 ./private/working/cache.sqlite '.backup ./private/training/cache.sqlite'
+sqlite3 ./private/training/cache.sqlite 'PRAGMA journal_mode=DELETE; PRAGMA quick_check;'
+```
+
+Check for `delete` and `ok`. Give the container user read access to the
+backup and write access to the private registry. The import needs a standalone
+cache file without journal sidecars.
+
+If only `msgs*` or `embd*` shelves exist, keep all parts together.
+Pause the upgrade and arrange separate offline recovery from private copies.
+Shelves contain Python pickles. Do not open an untrusted shelf.
+The old converter could discard unmapped content or earlier folder associations.
+Check every record before you use any converted SQLite backup.
+Keep any separate `.bak` cache intact. This command imports one snapshot per
+mailbox binding. Review overlapping records and conflicts separately.
+
+### Preview and import
+
+Use one `--destination` option for each exact historical destination folder.
+The host and username must match the registry's saved mailbox binding.
+The cache cannot verify its own mailbox identity. Confirm the backup's origin
+before you use these options.
+
+For Compose, run the operator command as the API service user.
+
+```sh
+docker compose run --rm --no-deps -T \
+  -v "$PWD/private/training:/training:ro" api \
+  ish accounts import-training-cache \
+  --registry /var/lib/ish/accounts/registry.sqlite \
+  --owner OWNER --account ACCOUNT_ID --source /training/cache.sqlite \
+  --source-host IMAP_HOST --source-username IMAP_USERNAME \
+  --destination Filed/Work --destination Filed/Personal --dry-run
+```
+
+For plain Docker, mount the same registry used by your API. Set the image,
+registry directory and service UID/GID to their installation values.
+
+```sh
+docker run --rm --network none --user "$SERVICE_UID:$SERVICE_GID" \
+  --mount "type=bind,src=$REGISTRY_DIR,dst=/var/lib/ish/accounts" \
+  --mount "type=bind,src=$PWD/private/training,dst=/training,readonly" \
+  "$ISH_IMAGE" ish accounts import-training-cache \
+  --registry /var/lib/ish/accounts/registry.sqlite \
+  --owner OWNER --account ACCOUNT_ID --source /training/cache.sqlite \
+  --source-host IMAP_HOST --source-username IMAP_USERNAME \
+  --destination Filed/Work --destination Filed/Personal --dry-run
+```
+
+1. Check the dry-run report against the source counts.
+2. Repeat the command without `--dry-run` to commit.
+3. Compare the import report with the dry-run report.
+4. Repeat the import after restart to verify that the records show as reused.
+
+An interrupted import can be retried with the same backup and options.
+The command commits the library in one transaction.
+On a repeat, it checks the retained content, folder evidence and embeddings.
+It also checks that the label records exist and keeps later label corrections.
+A mismatch returns exit code 3. Preserve the affected registry for recovery.
+
+### Read the verification report
+
+| Field | What to check |
+| --- | --- |
+| `records` | Each record type has source, imported, reused and unresolved counts. Imported plus reused must equal source. Dry-run imported counts are planned writes. |
+| `preserved_examples` | Count of distinct messages with historical folder evidence. Unmapped content is also retained. |
+| `labeled_examples` | Count of source messages with one unambiguous historical destination. Cross-folder evidence needs review. |
+| `decodable_embeddings` | Count of vectors that pass the format and dimension checks for a known structured profile. This count can include unverified providers. |
+| `immediately_usable_examples` | Count with an eligible label and a usable vector for the requested profile. The automatic sorter does not consume this library yet. |
+
+Every historical folder observation is unresolved for live use because the
+source lacks UIDVALIDITY. Identical content does not prove that a message moved.
+
+v0.1.1 vectors have no provider or model metadata. The report counts them as
+unresolved. Their original bytes remain in the library. Current settings cannot
+establish compatibility.
+
+Newer cache profiles record the input format and model name.
+They do not record which service produced the vectors.
+Use `--source-provider openai` only if historical records verify that OpenAI
+produced all structured vectors in the snapshot.
+Leave the provider unverified if the cache used another endpoint or if its history is unclear.
+Use the same provider assertion and destination list on a repeat.
+
+Select an exact profile to report usable examples.
+For example, use `--embedding-profile structured-message-v1:text-embedding-ada-002`.
+The importer checks the encoding and vector length.
+It preserves unsupported vectors for review.
+Without a selected profile and verified provider, the usable count is zero.
+
+### Roll back the training import
+
+Keep registry writers stopped until you accept the verification report.
+If you roll back, first save a copy of the attempted registry and its sidecars.
+Move the attempted registry and its sidecars out of the service directory.
+Restore the pre-import registry and its sidecars together.
+Use the matching key. Keep ownership and permissions from the backup.
+Check the account and its operation history before you resume writers.
+
+If any registry writer ran after the backup, preserve the current registry.
+Reconcile subsequent operations before a restore. An older copy can lose
+approvals and durable dispatch records. The standalone sorter can resume
+with its original mounts and data.
