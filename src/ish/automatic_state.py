@@ -1,64 +1,49 @@
-"""Keep one recent cache and model per registry account, mailbox and operating mode."""
+"""Persist bounded source scan progress independently of training."""
 
 import hashlib
 import json
 import os
-import pickle
 import stat
 from bisect import bisect_right
 
-import numpy as np
-import sklearn
-
-from .account_mailbox import mailbox_binding
-from .model_training import fit_classifier, split_training_data
+from .account_mailbox import mailbox_binding, search_uids, time_remaining
 from .preview_runner import PreviewError
 
-MAX_STATE_BYTES = 64 * 1024 * 1024
+UID_WINDOW = 1000
+MAX_STATE_BYTES = 1024 * 1024
+MAX_PENDING_UIDS = 40
+MAX_RETRY_UIDS = 8
 
 
 class AutomaticState:
-    """Reuse a bounded private snapshot; replace it atomically after a complete pass."""
+    """Keep scan progress private to an owner, account, binding and mode."""
 
-    def __init__(self, registry, account, config, *, dry_run):
-        self.profile = (
-            1, sklearn.__version__, config["openai_model"],
-            hashlib.sha256(os.environ.get("OPENAI_BASE_URL", "").encode()).hexdigest(),
-        )
-        scope = json.dumps([account, mailbox_binding(config), dry_run])
+    def __init__(self, registry, owner, account, config, *, dry_run):
+        """Read the scan cursor without loading any legacy pickle data."""
+        scope = json.dumps([owner, account, mailbox_binding(config), dry_run])
         digest = hashlib.sha256(scope.encode()).hexdigest()
         self.path = registry.path.with_name(f".{registry.path.name}.automatic-state-{digest}")
-        self.previous_texts, self.previous_vectors, self.previous_model, coverage = self._load()
-        self.last_source, self.source_positions = coverage
-        self.texts = {}
-        self.vectors = {}
-        self.model = None
+        self.last_source, self.source_positions, self.pending_vectors = self._load()
 
     def _load(self):
-        """Read only a private operator-owned snapshot from the current profile."""
-        empty = ({}, {}, None, ("", {}))
+        """Accept only a private operator-owned cursor file."""
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            return empty
+            return "", {}, {}
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
                 raise PreviewError("configuration_invalid")
-            if info.st_size > MAX_STATE_BYTES:
-                return empty
-            try:
-                profile, texts, vectors, model, *extra = pickle.load(file)
-                coverage = extra[0] if extra else ("", {})
-                last_source, positions = coverage
-                if isinstance(last_source, str) and isinstance(positions, dict):
-                    if profile == self.profile and isinstance(texts, dict) and isinstance(vectors, dict):
-                        return texts, vectors, model, coverage
-                    return (*empty[:3], coverage)
-            except Exception:
-                pass  # The snapshot is discretionary and can be rebuilt.
-        return empty
+            if info.st_size <= MAX_STATE_BYTES:
+                try:
+                    last_source, positions, queued = json.load(file)
+                    if isinstance(last_source, str) and isinstance(positions, dict) and isinstance(queued, dict):
+                        return last_source, positions, queued
+                except (ValueError, TypeError, RecursionError):
+                    pass
+        return "", {}, {}
 
     def ordered_sources(self, folders):
         """Resume after the last visited folder, even when LIST order changes."""
@@ -67,15 +52,16 @@ class AutomaticState:
         self.source_positions = {
             folder: self.source_positions[folder] for folder in ordered if folder in self.source_positions
         }
+        self.pending_vectors = {
+            folder: self.pending_vectors[folder] for folder in ordered if folder in self.pending_vectors
+        }
         return ordered[start:] + ordered[:start]
 
     def source_position(self, folder, validity, newest):
         """Return the last observed UID and the next older range in this generation."""
         position = self.source_positions.get(folder)
-        if isinstance(position, tuple) and len(position) in (2, 3) and position[0] == validity:
-            ceiling = position[1]
-            # Older snapshots stored only the descending cursor.
-            observed = position[-1]
+        if isinstance(position, (list, tuple)) and len(position) == 3 and position[0] == validity:
+            _, ceiling, observed = position
             if type(ceiling) is int and type(observed) is int and 0 <= ceiling <= observed <= newest:
                 return observed, ceiling or observed
         return newest, newest
@@ -85,82 +71,72 @@ class AutomaticState:
         self.last_source = folder
         self.source_positions[folder] = (validity, remaining_ceiling, newest)
 
-    def cached_text(self, folder, validity, uid):
-        """Reuse only parsed text from the current UID namespace."""
-        key = (folder, validity, uid)
-        text = self.previous_texts.get(key)
-        return text if isinstance(text, str) else None
+    def take_retries(self, folder, validity, newest, cap):
+        """Reserve a bounded retry slice for the current UID namespace."""
+        record = self.pending_vectors.pop(folder, None)
+        if not isinstance(record, (list, tuple)) or len(record) != 2 or record[0] != validity or not isinstance(record[1], list):
+            return []
+        pending = [uid for uid in record[1] if type(uid) is int and 1 <= uid <= newest]
+        limit = min(MAX_RETRY_UIDS, cap - 2)
+        self.pending_vectors[folder] = (validity, pending[limit:])
+        return pending[:limit]
 
-    def remember_texts(self, folder, validity, texts):
-        """Retain mappings only for the current pass's successfully parsed messages."""
-        self.texts.update({(folder, validity, uid): text for uid, text in texts.items() if text is not None})
-
-    def embed(self, texts, embed_missing):
-        """Reuse compatible vectors and discard the cache if dimensions disagree."""
-        for text in dict.fromkeys(texts):
-            vector = self.previous_vectors.get(text)
-            if isinstance(vector, np.ndarray) and vector.dtype == float and vector.ndim == 1:
-                if vector.size and np.isfinite(vector).all():
-                    self.vectors[text] = vector
-        missing = [text for text in dict.fromkeys(texts) if text not in self.vectors]
-        self.vectors.update(zip(missing, embed_missing(missing), strict=True))
-        if len({vector.size for vector in self.vectors.values()}) != 1:
-            unique = list(dict.fromkeys(texts))
-            self.vectors = dict(zip(unique, embed_missing(unique), strict=True))
-        if len({vector.size for vector in self.vectors.values()}) != 1:
-            raise PreviewError("embedding_failed")
-        return [self.vectors[text] for text in texts]
-
-    def predict(self, vectors, labels, generations, sources):
-        """Reuse only a compatible, functional model for the same training inputs."""
-        samples = np.asarray(vectors, dtype=float)
-        signature = hashlib.sha256(samples.tobytes() + json.dumps(
-            [samples.shape, labels, generations], sort_keys=True,
-        ).encode()).hexdigest()
-        if isinstance(self.previous_model, tuple) and len(self.previous_model) == 2:
-            saved_signature, model = self.previous_model
-            try:
-                if (signature == saved_signature and set(model.classes_) == generations.keys()
-                        and model.n_features_in_ == samples.shape[1]):
-                    probabilities = self._probabilities(model, sources)
-                    self.model = self.previous_model
-                    return model, probabilities
-            except Exception:
-                pass  # Refit if the cached classifier cannot make valid predictions.
-        X_train, _, y_train, _ = split_training_data(samples, np.asarray(labels))
-        model = fit_classifier(X_train, y_train)
-        if set(model.classes_) != generations.keys():
-            raise PreviewError("training_unavailable")
-        probabilities = self._probabilities(model, sources)
-        self.model = (signature, model)
-        return model, probabilities
-
-    @staticmethod
-    def _probabilities(model, sources):
-        """Reject missing or invalid probabilities before any move can be proposed."""
-        probabilities = model.predict_proba(sources)
-        if probabilities.shape != (len(sources), len(model.classes_)) or not np.isfinite(probabilities).all():
-            raise PreviewError("training_unavailable")
-        if not ((probabilities >= 0) & (probabilities <= 1)).all():
-            raise PreviewError("training_unavailable")
-        return probabilities
+    def record_vector_status(self, folder, validity, uid, waiting):
+        """Rotate unscored UIDs back into the queue and remove resolved UIDs."""
+        generation, pending = self.pending_vectors.get(folder, (validity, []))
+        if generation != validity:
+            pending = []
+        if uid in pending:
+            pending.remove(uid)
+        if waiting:
+            pending.append(uid)
+        if pending:
+            self.pending_vectors[folder] = (validity, pending[-MAX_PENDING_UIDS:])
+        else:
+            self.pending_vectors.pop(folder, None)
 
     def save(self):
-        """Replace the snapshot once complete; a crash leaves the previous file usable."""
+        """Replace the cursor after a complete read-only pass."""
         pending = self.path.with_name(self.path.name + ".pending")
         pending.unlink(missing_ok=True)
         fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            with os.fdopen(fd, "wb") as file:
-                coverage = (self.last_source, self.source_positions)
-                texts = self.texts if self.model is not None else self.previous_texts
-                vectors = self.vectors if self.model is not None else self.previous_vectors
-                model = self.model if self.model is not None else self.previous_model
-                pickle.dump((self.profile, texts, vectors, model, coverage), file)
-                if file.tell() > MAX_STATE_BYTES:
-                    file.seek(0)
-                    file.truncate()
-                    pickle.dump((self.profile, {}, {}, None, coverage), file)
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump((self.last_source, self.source_positions, self.pending_vectors), file)
             os.replace(pending, self.path)
         finally:
             pending.unlink(missing_ok=True)
+
+
+def source_uids(imap, folder, validity, newest, cap, deadline, state):
+    """Share the search and fetch budgets between retries, arrivals and older mail."""
+    requested = set(state.take_retries(folder, validity, newest, cap))
+    retries = []
+    if requested:
+        # Keep each UID explicit so this search never pays for a sparse UID interval.
+        sequence = ",".join(f"{uid}:{uid}" for uid in sorted(requested))
+        time_remaining(deadline)
+        retries = sorted(requested.intersection(imap.search(["UID", sequence, "UNSEEN", "UNDELETED"])),
+                         reverse=True)
+    window = UID_WINDOW - len(requested)
+    retry_uids = set(retries)
+    cap -= len(retries)
+    observed, older_ceiling = state.source_position(folder, validity, newest)
+    arrival_window = window // 2 if older_ceiling else window
+    arrival_first = max(observed + 1, newest - arrival_window + 1)
+    arrivals = [uid for uid in search_uids(imap, arrival_first, newest, deadline, unread=True)
+                if uid not in retry_uids]
+
+    older_window = window - (newest - arrival_first + 1)
+    older_first = max(1, older_ceiling - older_window + 1)
+    older = [uid for uid in search_uids(imap, older_first, older_ceiling, deadline, unread=True)
+             if uid not in retry_uids]
+
+    # Reserve room for both ranges when both contain unread messages.
+    arrival_share = min(len(arrivals), (cap + 1) // 2)
+    older_sample = older[:cap - arrival_share]
+    arrival_sample = arrivals[:cap - len(older_sample)]
+    remaining_ceiling = older_sample[-1] - 1 if len(older_sample) < len(older) else older_first - 1
+    truncated = (arrival_first > observed + 1 or older_ceiling < observed or older_first > 1
+                 or len(arrival_sample) < len(arrivals) or len(older_sample) < len(older))
+    return arrival_sample + older_sample + retries, remaining_ceiling, truncated

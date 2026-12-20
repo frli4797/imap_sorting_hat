@@ -174,6 +174,7 @@ class MoveStore:
         binding = result.pop("_mailbox_binding")
         revision = result.pop("_configuration_revision")
         generations = result.pop("_destination_generations")
+        publication = result.pop("_model_publication", None)
         preview_id = str(uuid4())
         now = int(time.time())
         expiry = now + PREVIEW_SECONDS
@@ -202,7 +203,8 @@ class MoveStore:
             )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
             if automatic:
-                db.execute("INSERT INTO automatic_previews VALUES (?, ?)", (preview_id, json.dumps(generations)))
+                metadata = {"generations": generations, "publication": publication}
+                db.execute("INSERT INTO automatic_previews VALUES (?, ?)", (preview_id, json.dumps(metadata)))
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
     @staticmethod

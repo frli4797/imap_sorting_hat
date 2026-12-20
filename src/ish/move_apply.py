@@ -116,7 +116,7 @@ def _reject(store, operation, item, reason, status="stale"):
     store.record(operation, item, status, reason)
 
 
-def _current_training(imap, folders, generations, deadline):
+def verify_training_folders(imap, folders, generations, deadline):
     """Reject automatic predictions if any training folder or UID namespace changed."""
     if set(folders.training_folders) != generations.keys():
         raise StaleMove("training_destinations_changed")
@@ -134,15 +134,16 @@ def apply_operation(registry, operation, *, allow_automatic=False):
     if work is None:
         return
     owner, account, binding, expiry, revision, training, items = work
-    generations = json.loads(training) if training is not None else None
+    automatic = training is not None
+    generations = publication = None
     deadline = time.monotonic() + APPLY_SECONDS
     current = items[0]
     service = AccountConfigurationService(registry)
 
-    def verify_revision(db=None):
+    def verify_revision(db):
         """Check effective settings without decrypting at each write boundary."""
-        latest = service.resolve(owner, account, db, require_imported=generations is not None)
-        if generations is not None and (
+        latest = service.resolve(owner, account, db, require_imported=automatic)
+        if automatic and (
             not allow_automatic or not latest.automatic_live_moves_possible or latest.live_binding != binding
         ):
             raise StaleMove("automatic_moves_disabled")
@@ -150,12 +151,29 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             raise StaleMove("dry_run_enabled")
         if latest.revision != revision:
             raise StaleMove("configuration_changed")
+        if automatic:
+            from .automatic_model import verify_publication
+
+            scope = verify_publication(db, registry, owner, account, revision, publication)
+            if scope.binding != binding or scope.generations != generations:
+                raise StaleMove("model_changed")
+
+    def verify_current():
+        """Check settings and publication in one short read snapshot."""
+        with registry._connect(read_only=True) as db:
+            db.execute("BEGIN")
+            verify_revision(db)
 
     try:
+        if automatic:
+            metadata = json.loads(training)
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("publication"), str):
+                raise StaleMove("model_incompatible")
+            generations, publication = metadata["generations"], metadata["publication"]
         if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
         with service.write_lock(owner, account), service.operation_lock("mailbox", binding):
-            verify_revision()
+            verify_current()
             config, _ = service.network_config(
                 owner, account, expected_revision=revision, require_writable=True,
             )
@@ -171,15 +189,15 @@ def apply_operation(registry, operation, *, allow_automatic=False):
 
                 folders = discover_folders(imap, config, deadline)
                 if generations is not None:
-                    _current_training(imap, folders, generations, deadline)
+                    verify_training_folders(imap, folders, generations, deadline)
                 for current in items:
                     _validate_item(imap, folders, current, deadline, readonly=True)
 
                 for current in items:
-                    verify_revision()
+                    verify_current()
                     folders = discover_folders(imap, config, deadline)
                     if generations is not None:
-                        _current_training(imap, folders, generations, deadline)
+                        verify_training_folders(imap, folders, generations, deadline)
                     source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
                     time_remaining(deadline)
                     if not store.claim(operation, current, check_revision=verify_revision):

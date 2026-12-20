@@ -109,29 +109,13 @@ They cannot authorize a move.
 The library keeps original vector bytes, source profiles and available timestamps.
 A profile names the model and input format. The operator must verify the historical provider.
 The library keeps vectors with unknown provenance for later review.
-The sorter continues to sample IMAP within the limits below.
-
-
-The number of cached messages can exceed the number selected for training.
-Neither sorter guarantees the [required training capacity](architecture-decisions.md#preserve-training-history-for-each-account).
-
-| Behavior | Standalone daemon | Registry automatic sorter |
+| Behavior | Standalone daemon | Interactive preview |
 | --- | --- | --- |
-| Training inputs | [Selects](../src/ish/training_manager.py) up to the first 1,600 UIDs that IMAP returns per destination. | Shares the [preview limits](../src/ish/sorting_preview.py). Each destination gets up to eight messages within a total budget of 64. |
-| Saved data | Keeps message content and embeddings in SQLite across runs. | Replaces the previous sample when it saves a new prediction snapshot. |
-| Training time | With `--learn-folders`, trains at startup and every 24 hours. Also trains when no compatible model exists. | Checks training inputs only when a pass finds readable unread mail. Reuses a compatible model or trains during that pass. |
+| Training inputs | [Selects](../src/ish/training_manager.py) up to the first 1,600 UIDs that IMAP returns per destination. | [Selects](../src/ish/sorting_preview.py) up to eight messages per destination and 64 messages in total. |
+| Saved data | Keeps message content and embeddings in SQLite across runs. | Fits a temporary model for each preview that scores unread mail. |
 
-With nine destinations, the registry divides 64 slots equally and assigns seven per folder.
-These counts assume enough usable messages in every folder and the current [training split](../src/ish/model_training.py).
-
-| Sorter | Selected | Held out | Available for fitting |
-| --- | ---: | ---: | ---: |
-| Standalone | 14,400 | 3,600 | 10,800 |
-| Registry automatic | 63 | 16 | 47 |
-
-Both sorters fetch missing embeddings for the messages they process.
-A manual move can affect training if the next sample includes that message.
-Neither sorter reconciles all manual moves across the full history.
+A preview with nine destinations can select seven messages per folder.
+Registry automatic sorting uses the separately published model described below.
 
 ## Independent account training
 
@@ -145,7 +129,9 @@ The registry stores the latest model, compatibility metadata and evaluation in o
 The model is scoped to the owner, account and mailbox binding.
 Training releases the read snapshot before fitting. It checks for stale inputs before publication.
 A per-account process lock prevents concurrent fits for that account.
-The automatic sorter still uses its preview-based model. See the [roadmap](roadmap.md).
+The manifest records the configuration revision, library scopes and destination UIDVALIDITY values.
+Publication waits for a new attempt if a move holds the account lock.
+An unsuccessful fit leaves the previous publication available while its manifest still matches.
 
 ## Account API
 
@@ -232,19 +218,21 @@ UID search and message budgets between arrivals and older mail. The snapshot sav
 the last folder, latest observed UID and next older UID ceiling. A UIDVALIDITY change
 resets the folder's progress. Each pass reports partial coverage.
 
-The scheduler shares prediction and dispatch with previews and approvals. It checks
-the current revision before it publishes work. Automatic proposals are internal.
-Both move paths use the same durable claims, writer locks and operation results.
+Each pass checks the published model against the owner, account, mailbox and current revision.
+It checks the active profile and generation, library scopes, runtime, feature count and fitted classes.
+Live IMAP discovery must agree with the model's destinations and their UIDVALIDITY values.
+The sorter skips the pass if the artifact fails these checks.
 
-The [snapshot](../src/ish/automatic_state.py) is scoped to the registry, account ID,
-host and login, and live or dry-run mode. It stores a bounded sample. UID mappings
-include folder name and UIDVALIDITY. The embedding profile includes the model,
-configured endpoint and snapshot version. Model reuse also requires the same
-scikit-learn version, training inputs, folder generations, classes and feature count.
+The sorter reads complete source messages with read-only PEEK commands and a size limit.
+It uses only verified vectors for the exact decoded input and active training profile.
+The indexer can fill gaps when an operator permits provider use.
+The sorter skips a message if its full input or vector is unavailable.
 
-Snapshot files are private and trusted like the registry. A damaged or incompatible
-snapshot can be rebuilt from mail. Never copy a model or cache from another
-installation. Preserve the database and dispatch claims when you rebuild cache state.
+The private [scan snapshot](../src/ish/automatic_state.py) stores only scan progress.
+The owner, account, mailbox and operating mode scope that progress.
+The scheduler loads a fresh publication every pass, including after a restart.
+Automatic proposals stay internal and share the approval worker's durable dispatch claims.
+The worker checks the same publication before each claim.
 
 ## Move safeguards
 
@@ -260,7 +248,7 @@ The [move store](../src/ish/move_store.py) permits one active operation per acco
 mailbox identity. A shared file lock holds that mailbox through dispatch and flag checks.
 Before dispatch, one transaction checks the revision and dry-run settings and records
 a durable claim. Automatic dispatch also checks the live opt-in and all current
-training destinations and generations.
+model publication, training destinations and generations.
 
 The worker records matching COPYUID evidence before it checks the destination UID and
 persistent flags. It ignores the session flag `\Recent`. An interrupted confirmation or

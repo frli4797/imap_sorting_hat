@@ -173,11 +173,13 @@ ish train --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --ac
 Run one `poll` process per account. Keep the same registry on restart to retain the last successful run time.
 The process checks for due work and retries failures at least once per minute.
 After a fit or publication error, the previous model stays in the registry.
-The automatic sorter still uses its existing prediction path.
+The automatic sorter loads the latest compatible publication each pass.
+It can continue to use an earlier compatible model after a failed fit.
 
 Check `eligible_by_source` for retained, indexed and confirmed correction counts.
 Check `excluded` for missing vectors, ambiguous labels and other exclusions.
 Check `fit`, `held_out` and `folders` for evaluation counts, precision and recall.
+If training reports `destinations_unverified`, finish indexing the destination folders.
 For containers, see [Train a registry account in Docker](docker.md#train-a-registry-account-in-docker).
 
 ## Run registry automatic sorting
@@ -186,15 +188,17 @@ Use this daemon to poll [imported accounts](migration.md#import-settings-into-th
 New imports start with scheduled passes off. The daemon starts in dry-run mode.
 An account with no saved interval becomes due 30 seconds after each pass starts.
 
-**Caution** Each enabled pass can read mail and send excerpts to OpenAI. Embedding
-requests can incur charges. Keep the registry directory private. It holds cached text.
+**Caution** Each enabled pass reads mail. Keep the registry directory private.
 
 1. [Enable scheduled passes](accounts.md#schedule-automatic-sorting) for one account.
-2. Run the daemon as the API service user.
-3. Check the log for `dry_run` and the proposed move count.
+2. Keep the indexer running for that account.
+3. [Publish a model](#train-a-registry-account-offline) for the current settings.
+4. Run the daemon as the API service user.
+5. Check the log for `dry_run` and the proposed move count.
+6. Match `model_publication` in the sort log to `publication` in the training report.
 
 ```sh
-ISH_DRY_RUN=1 ish automatic --registry /var/lib/ish/accounts/registry.sqlite
+ish automatic --registry /var/lib/ish/accounts/registry.sqlite
 ```
 
 Omit `--registry` if `ISH_ACCOUNT_REGISTRY` points to the database. Use the same
@@ -212,7 +216,26 @@ fresh scan of that folder. During a large burst, later passes can reach messages
 outside the current sample.
 
 Check `source_coverage_truncated` in the log to see if a pass covered only part of the
-source folders or UID ranges. `limit_reached` includes training sample limits.
+source folders or UID ranges. `limit_reached` also reports partial source coverage.
+The sorter uses verified vectors only. It needs no embedding provider credential.
+Only separately authorized indexing or recovery can create missing vectors.
+
+| Pass result | Action |
+| --- | --- |
+| `model_missing` | Index the account, activate its profile and publish a model. |
+| `model_incompatible` or `model_corrupt` | Check the account, profile and image versions. Refresh the index and run training once. |
+| `training_destinations_changed` or `training_generation_changed` | Check the destination folders. Refresh the index and train again. |
+| `model_changed` or `configuration_changed` | Check current settings. The next pass checks the latest publication. |
+| `model_prediction_invalid` | Keep moves disabled. Check and replace the publication. |
+| `vectors_unavailable` above zero | Check index progress, provider authorization and unresolved embedding claims. |
+| `messages_unavailable` above zero | Check incomplete reads or messages above the 4 MiB read limit. |
+
+The daemon queues up to 40 messages per folder when their vectors are missing.
+Each visit can retry up to eight queued UIDs within its scan budget.
+Other skipped unread messages stay eligible when a later scan reaches their UID range.
+Keep environment overrides consistent across automatic sorting, indexing and training.
+After a revision change, refresh the index and publish a model for that revision.
+A model from the first account training release also requires republication.
 
 Up to four accounts can run in parallel. After a delayed pass, the daemon checks
 whether that account is due again.

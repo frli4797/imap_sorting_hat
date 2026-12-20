@@ -18,6 +18,7 @@ from .account_mailbox import time_remaining
 from .account_registry import AccountRegistry
 from .move_store import APPLY_SECONDS, MoveRequestError, MoveStore
 from .preview_runner import DEADLINE_SECONDS, PreviewError, run_bounded
+from .settings import resolve_classification_thresholds
 
 WORKERS = 4
 LOGGER = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ def due_accounts(registry, now):
 
 
 def _reserve_pass(registry, owner, account, now):
-    """Advance the durable schedule before contacting either provider."""
+    """Advance the durable schedule before loading a model or contacting IMAP."""
     with registry._connect() as db:
         return bool(db.execute(
             """UPDATE account_automation SET next_at = ? + interval_seconds
@@ -47,25 +48,31 @@ def _reserve_pass(registry, owner, account, now):
 
 def _sort_account(registry, service, owner, account, snapshot, allow_live):
     """Compute one read-only pass and conditionally hand it to shared move dispatch."""
+    from .automatic_model import load_model, verify_publication
+    from .automatic_prediction import predict_sorting
     from .automatic_state import AutomaticState
     from .move_apply import apply_operation
-    from .sorting_preview import simulate_sorting
 
     deadline = time.monotonic() + DEADLINE_SECONDS
     dry_run = snapshot.effective_dry_run or not allow_live or not snapshot.automatic_live_moves_possible
+    thresholds, invalid = resolve_classification_thresholds(snapshot.base_settings | snapshot.values, os.environ)
+    if invalid:
+        raise PreviewError("configuration_invalid")
+    model = load_model(registry, owner, account, snapshot.revision)
     config, revision = service.network_config(
         owner, account, require_imported=True, expected_revision=snapshot.revision,
-        include_embeddings=True, require_writable=not dry_run,
+        require_writable=not dry_run,
     )
-    state = AutomaticState(registry, account, config, dry_run=dry_run)
-    result = simulate_sorting(config, deadline, state=state)
-    latest = service.resolve(owner, account, require_imported=True)
-    if latest.revision != revision or not latest.automation["automatic_sorting"]:
-        raise PreviewError("configuration_changed")
+    state = AutomaticState(registry, owner, account, config, dry_run=dry_run)
+    result = predict_sorting(registry, owner, account, config, deadline, state, model, thresholds)
+    with registry._connect(read_only=True) as db:
+        db.execute("BEGIN")
+        verify_publication(db, registry, owner, account, revision, model.publication)
     state.save()
     time_remaining(deadline)
     summary = {
         "status": "dry_run" if dry_run else "complete",
+        "model_publication": model.publication,
         "source_coverage_truncated": result["source_coverage_truncated"],
         "limit_reached": result["limit_reached"],
         **result["counts"],

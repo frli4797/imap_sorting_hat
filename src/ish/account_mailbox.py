@@ -89,6 +89,19 @@ def discover_folders(imap, config: dict, deadline: float):
         raise PreviewError("configuration_invalid") from None
 
 
+def search_uids(imap, first, last, deadline, *, unread):
+    """Search one bounded UID range without fetching message content."""
+    if first > last:
+        return []
+    criteria = ["UID", f"{first}:{last}"]
+    if unread:
+        criteria.append("UNSEEN")
+    if unread:
+        criteria.append("UNDELETED")
+    time_remaining(deadline)
+    return sorted({uid for uid in imap.search(criteria) if first <= uid <= last}, reverse=True)
+
+
 def uid_field(metadata: dict, key: bytes, code: str) -> int:
     """Read a positive IMAP UID metadata value without guessing mailbox identity."""
     value = metadata.get(key) if isinstance(metadata, dict) else None

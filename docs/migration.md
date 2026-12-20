@@ -385,11 +385,9 @@ uses its own YAML.
 
 ### Switch to registry automatic sorting
 
-**Check training coverage before you switch.** The YAML import leaves
-`cache.sqlite` and `model.pkl` in place. The registry sorter uses neither file.
-With nine destinations, it selects [at most 63 training examples](architecture.md#training-data-today).
-Keep a backup of the entire standalone data directory.
-If you rely on the larger training set, keep the standalone sorter in service.
+Check the [published evaluation](usage.md#train-a-registry-account-offline) before you switch.
+Keep a backup of the standalone data directory.
+To recover its training examples, [import the cache](#preserve-training-history-from-v011).
 
 **Caution** Stop all other automatic mail movers for a mailbox before you permit live
 moves. The registry cannot detect the standalone daemon or other mail clients.
@@ -397,14 +395,15 @@ moves. The registry cannot detect the standalone daemon or other mail clients.
 1. [Back up the registry and key](#1-find-the-existing-mounts-and-back-up).
 2. [Import each selected account](#import-settings-into-the-account-registry).
 3. [Enable scheduled passes in dry-run mode](accounts.md#schedule-automatic-sorting).
-4. [Start the registry sorter in dry-run mode](usage.md#run-registry-automatic-sorting).
+4. [Publish a model and start the sorter in dry-run mode](usage.md#run-registry-automatic-sorting).
 5. Check the proposed move counts, folders and flags.
 6. Stop the standalone daemon for the selected mailbox.
 7. Check that the IMAP server supports native MOVE and UIDPLUS.
 8. Stop the dry-run registry sorter.
 9. Start the registry sorter with `--allow-live-moves`.
 10. Turn off dry-run and allow automatic moves for the selected account.
-11. Check the first move operation, destination and message flags.
+11. Refresh the index and publish a model for the live configuration.
+12. Check the first move operation, destination and message flags.
 
 For Compose, use these commands for step 4. Keep the API's registry and key
 mounts. The container uses the same service user and host allowlist as the API.
@@ -416,9 +415,9 @@ docker logs --tail 50 ish-automatic-dry-run
 
 For step 8, run `docker stop -t 60 ish-automatic-dry-run`.
 
-For step 9, remove `ISH_DRY_RUN` from the daemon's environment only if the
-cutover checks passed. The API can still block manual approvals through its own
-environment. The daemon uses its own environment and can move mail.
+For step 9, remove `ISH_DRY_RUN` from the daemon's environment after the cutover checks pass.
+Remove it from indexing and training for step 11.
+Keep the API's separate manual approval protection if needed.
 
 ```sh
 docker compose run -d --no-deps --name ish-automatic api \
@@ -435,8 +434,9 @@ on one host. Use a local filesystem with SQLite and file locking. Use one
 canonical IMAP host and login per mailbox. Alternate hostnames or logins can
 refer to the same mailbox without sharing a lock.
 
-The daemon stores separate live and dry-run snapshots. A snapshot can contain mail
-excerpts and embeddings. Restrict its directory to the service user.
+The daemon stores separate live and dry-run scan cursors.
+Older sorter versions saved excerpts and embeddings beside the registry.
+Restrict the registry directory to the service user.
 
 #### Return to the standalone daemon
 
@@ -639,7 +639,7 @@ You can also import a newer cache with embedding profiles.
 
 This operation reads private mail from a local backup. It makes no IMAP or
 embedding requests. It keeps the old model and the registry's move history.
-The automatic sorter still uses its [current sample limits](architecture.md#training-data-today).
+[Publish a model](usage.md#train-a-registry-account-offline) before enabling registry automatic moves.
 
 ### Prepare offline backups
 
@@ -724,7 +724,7 @@ A mismatch returns exit code 3. Preserve the affected registry for recovery.
 | `preserved_examples` | Count of distinct messages with historical folder evidence. Unmapped content is also retained. |
 | `labeled_examples` | Count of source messages with one unambiguous historical destination. Cross-folder evidence needs review. |
 | `decodable_embeddings` | Count of vectors that pass the format and dimension checks for a known structured profile. This count can include unverified providers. |
-| `immediately_usable_examples` | Count with an eligible label and a usable vector for the requested profile. The automatic sorter does not consume this library yet. |
+| `immediately_usable_examples` | Count with an eligible label and a usable vector for the requested profile. |
 
 Every historical folder observation is unresolved for live use because the
 source lacks UIDVALIDITY. Identical content does not prove that a message moved.
@@ -774,7 +774,7 @@ ish accounts training-embeddings \
 Use the API model name in the profile. Supported models are
 `text-embedding-ada-002` and `text-embedding-3-small` at 1,536 dimensions,
 and `text-embedding-3-large` at 3,072 dimensions. Both inputs use full decoded
-message parts. Preview and automatic sorting use partial fetches and a 6,000-character limit.
+message parts. Preview uses partial fetches and a 6,000-character limit.
 
 Use an independent historical record that identifies the canonical endpoint,
 model, input format and each covered vector. Use only records with clear provenance. Revoke the old attestation before you assert a different origin for a record.
@@ -814,8 +814,8 @@ Use the empty source profile for a direct v0.1.1 import.
 | `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
 
 Assessment, verification and activation require no network. Activation makes
-verified vectors available to the training library. The preview and automatic
-sorter continue to use their existing models and inputs.
+verified vectors available for independent training and automatic sorting.
+The interactive preview keeps its own model and inputs.
 
 ### Fill gaps from retained content
 
@@ -869,7 +869,7 @@ archive evidence inactive and requires separate authorization for provider use.
 
 Use `deactivate --binding BINDING` to clear the selection without a snapshot.
 Use `revoke --binding BINDING` to also withdraw historical attestations under that profile.
-The current automatic sorter does not use this selection.
+A selection change requires a new publication before automatic sorting resumes.
 
 ### Roll back the training import
 

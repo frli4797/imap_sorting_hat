@@ -99,8 +99,8 @@ the file for embeddings and thresholds. The standalone sorter reads its own YAML
 These controls apply to imported accounts. Ask your operator to start the
 [registry automatic sorter](usage.md#run-registry-automatic-sorting).
 
-**Caution** A scheduled pass reads mail. It can send excerpts to OpenAI and incur
-charges. Allow live moves only after the [operator cutover](migration.md#switch-to-registry-automatic-sorting).
+**Caution** A scheduled pass reads mail. Allow live moves only after the
+[operator cutover](migration.md#switch-to-registry-automatic-sorting).
 
 1. Select the imported account.
 2. Choose **Account details**.
@@ -108,8 +108,9 @@ charges. Allow live moves only after the [operator cutover](migration.md#switch-
 4. Keep the 30-second interval or enter a value from 30 to 86400.
 5. Keep **Dry-run mode** on.
 6. Choose **Save IMAP settings**.
+7. Give the operator the account ID for [model setup](usage.md#run-registry-automatic-sorting).
 
-Use the CLI to make the same change.
+Use the CLI to make the same settings change.
 
 ```sh
 ish accounts imap configure "$ACCOUNT_ID" --automatic-sorting --dry-run
