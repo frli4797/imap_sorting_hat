@@ -111,6 +111,10 @@ def collect(db, owner, account, scope, index, settings):
     groups = defaultdict(list)
     selection = scope.selection
     profile = PROFILES.get(selection.profile) if selection else None
+    if selection is None or not selection.archive_enabled:
+        if retained:
+            excluded["archive_inactive"] = len(retained)
+        retained = []
     for example in retained + copies:
         reason = _label_exclusion(example, corrected, scope.destinations)
         if reason is None:

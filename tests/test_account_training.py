@@ -320,3 +320,49 @@ def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, 
     assert report["eligible"] == 36
     assert report["excluded"]["duplicate_input"] == 1
     assert report["excluded"]["ambiguous"] == 4
+
+
+def test_new_message_activation_excludes_archive_labels(tmp_path, monkeypatch, capsys):
+    """Staged archive vectors and labels stay inactive under a new-message-only selection."""
+    from ish.account_training import AccountTraining
+    from ish.embedding_recovery import activate_new_messages
+
+    registry, account, recovery = corpus(tmp_path, monkeypatch, capsys, 27, 36)
+    service = AccountTraining(registry, "owner", account)
+    binding = mailbox_binding(service.config.resolve("owner", account).values)
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM training_embedding_scopes").fetchone()
+        for i in range(27):
+            digest = hashlib.sha256(f"Archive body {i}".encode()).hexdigest()
+            raw = vector(i, i % 9).tobytes()
+            db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
+                       (scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
+        # Keep the archive and stage its vectors, but remove indexed vectors.
+        db.execute("""DELETE FROM generated_training_vectors WHERE input_digest NOT IN (
+                      SELECT input_digest FROM archive_embedding_attestations)""")
+
+    activate_new_messages(registry, "owner", account, binding, PROFILE)
+    inactive = service.run(force=True)
+    assert inactive["status"] == "insufficient_examples"
+    assert inactive["eligible"] == 0
+    assert inactive["retained"] == 29
+    assert inactive["excluded"]["archive_inactive"] == 29
+    assert service.report()["status"] == "no_compatible_model"
+
+    # An inactive archived label cannot veto the same input observed elsewhere.
+    message = Message(100, "different@example.test", None, "Indexed independently", "Archive body 0")
+    with registry._connect() as db:
+        index, = db.execute("SELECT id FROM index_scopes").fetchone()
+        db.execute("INSERT INTO index_content VALUES (?, ?, ?)", (index, message.hash(), json.dumps(
+            [message.from_addr, message.to_addr, message.subject, message.body],
+        )))
+        observation = db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, ?, ?, 0, 0)",
+                                 (index, DESTINATIONS[1], message.uid, message.hash())).lastrowid
+    assert service.run(force=True)["eligible_by_source"] == {"observed": 1}
+    with registry._connect() as db:
+        db.execute("DELETE FROM index_observations WHERE id=?", (observation,))
+
+    recovery.activate()
+    active = service.run(force=True)
+    assert active["status"] == "published"
+    assert active["eligible_by_source"] == {"retained": 27, "manual_correction": 1}

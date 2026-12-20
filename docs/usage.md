@@ -154,6 +154,7 @@ The training process uses only the registry. It requires no YAML file, IMAP conn
 
 1. [Index the imported account](#index-an-imported-account).
 2. [Activate the embedding profile](migration.md#assess-and-activate-recovered-embeddings).
+   To include retained labels, activate the archive for that profile.
 3. Make sure two or more destinations each have at least two eligible examples.
 4. Make sure every indexed destination meets that minimum.
 5. Run training as the registry owner.
