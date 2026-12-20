@@ -777,7 +777,7 @@ and `text-embedding-3-large` at 3,072 dimensions. Both inputs use full decoded
 message parts. Preview and automatic sorting use partial fetches and a 6,000-character limit.
 
 Use an independent historical record that identifies the canonical endpoint,
-model, input format and each covered vector. Use only records with clear provenance.
+model, input format and each covered vector. Use only records with clear provenance. Revoke the old attestation before you assert a different origin for a record.
 The current configuration, encoding, vector length and similarity cannot establish provenance.
 The command records your attestation. You must check the historical evidence.
 
@@ -810,6 +810,7 @@ Use the empty source profile for a direct v0.1.1 import.
 | `missing` | Messages without archived or verified vectors. |
 | `active` | Eligible messages with a usable vector under the selected active profile. |
 | `estimated_reembed` | Distinct inputs for eligible messages that still need vectors. |
+| `uncertain_inputs` | Claimed inputs awaiting review after a request without a committed result. |
 | `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
 
 Assessment, verification and activation require no network. Activation makes
@@ -819,16 +820,22 @@ sorter continue to use their existing models and inputs.
 ### Fill gaps from retained content
 
 **Caution** This command sends message content to the canonical OpenAI
-endpoint and can incur charges. Use an operator-owned API key file with mode `0600`.
+endpoint and can incur charges. Mount the registry key that can open the account's
+import receipt or managed IMAP credential. The default uses the sealed embedding
+credential for the selected model. To override it, add `--key-file PATH`. Use a
+separate operator-owned embedding key file with mode `0600`.
 
 1. If this profile is active, run `deactivate` first.
-2. Replace `assess` with `reembed --allow-provider --key-file PATH --limit 100 --batch-size 16`.
+2. Replace `assess` with `reembed --allow-provider --limit 100 --batch-size 16`.
 3. Run `assess` after processing and check the remaining counts.
 4. Run `activate` when you accept the verified coverage.
 
 Repeat the command to resume. Each complete batch commits before the next request.
-If a request fails after the provider processes it, a retry can incur a charge.
-The command preserves the archive and all committed vectors.
+If a request fails or the process stops, the command keeps the affected inputs claimed.
+Later runs skip those inputs. Review provider usage before you allow another request.
+If you accept the possible duplicate charges, run
+`acknowledge-uncertain --binding BINDING` with the same profile and without `--snapshot`.
+This clears the outstanding claims for that mailbox and profile.
 
 For Compose, use the API service's registry mount. Mount the evidence directory
 read-only for verification.
@@ -843,11 +850,26 @@ docker compose run --rm --no-deps -T \
   verify --evidence /training/evidence.json
 ```
 
-For `reembed`, mount the key file read-only and use its container path.
+For `reembed`, use the API service's registry key mount. If you use an override,
+mount its key file read-only and use its container path.
 
 To withdraw historical approvals, run `revoke`. To pause reuse and keep the
 approvals, run `deactivate`. To return to a previous profile, activate it again.
 These operations preserve the import, corrected labels, and generated vectors.
+
+### Select a profile for new messages
+
+Use `activate-new` for an account that has no training snapshot or eligible
+archive vectors. This selects the profile for newly indexed messages. It leaves
+archive evidence inactive and requires separate authorization for provider use.
+
+1. Run `ish accounts training-embeddings --registry PATH --owner OWNER --account ACCOUNT_ID binding`.
+2. Copy the reported binding from the offline registry.
+3. Run the same command with `--profile PROFILE activate-new --binding BINDING` in place of `binding`.
+
+Use `deactivate --binding BINDING` to clear the selection without a snapshot.
+Use `revoke --binding BINDING` to also withdraw historical attestations under that profile.
+The current automatic sorter does not use this selection.
 
 ### Roll back the training import
 

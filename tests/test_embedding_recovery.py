@@ -8,11 +8,15 @@ import pickle
 import sqlite3
 
 import pytest
+from cryptography.fernet import Fernet
 
 from ish.account_cli import main
 from ish.account_registry import AccountRegistry
 from ish.embedding_compatibility import PROFILES, PREVIEW_INPUT, STRUCTURED_INPUT, embedding_text
-from ish.embedding_recovery import EmbeddingService, active_training_profile
+from ish.embedding_recovery import (
+    EmbeddingService, active_training_profile, activate_new_messages, training_profile_selection,
+    update_mailbox_embeddings,
+)
 from ish.message import Message
 from ish.model_store import make_model_bundle, unpack_model_bundle
 from ish.training_library import retained_examples
@@ -89,8 +93,28 @@ def test_recovery_of_already_imported_snapshot(imported_library, tmp_path, capsy
     assert (active[records[0][1]].vector == active[records[2][1]].vector).all()
     assert command(registry, account, source) == 0
 
-    assert main(args + ["revoke"]) == 0
+    # A second origin for the exact same archive row requires explicit revocation.
+    alternative = PROFILE.replace("text-embedding-ada-002", "text-embedding-3-small")
+    manifest["profile"] = alternative
+    evidence.write_text(json.dumps(manifest))
+    other_args = args[:-1] + [alternative]
+    assert main(other_args + ["verify", "--evidence", str(evidence)]) == 1
+    assert "Revoke the existing origin" in capsys.readouterr().err
+
+    mailbox_args = [*args[:7], "--profile", PROFILE]
+    assert main(mailbox_args + ["deactivate", "--binding", binding]) == 0
+    assert main(mailbox_args + ["activate-new", "--binding", binding]) == 0
+    first = active[records[0][1]].message
+    assert EmbeddingService().vector_for(
+        registry=registry, owner="owner", account=account, binding=binding,
+        msg_hash=first.hash(), message=first, profile=PROFILE,
+    ) is None
     assert not any(item.vector is not None for item in retained_examples(registry, "owner", account, PROFILE))
+    assert main(args + ["activate"]) == 0
+
+    assert main(mailbox_args + ["revoke", "--binding", binding]) == 0
+    assert not any(item.vector is not None for item in retained_examples(registry, "owner", account, PROFILE))
+    assert main(other_args + ["verify", "--evidence", str(evidence)]) == 0
 
 
 def test_recovery_profiles_preserve_exact_input_and_model_contract():
@@ -113,7 +137,23 @@ def test_recovery_profiles_preserve_exact_input_and_model_contract():
 
 def test_reembed_partial_failure_and_index_contract(tmp_path, capsys, monkeypatch):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
-    account = register(registry, tmp_path, "owner", "account")
+    key_mount = tmp_path / "registry-key"
+    registry_key = Fernet.generate_key()
+    key_mount.write_bytes(registry_key)
+    key_mount.chmod(0o600)
+    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key_mount))
+    monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", "imap.example.test")
+    config = tmp_path / "synthetic.yaml"
+    config.write_text("""host: imap.example.test
+username: mail@example.test
+password: synthetic-imap
+openai_api_key: synthetic
+source_folders: [INBOX]
+destination_folders: [Filed/0, Filed/1]
+""")
+    assert main(["import-yaml", "--registry", str(registry.path), "--owner", "owner",
+                 "--display-name", "Synthetic", "--config", str(config)]) == 0
+    account = json.loads(capsys.readouterr().out)["account_id"]
     other = register(registry, tmp_path, "other", "other")
     source = tmp_path / "cache.sqlite"
     legacy_cache(source, count=4)
@@ -141,6 +181,9 @@ def test_reembed_partial_failure_and_index_contract(tmp_path, capsys, monkeypatc
 
         def create(self, *, model, input):
             calls.extend(input)
+            with registry._connect() as db:
+                db.execute("PRAGMA busy_timeout=100")
+                db.execute("UPDATE accounts SET display_name = 'unrelated writer' WHERE id = ?", (other,))
             items = [] if len(calls) == 2 else [
                 SimpleNamespace(index=i, embedding=[0.25] * 1536) for i in range(len(input))
             ]
@@ -148,15 +191,35 @@ def test_reembed_partial_failure_and_index_contract(tmp_path, capsys, monkeypatc
 
     monkeypatch.setattr("openai.OpenAI", Provider)
     key_file = tmp_path / "key"
-    key_file.write_text("synthetic\n")
-    key_file.chmod(0o600)
-    run = args + ["reembed", "--allow-provider", "--key-file", str(key_file),
-                  "--limit", "3", "--batch-size", "1"]
+    key_file.touch(mode=0o600)
+    run = args + ["reembed", "--allow-provider", "--limit", "3", "--batch-size", "1"]
+    for path in (key_mount, key_file):
+        if path != key_mount:
+            path.write_bytes(registry_key.rstrip(b"=") + b"\r\n")
+        assert main(run + ["--key-file", str(path)]) == 1
+        assert "must differ" in capsys.readouterr().err
+        assert calls == []
+    with monkeypatch.context() as context:
+        context.setenv("ISH_IMAP_KEY_FILE", str(tmp_path / "missing-key"))
+        assert main(run) == 1
+        assert calls == []
+    key_mount.write_bytes(Fernet.generate_key())
+    assert main(run) == 1
+    assert calls == []
+    key_mount.write_bytes(registry_key)
+
     assert main(run) == 1
     assert "Previously committed" in capsys.readouterr().err
     assert main(run) == 0
     assert calls.count(calls[0]) == 1
-    assert calls[1] == calls[2]
+    assert calls.count(calls[1]) == 1
+    capsys.readouterr()
+    assert main(args + ["assess"]) == 0
+    assert json.loads(capsys.readouterr().out)["uncertain_inputs"] == 1
+    mailbox_args = args[:7] + ["--profile", PROFILE]
+    assert main(mailbox_args + ["acknowledge-uncertain", "--binding", receipt["binding"]]) == 0
+    assert main(run) == 0
+    assert calls.count(calls[1]) == 2
     assert all(len(value) <= 8192 and "From:" not in value for value in calls)
     assert main(run) == 0
     assert len(calls) == 5
@@ -188,9 +251,99 @@ def test_reembed_partial_failure_and_index_contract(tmp_path, capsys, monkeypatc
     assert len(calls) == 6
 
     with registry._connect() as db:
-        db.execute("INSERT INTO account_imap_configuration (account_id, version, settings) VALUES (?, 1, ?)",
-                   (account, json.dumps(dict(host="imap.example.test", username="different@example.test"))))
+        db.execute("UPDATE account_imap_configuration SET settings=? WHERE account_id=?",
+                   (json.dumps(dict(host="imap.example.test", username="different@example.test")), account))
     assert EmbeddingService(embed=embed, allow_provider=True, limit=1).ensure_embedding(**inputs) == "pending"
     assert active_training_profile(registry, "owner", account, binding) is None
     assert main(run) == 1
     assert len(calls) == 6
+
+
+def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_writer(tmp_path):
+    """Allow a new account to start, without blocking a second account's writes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ish.account_mailbox import mailbox_binding
+
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    account = register(registry, tmp_path, "owner", "account")
+    other = register(registry, tmp_path, "other", "other")
+    binding = mailbox_binding(dict(host="imap.example.test", username="mail@example.test"))
+    assert active_training_profile(registry, "owner", account, binding) is None
+    activate_new_messages(registry, "owner", account, binding, PROFILE)
+    selected, revision = training_profile_selection(registry, "owner", account, binding)
+    assert selected == PROFILE
+    message = Message(None, "sender", None, "subject", "new body")
+    inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
+                  message=message, msg_hash=message.hash(), profile=PROFILE)
+    entered, finish = Event(), Event()
+
+    def embed(profile, texts):
+        assert texts == ["new body"]
+        entered.set()
+        assert finish.wait(5)
+        return [[0.25] * profile.dimension]
+
+    service = EmbeddingService(embed=embed, allow_provider=True, limit=1)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(service.ensure_embedding, **inputs)
+        try:
+            assert entered.wait(5)
+            with registry._connect() as db:
+                db.execute("PRAGMA busy_timeout=100")
+                db.execute("UPDATE accounts SET display_name = 'unrelated write' WHERE id = ?", (other,))
+            assert EmbeddingService(embed=lambda *_: pytest.fail("duplicate provider call"),
+                                    allow_provider=True, limit=1).ensure_embedding(**inputs) == "pending"
+        finally:
+            finish.set()
+        assert future.result() == "created"
+
+    assert EmbeddingService().vector_for(**inputs)[0] == 0.25
+    activate_new_messages(registry, "owner", account, binding, PROFILE)
+    assert training_profile_selection(registry, "owner", account, binding) == (PROFILE, revision + 1)
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, interrupt):
+    """Keep the original claim after interruption or an identity change before commit."""
+    registry = AccountRegistry(tmp_path / "registry.sqlite")
+    account = register(registry, tmp_path, "owner", "account")
+    args = ["training-embeddings", "--registry", str(registry.path), "--owner", "owner", "--account", account]
+    assert main(args + ["binding"]) == 0
+    binding = json.loads(capsys.readouterr().out)["binding"]
+    assert main(args + ["--profile", PROFILE, "activate-new", "--binding", binding]) == 0
+    message = Message(None, "sender", None, "subject", "new body")
+    inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
+                  message=message, msg_hash=message.hash(), profile=PROFILE)
+
+    def interrupted(profile, texts):
+        if interrupt:
+            raise KeyboardInterrupt
+        with registry._connect() as db:
+            db.execute("UPDATE legacy_imap_bindings SET username=? WHERE account_id=?",
+                       ("changed@example.test", account))
+        return [[0.25] * profile.dimension]
+
+    service = EmbeddingService(embed=interrupted, allow_provider=True, limit=1)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            service.ensure_embedding(**inputs)
+    else:
+        assert service.ensure_embedding(**inputs) == "pending"
+        assert active_training_profile(registry, "owner", account, binding) is None
+        with registry._connect() as db:
+            db.execute("UPDATE legacy_imap_bindings SET username=? WHERE account_id=?",
+                       ("mail@example.test", account))
+
+    def embed(profile, texts):
+        return [[0.5] * profile.dimension]
+
+    restarted = EmbeddingService(embed=embed, allow_provider=True, limit=1)
+    assert restarted.vector_for(**inputs) is None
+    assert restarted.ensure_embedding(**inputs) == "pending"
+    assert update_mailbox_embeddings(
+        registry, "owner", account, binding, PROFILE, "acknowledge-uncertain",
+    ) == {"released": 1}
+    assert restarted.ensure_embedding(**inputs) == "created"
+    assert restarted.vector_for(**inputs)[0] == 0.5

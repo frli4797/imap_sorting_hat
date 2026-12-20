@@ -57,7 +57,14 @@ Keep their current predictions independent of activation in the training library
 
 Record approval for each archived vector against its owner, account, mailbox and
 snapshot. Keep approval and generated vectors separate from the import receipt.
-An operator can withdraw approval or change profiles without re-importing the cache.
+An operator must revoke an origin attestation before assigning a different origin
+to that archived record. An operator can select a profile for new messages before
+there is an archive. That selection leaves archive attestations inactive.
+
+Claim each provider input in a short registry transaction before sending it.
+Release the database writer during the request. Coordinate profile and mailbox
+changes with an account lock. Keep unresolved claims until the operator reviews
+possible charges. An operator can change profiles without re-importing the cache.
 See [embedding recovery](migration.md#assess-and-activate-recovered-embeddings).
 
 The [offline importer](migration.md#preserve-training-history-from-v011) records a
