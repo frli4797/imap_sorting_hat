@@ -6,34 +6,27 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-Verify the [direct cache import](migration.md#preserve-training-history-from-v011)
-with independent offline fixtures. Reconcile evidence, isolation and rollback
-before a production release. Rehearse [embedding recovery](migration.md#assess-and-activate-recovered-embeddings) offline before production use.
+Before production use, complete these checks with offline fixtures.
 
-Review [continuous indexing and manual corrections](usage.md#index-an-imported-account)
-with offline IMAP fixtures. Verify the shared embedding interface on both recovery branches.
-See [indexing draft #53](https://github.com/frli4797/imap_sorting_hat/pull/53)
-and [embedding recovery draft #52](https://github.com/frli4797/imap_sorting_hat/pull/52).
+1. Rehearse the [v0.1.1 cache upgrade and rollback](migration.md#preserve-training-history-from-v011).
+2. Verify account isolation.
+3. Reconcile source and imported records. Include examples that exist only in the cache.
+4. Rehearse [embedding recovery](migration.md#assess-and-activate-recovered-embeddings).
 
 ## Next
 
 ### Restore training before adding features
 
 The registry sorter currently uses the [preview sample limits](architecture.md#training-data-today).
-With nine destinations, it selects at most 63 examples. Recover the training
-history and verify its use before starting new features.
+With nine destinations, it selects at most 63 examples.
 
-1. **Enable bounded embedding creation for indexed mail.** Verify the embedding service on the
-   combined drafts before enabling a provider for pending requests.
-2. **Restore independent training.** Train and evaluate the random forest on a schedule,
+1. **Restore independent training.** Train and evaluate the random forest on a schedule,
    even with an empty inbox. Remove preview limits from automatic training.
-3. **Use the trained model.** Score new mail with the latest compatible account model.
+2. **Use the trained model.** Score new mail with the latest compatible account model.
    Keep the 30-second default and existing move safeguards.
 
 ### Verify recovery with offline fixtures
 
-- Before the production release, verify a direct upgrade from v0.1.1 and a rollback.
-  Reconcile source and imported records, including examples that exist only in the cache.
 - Train from at least 16,000 eligible examples across nine folders before the evaluation split.
   Report how many examples reach model fitting.
 - Check that the next training run uses corrected labels and retains unrelated examples.
