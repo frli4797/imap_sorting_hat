@@ -590,3 +590,27 @@ def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, mo
         snapshot = service.resolve("owner", account)
         assert not snapshot.automation["automatic_sorting"]
         service.update("owner", account, snapshot.revision, dict(poll_interval_seconds=90))
+
+
+def test_arrival_tail_does_not_skip_the_contiguous_cursor(tmp_path, monkeypatch):
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    folder = DESTINATIONS[0]
+    for i in range(32):
+        mailbox.append(folder, FakeMailboxMessage(f"History {i}", "a@example.test", "", "Synthetic"))
+    run_pass(registry, account, mailbox)
+    arrivals = {mailbox.append(folder, FakeMailboxMessage(f"Arrival {i}", "a@example.test", "", "Synthetic"))
+                for i in range(25)}
+    run_pass(registry, account, mailbox)
+
+    def indexed_uids():
+        return {row.uid for row in indexed_examples(registry, "owner", account) if row.folder == folder}
+
+    after_first = indexed_uids()
+    assert {min(arrivals), max(arrivals)} <= after_first
+    assert arrivals - after_first
+    run_pass(registry, account, mailbox)
+    run_pass(registry, account, mailbox)
+    assert arrivals <= indexed_uids()

@@ -12,6 +12,8 @@ before a production release.
 
 Review [continuous indexing and manual corrections](usage.md#index-an-imported-account)
 with offline IMAP fixtures. Verify the shared embedding interface on both recovery branches.
+See [indexing draft #53](https://github.com/frli4797/imap_sorting_hat/pull/53)
+and [embedding recovery draft #52](https://github.com/frli4797/imap_sorting_hat/pull/52).
 
 ## Next
 

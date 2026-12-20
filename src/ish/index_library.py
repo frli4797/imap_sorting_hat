@@ -5,6 +5,7 @@ import json
 
 from .account_configuration import AccountConfigurationService
 from .account_mailbox import mailbox_binding
+from .folders import mailbox_name_key
 from .message import Message
 from .preview_runner import PreviewError
 
@@ -103,10 +104,16 @@ _MOVE_RECEIPTS = """SELECT p.destination, p.destination_uidvalidity, i.destinati
     ) AND i.destination_uid IS NOT NULL AND i.status IN ('acknowledged', 'applied', 'flags_unverified')"""
 
 
+def _move_receipts(db, owner, account, binding):
+    """Return canonical destination copy IDs acknowledged by ISH."""
+    return {(mailbox_name_key(folder), validity, uid)
+            for folder, validity, uid in db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding))}
+
+
 def examples_in_scope(db, scope, snapshot, owner, account):
     """Read live-copy labels and retain old observations without changing import rows."""
     binding = mailbox_binding(snapshot.values)
-    receipts = set(db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding)))
+    receipts = _move_receipts(db, owner, account, binding)
     for observation, folder, validity, uid, payload, absent, eligible, retired, corrected, ambiguous in db.execute(
         """SELECT o.id, o.folder, o.validity, o.uid, c.payload, o.absent, f.eligible,
                   outgoing.previous IS NOT NULL, incoming.replacement IS NOT NULL,
@@ -168,9 +175,8 @@ def confirm_correction(registry, owner, account, previous, replacement, now):
                 or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
             raise PreviewError("correction_evidence_unavailable")
         binding = mailbox_binding(snapshot.values)
-        for receipt in db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding)):
-            if receipt == new[1:4]:
-                raise PreviewError("correction_is_ish_move")
+        if new[1:4] in _move_receipts(db, owner, account, binding):
+            raise PreviewError("correction_is_ish_move")
         if db.execute(
             "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
             (scope, replacement, replacement),
