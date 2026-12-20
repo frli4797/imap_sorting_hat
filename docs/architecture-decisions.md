@@ -48,6 +48,18 @@ A profiled cache also omits provider identity. A matching model name and
 vector length can come from different endpoints. Require separate provenance
 for reuse.
 
+Use one versioned profile for recovered training and new messages. The profile
+identifies the provider, endpoint, model, input format and dimension. A body-only
+profile uses exactly the first 8,192 characters of the decoded body.
+Structured standalone input includes headers and uses the same character limit.
+Preview and automatic sorting use partial IMAP fetches and a 6,000-character limit.
+Keep their current predictions independent of activation in the training library.
+
+Record approval for each archived vector against its owner, account, mailbox and
+snapshot. Keep approval and generated vectors separate from the import receipt.
+An operator can withdraw approval or change profiles without re-importing the cache.
+See [embedding recovery](migration.md#assess-and-activate-recovered-embeddings).
+
 The [offline importer](migration.md#preserve-training-history-from-v011) records a
 single snapshot for each owner, account and mailbox binding. It keeps every
 association still present in that snapshot. Several associations can share content.

@@ -35,6 +35,7 @@ from itertools import batched  # Python 3.12+
 
 from . import metrics
 from .classification_service import ClassificationService
+from .embedding_compatibility import STANDALONE_CHARS
 from .embedding_store import EmbeddingStore, embedding_profile_for_model
 from .folders import ResolvedFolders, resolve_folders
 from .imap import ImapHandler
@@ -53,7 +54,7 @@ for dependency in ("httpx", "httpcore", "openai", "imapclient", "imapclient.imap
 base_logger = logging.getLogger("ish")
 metrics.start_metrics_server_if_configured()
 
-EMBED_MAX_CHARS = 8192
+EMBED_MAX_CHARS = STANDALONE_CHARS
 MAX_SOURCE_MESSAGES = 160
 MAX_LEARN_MESSAGES = 1600
 POLL_TIME_SEC = 30

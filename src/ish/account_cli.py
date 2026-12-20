@@ -242,6 +242,22 @@ def main(argv: list[str]) -> int:
     training.add_argument("--embedding-profile", help="Structured profile to check for immediate reuse")
     training.add_argument("--dry-run", action="store_true", help="Reconcile the import without writing files")
 
+    recovery = commands.add_parser("training-embeddings", help="Assess and verify training snapshot embeddings")
+    for option in ("owner", "account", "snapshot", "profile"):
+        recovery.add_argument(f"--{option}", required=True)
+    operations = recovery.add_subparsers(dest="recovery_action", required=True)
+    operations.add_parser("assess", help="Count vectors without writes or provider calls")
+    verify = operations.add_parser("verify", help="Attest selected archived records from historical evidence")
+    verify.add_argument("--evidence", type=Path, required=True)
+    operations.add_parser("activate", help="Check eligible vectors and select this profile")
+    operations.add_parser("deactivate", help="Clear activation and preserve evidence")
+    operations.add_parser("revoke", help="Clear activation and withdraw archive attestations")
+    reembed = operations.add_parser("reembed", help="Stage new vectors from retained content")
+    reembed.add_argument("--allow-provider", action="store_true", required=True)
+    reembed.add_argument("--key-file", type=Path, required=True)
+    reembed.add_argument("--limit", type=int, required=True)
+    reembed.add_argument("--batch-size", type=int, default=16)
+
     rotate = commands.add_parser("rotate-embedding-key", help="Replace the embedding key of one imported account")
     rotate.add_argument("--owner", required=True)
     rotate.add_argument("--account", required=True)
@@ -253,7 +269,7 @@ def main(argv: list[str]) -> int:
     serve = commands.add_parser("serve", help="Run the account API and picker on loopback")
     serve.add_argument("--port", type=int, default=8000)
 
-    for command in (bootstrap, importer, training, rotate, issue_token, serve):
+    for command in (bootstrap, importer, training, recovery, rotate, issue_token, serve):
         command.add_argument("--registry", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -297,6 +313,10 @@ def main(argv: list[str]) -> int:
                 print("Could not read the cache backup or access the private registry.", file=sys.stderr)
                 return 1
             print(json.dumps(result))
+        elif args.action == "training-embeddings":
+            from .embedding_recovery import run_recovery
+
+            print(json.dumps(run_recovery(registry, args)))
         elif args.action == "rotate-embedding-key":
             service = AccountConfigurationService(registry)
             service.rotate_embedding_key(args.owner, args.account, args.key_file)
