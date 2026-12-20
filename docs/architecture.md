@@ -21,15 +21,21 @@ Web picker / ish accounts client commands
 ish worker --account ACCOUNT_ID
   └─ Registry-backed simulation ── read-only IMAP and OpenAI
 
-ish index --account ACCOUNT_ID
-  └─ Read-only indexing ── registry content, observations and UID progress
+ish index --owner OWNER_ID --account ACCOUNT_ID poll
+  └─ Read-only IMAP ── registry content, observations and UID progress
+       └─ Embedding service ── verified vectors, with optional authorized OpenAI requests
+
+ish train --owner OWNER_ID --account ACCOUNT_ID once
+  └─ Offline training ── eligible registry examples and verified vectors
+       └─ Publication ── model, compatibility metadata and evaluation
 
 ish automatic
-  └─ Registry-backed schedules ── account snapshots and durable move claims
-       ├─ Prediction ── read-only IMAP and OpenAI
+  └─ Registry-backed schedules ── scan progress and durable move claims
+       ├─ Prediction ── published model, full read-only IMAP fetches and verified vectors
        └─ Shared dispatch ── verified UID MOVE
 ```
 
+The operator examples use `ISH_ACCOUNT_REGISTRY` for the registry path.
 The web interface and account CLI use HTTP. Operator commands access the registry
 directly. These include bootstrap, YAML import, embedding key rotation, token issuance
 and API startup.
@@ -201,22 +207,24 @@ Legacy observations omit UIDVALIDITY, so a matching UID or hash cannot establish
 An explicit profile and the embedding service control vector reuse.
 Pending work remains in the registry when the profile or service is unavailable.
 Completions apply to one profile activation. Revocation or reactivation makes old completions ineligible.
-The current classifier and move paths continue to use their existing inputs.
+Independent training and automatic prediction use verified vectors for the active profile.
+The interactive preview uses its own bounded inputs.
 
 ## Registry automatic sorting
 
 The [scheduler](../src/ish/automatic_sorting.py) reads due times from the registry.
-A process lock prevents two passes for one account. A SQLite transaction advances the
-due time before provider calls. A restart waits until the next due time.
+A process lock prevents two passes for one account.
+A SQLite transaction advances the due time before the worker loads the model or opens IMAP.
+A restart waits until the next due time.
 
 The registry grants one automatic live permission per canonical mailbox identity.
 The settings transaction acquires or releases it. Dispatch checks the saved
 permission again before claiming a UID. Manual approvals share the mailbox lock.
 
 The scan rotates through the current source folders. Each folder visit shares the
-UID search and message budgets between arrivals and older mail. The snapshot saves
-the last folder, latest observed UID and next older UID ceiling. A UIDVALIDITY change
-resets the folder's progress. Each pass reports partial coverage.
+UID search and message budgets among arrivals, older mail and retries for missing vectors.
+The scan snapshot saves the last folder, latest observed UID, next older UID ceiling and pending retries.
+A UIDVALIDITY change resets the folder's progress. Each pass reports partial coverage.
 
 Each pass checks the published model against the owner, account, mailbox and current revision.
 It checks the active profile and generation, library scopes, runtime, feature count and fitted classes.
