@@ -10,6 +10,7 @@ from .automatic_model import verify_publication
 from .automatic_state import source_uids
 from .embedding_compatibility import PROFILES
 from .embedding_recovery import _candidate
+from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .move_apply import StaleMove, verify_training_folders
 from .preview_runner import PreviewError
@@ -81,7 +82,7 @@ def _read_sources(config, deadline, state, generations):
             raise
         except Exception:
             raise PreviewError("mailbox_read_failed") from None
-    return sources, set(folders.move_targets), limited
+    return sources, {mailbox_name_key(name) for name in folders.move_targets}, limited
 
 
 def _vectors(registry, owner, account, model, sources, deadline):

@@ -12,6 +12,7 @@ from .account_mailbox import (
 )
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import AccountRegistry
+from .folders import mailbox_name_key
 from .move_store import APPLY_SECONDS, MoveStore
 from .preview_runner import PreviewError
 from .sorting_decision import destination_rejection
@@ -117,14 +118,26 @@ def _reject(store, operation, item, reason, status="stale"):
 
 
 def verify_training_folders(imap, folders, generations, deadline):
-    """Reject automatic predictions if any training folder or UID namespace changed."""
-    if set(folders.training_folders) != generations.keys():
+    """Match canonical model labels to current, verified IMAP folder names."""
+    names = {mailbox_name_key(folder): folder for folder in folders.training_folders}
+    if names.keys() != generations.keys():
         raise StaleMove("training_destinations_changed")
-    for folder, expected in generations.items():
+    for key, folder in names.items():
         time_remaining(deadline)
         current = imap.folder_status(folder, ["UIDVALIDITY"])
-        if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != expected:
+        if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != generations[key]:
             raise StaleMove("training_generation_changed")
+    return names
+
+
+def _imap_item(item, training_names):
+    """Use the verified server spelling for an automatic operation's destination."""
+    if training_names is None:
+        return item
+    destination = training_names.get(item["destination"])
+    if destination is None:
+        raise StaleMove("disallowed_destination")
+    return item | {"destination": destination}
 
 
 def apply_operation(registry, operation, *, allow_automatic=False):
@@ -188,22 +201,21 @@ def apply_operation(registry, operation, *, allow_automatic=False):
                     return
 
                 folders = discover_folders(imap, config, deadline)
-                if generations is not None:
-                    verify_training_folders(imap, folders, generations, deadline)
+                training_names = verify_training_folders(imap, folders, generations, deadline) if automatic else None
                 for current in items:
-                    _validate_item(imap, folders, current, deadline, readonly=True)
+                    _validate_item(imap, folders, _imap_item(current, training_names), deadline, readonly=True)
 
                 for current in items:
                     verify_current()
                     folders = discover_folders(imap, config, deadline)
-                    if generations is not None:
-                        verify_training_folders(imap, folders, generations, deadline)
-                    source_flags = _validate_item(imap, folders, current, deadline, readonly=False)
+                    training_names = verify_training_folders(imap, folders, generations, deadline) if automatic else None
+                    item = _imap_item(current, training_names)
+                    source_flags = _validate_item(imap, folders, item, deadline, readonly=False)
                     time_remaining(deadline)
                     if not store.claim(operation, current, check_revision=verify_revision):
                         raise StaleMove("dispatch_unavailable")
                     try:
-                        destination_uid = _move_with_evidence(imap, current)
+                        destination_uid = _move_with_evidence(imap, item)
                     except Exception:
                         destination_uid = None
                     if destination_uid is None:
@@ -211,7 +223,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
                         return
                     if not store.record(operation, current, "acknowledged", destination_uid=destination_uid):
                         return
-                    failure = _verify_destination_flags(imap, current, destination_uid, source_flags, deadline)
+                    failure = _verify_destination_flags(imap, item, destination_uid, source_flags, deadline)
                     if failure:
                         store.record(operation, current, "flags_unverified", failure, destination_uid)
                         return

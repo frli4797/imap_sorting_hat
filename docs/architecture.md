@@ -221,6 +221,8 @@ resets the folder's progress. Each pass reports partial coverage.
 Each pass checks the published model against the owner, account, mailbox and current revision.
 It checks the active profile and generation, library scopes, runtime, feature count and fitted classes.
 Live IMAP discovery must agree with the model's destinations and their UIDVALIDITY values.
+The sorter treats ASCII case variants of `INBOX` as one label.
+IMAP commands use the server's current spelling.
 The sorter skips the pass if the artifact fails these checks.
 
 The sorter reads complete source messages with read-only PEEK commands and a size limit.

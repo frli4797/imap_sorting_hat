@@ -56,6 +56,7 @@ def prepare_model(fixture, index, *, include_ambiguous=True):
     from ish.account_training import AccountTraining
     from ish.embedding_compatibility import PROFILES
     from ish.embedding_recovery import activate_new_messages, _input
+    from ish.folders import mailbox_name_key
     from ish.imap import parse_message
     from ish.index_library import initialize_library, scoped_id
     from test_sorting_preview import message
@@ -90,9 +91,10 @@ def prepare_model(fixture, index, *, include_ambiguous=True):
         for subject in ("Invoice", "Memo") + (("Ambiguous",) if include_ambiguous else ()):
             store_vector(db, embedding, parse_message(message(subject).raw_parts()), subject)
         for folder in folders:
+            name = mailbox_name_key(folder)
             validity = mailbox.folder_status(folder, ["UIDVALIDITY"])[b"UIDVALIDITY"]
             db.execute("INSERT OR REPLACE INTO index_folders (scope, name, revision, eligible, listed, verified, validity) "
-                       "VALUES (?, ?, ?, 1, 1, 1, ?)", (scope, folder, config.revision, validity))
+                       "VALUES (?, ?, ?, 1, 1, 1, ?)", (scope, name, config.revision, validity))
             # The fixture's original folder contents define which labels each owner learns.
             subject = next(iter(mailbox.folders[folder].values())).subject
             for sample in range(12):
@@ -102,7 +104,7 @@ def prepare_model(fixture, index, *, include_ambiguous=True):
                     [parsed.from_addr, parsed.to_addr, parsed.subject, parsed.body],
                 )))
                 db.execute("INSERT OR IGNORE INTO index_observations VALUES (NULL, ?, ?, ?, ?, ?, 1, 0)",
-                           (scope, folder, validity, sample + 10, key))
+                           (scope, name, validity, sample + 10, key))
                 store_vector(db, embedding, parsed, subject, sample / 100)
     assert AccountTraining(fixture.registry, owner, account).run(force=True)["status"] == "published"
 
@@ -1077,3 +1079,53 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     mailbox.folders["INBOX"][2] = message("Memo")
     tick(fixture, 1030, live=True)
     assert mailbox.native_moves == [("INBOX", 1, "INBOX/Work/A"), ("INBOX", 2, "INBOX/Work/B")]
+
+
+@pytest.mark.parametrize("dispatch_name", ["Inbox", "iNbOx"])
+def test_automatic_inbox_destination_uses_discovered_spelling(automatic_fixture, monkeypatch, dispatch_name):
+    """Match the indexed INBOX label and use current LIST spelling for IMAP commands."""
+    from ish.account_indexing import index_account
+    from ish.account_training import AccountTraining
+    from ish.automatic_state import AutomaticState
+    from test_account_indexing import index_connection
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders = {
+        "Review": {1: message("Invoice", [b"\\Flagged"])},
+        "Inbox": {1: message("Invoice", [b"\\Seen"])},
+        "Filed": {1: message("Memo", [b"\\Seen"])},
+    }
+    mailbox.generations = {"Review": 31, "Inbox": 82, "Filed": 91}
+    settings(fixture, 0, source_folders=["Review"], destination_folders=["INBOX", "Filed"],
+             automatic_sorting=True, automatic_live_moves=True, dry_run=False)
+    indexed = index_account(fixture.registry, "alice", account, connection=index_connection(mailbox))
+    assert indexed["status"] == "complete", indexed
+    with fixture.registry._connect(read_only=True) as db:
+        assert dict(db.execute("SELECT name, validity FROM index_folders WHERE eligible=1")) == {
+            "INBOX": 82, "Filed": 91,
+        }
+    prepare_model(fixture, 0)
+    manifest = AccountTraining(fixture.registry, "alice", account).report()["compatibility"]
+    assert manifest["generations"] == {"INBOX": 82, "Filed": 91}
+    snapshot = deepcopy(mailbox.folders)
+    assert tick(fixture, 1000)[account]["proposed"] == 1
+    assert mailbox.folders == snapshot
+
+    if dispatch_name != "Inbox":
+        save = AutomaticState.save
+
+        def rename_after_prediction(state):
+            save(state)
+            mailbox.folders[dispatch_name] = mailbox.folders.pop("Inbox")
+            mailbox.generations[dispatch_name] = mailbox.generations.pop("Inbox")
+
+        monkeypatch.setattr(AutomaticState, "save", rename_after_prediction)
+
+    result = tick(fixture, 1030, live=True)[account]
+    assert result["outcomes"] == [{"status": "applied", "reason": None}]
+    assert mailbox.native_moves == [("Review", 1, dispatch_name)]
+    assert mailbox.folders[dispatch_name][2].flags == {b"\\Flagged"}
+    assert not mailbox.folders["Review"]
