@@ -230,6 +230,16 @@ def main(argv: list[str]) -> int:
     importer.add_argument("--dry-run", action="store_true", help="Plan the import without changing files")
     importer.add_argument("--keep-managed-imap", action="store_true", help="Retain an existing managed IMAP identity")
 
+    training = commands.add_parser("import-training-cache", help="Import one offline SQLite cache backup")
+    training.add_argument("--owner", required=True)
+    training.add_argument("--account", required=True)
+    training.add_argument("--source", type=Path, action="append", required=True)
+    training.add_argument("--source-host", required=True)
+    training.add_argument("--source-username", required=True)
+    training.add_argument("--destination", action="append", required=True, help="Exact historical destination; repeat per folder")
+    training.add_argument("--embedding-profile", help="Structured profile to check for immediate reuse")
+    training.add_argument("--dry-run", action="store_true", help="Reconcile the import without writing files")
+
     rotate = commands.add_parser("rotate-embedding-key", help="Replace the embedding key of one imported account")
     rotate.add_argument("--owner", required=True)
     rotate.add_argument("--account", required=True)
@@ -241,12 +251,14 @@ def main(argv: list[str]) -> int:
     serve = commands.add_parser("serve", help="Run the account API and picker on loopback")
     serve.add_argument("--port", type=int, default=8000)
 
-    for command in (bootstrap, importer, rotate, issue_token, serve):
+    for command in (bootstrap, importer, training, rotate, issue_token, serve):
         command.add_argument("--registry", type=Path, required=True)
 
     args = parser.parse_args(argv)
     if args.action == "import-yaml" and len(args.config) != 1:
         importer.error("Supply exactly one --config per import.")
+    if args.action == "import-training-cache" and len(args.source) != 1:
+        training.error("Supply exactly one --source per import.")
     if args.action in ("list", "show", "preview", "apply", "operation", "imap"):
         return _query(args)
 
@@ -266,6 +278,22 @@ def main(argv: list[str]) -> int:
 
             result = import_yaml(registry, args.owner, args.display_name, args.config[0],
                                  dry_run=args.dry_run, keep_managed=args.keep_managed_imap)
+            print(json.dumps(result))
+        elif args.action == "import-training-cache":
+            from .training_library import TrainingConflict, import_cache
+
+            try:
+                result = import_cache(
+                    registry, args.owner, args.account, args.source[0], host=args.source_host,
+                    username=args.source_username, destinations=args.destination,
+                    profile=args.embedding_profile, dry_run=args.dry_run,
+                )
+            except TrainingConflict as exc:
+                print(str(exc), file=sys.stderr)
+                return 3
+            except (OSError, sqlite3.Error):
+                print("Could not read the cache backup or access the private registry.", file=sys.stderr)
+                return 1
             print(json.dumps(result))
         elif args.action == "rotate-embedding-key":
             service = AccountConfigurationService(registry)

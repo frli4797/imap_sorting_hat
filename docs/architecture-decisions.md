@@ -2,13 +2,101 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-19.
+First recorded 2026-12-14. Updated 2026-12-20.
 
 The account API supports preview and manual approvals. Registry-backed automatic
 sorting is available for imported accounts. The standalone daemon still supports YAML.
 
 This record explains why the team chose each design.
 See the [feature roadmap](roadmap.md) for planned work and priorities.
+
+## Preserve training history for each account
+
+**Decision for the registry sorter.** Give each account a persistent, private
+training library. IMAP shows where mail is now. The library keeps examples
+that may no longer exist on the server. An IMAP scan cannot recover those examples.
+
+Each account must support **at least 16,000 eligible messages and their embeddings**
+as training input before the evaluation split. Smaller accounts can start earlier.
+The [current sorters](architecture.md#training-data-today) do not guarantee this capacity.
+
+### Separate message content, mailbox observations and training labels
+
+| Library data | Purpose |
+| --- | --- |
+| Message content | Keep the sender, recipients, subject and text so ISH can create new embeddings later. |
+| Embedding | Record the input format, model and provider when known. Reuse a compatible vector when only the label changes. |
+| Mailbox observation | Record the mailbox, folder, UIDVALIDITY and UID when available. Separate copies can share content. |
+| Training label | Record which destination the model should learn for each example, who or what assigned it and when. |
+
+Keep the library private to its owner, account and mailbox identity.
+Changing the mailbox on an account must never expose the previous mailbox's history.
+Rebuilding an index or replacing a model must preserve the library.
+
+### Preserve evidence during migration and indexing
+
+The [standalone cache](architecture.md#storage-and-model-compatibility) lacks account identity and UIDVALIDITY.
+The operator must identify the source mailbox. Preserve old folder associations as
+historical evidence. They cannot authorize a live move.
+
+The [v0.1.1 sorter](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/embedding_store.py)
+embedded only message bodies. Its [SQLite schema](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/db.py)
+recorded neither the model nor the provider. Preserve these vectors separately
+from embeddings that include headers. Verify compatibility before reuse.
+Current settings alone cannot prove which model created an old vector.
+
+The [offline importer](migration.md#preserve-training-history-from-v011) records a
+single snapshot for each owner, account and mailbox binding. It keeps every
+association still present in that snapshot. Several associations can share content.
+A cross-folder association leaves the label unresolved because the cache cannot
+distinguish a copy from a move. An account rebind changes the visible library scope.
+
+Keep content and embeddings even when the old cache has no folder association.
+Exclude uncertain labels from training until resolved. Never infer a deletion
+from a partial scan or a move from identical content alone.
+
+Creating embeddings can send message content to an external provider and incur charges.
+Create missing embeddings when ISH discovers new mail. A local import or label
+change must require no provider calls.
+
+When a user moves a message, record the confirmed change before the next training run.
+Retire its old label. Use the new folder only if it is an eligible destination.
+Distinguish user corrections, observed folders, imported labels and automatic moves.
+A prediction alone cannot confirm a label.
+
+**Retention is open.** Options include 30,000 or more messages per account or
+about one year of mail. A year of mail can contain fewer than 16,000 messages.
+Decide how to protect the minimum before applying an age limit.
+
+### Separate training from sorting
+
+Train the random forest on a schedule and on request, even with no unread mail.
+Make the retained, eligible examples available before the training and evaluation split.
+Keep preview limits independent of training capacity.
+
+Check for new mail every 30 seconds by default. Score eligible messages on discovery
+with the latest compatible model. Require a score above the configured threshold
+and the minimum gap over the second choice.
+
+When live sorting is enabled, move each qualifying message as soon as it passes all safety checks.
+
+### Change historical labels without moving mail
+
+**Future workflow.** A user files examples in a new GitHub folder.
+Another 3,400 GitHub messages may exist only in the library.
+Refreshing the IMAP index alone cannot correct their old labels.
+
+1. Use the new examples to find similar messages through saved embeddings, senders and subjects.
+2. Show groups with representative messages and the proposed label changes.
+3. Let the user exclude examples or reject a group.
+4. Record each previous label and the batch ID.
+5. Apply only approved labels.
+6. Use the revised labels at the next training run.
+
+Undo must restore the affected labels without overwriting later corrections.
+It must leave mailbox folders and flags unchanged. Actual mailbox moves require
+separate approval and fresh IMAP checks. The review controls and weighting of
+different label sources remain open.
 
 ## Keep simulation separate from live state
 

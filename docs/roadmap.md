@@ -6,16 +6,46 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-Work in progress.
+Verify the [direct cache import](migration.md#preserve-training-history-from-v011)
+with independent offline fixtures. Reconcile evidence, isolation and rollback
+before a production release.
 
 ## Next
 
-Planned work, in priority order.
+### Restore training before adding features
 
-1. **Show sorting history by account.** Show when the sorter ran and which
+The registry sorter currently uses the [preview sample limits](architecture.md#training-data-today).
+With nine destinations, it selects at most 63 examples. Recover the training
+history and verify its use before starting new features.
+
+1. **Keep the library current.** Index new mail and create missing embeddings on discovery.
+   Record confirmed manual moves. Preserve historical examples when mail leaves IMAP.
+2. **Restore independent training.** Train and evaluate the random forest on a schedule,
+   even with an empty inbox. Remove preview limits from automatic training.
+3. **Use the trained model.** Score new mail with the latest compatible account model.
+   Keep the 30-second default and existing move safeguards.
+
+### Verify recovery with offline fixtures
+
+- Before the production release, verify a direct upgrade from v0.1.1 and a rollback.
+  Reconcile source and imported records, including examples that exist only in the cache.
+- Train from at least 16,000 eligible examples across nine folders before the evaluation split.
+  Report how many examples reach model fitting.
+- Check that the next training run uses corrected labels and retains unrelated examples.
+- Compare both sorters on the same held-out messages. Check results by folder.
+- Verify that the automatic sorter loads the trained model after a restart.
+- Test account isolation, retries and rollback. Verify that dry runs preserve folders and flags.
+
+### After recovery
+
+1. **Manage folders and training.** Let users select folders, refresh the index
+   and retrain from the web interface. Show current and historical example counts by folder.
+2. **Review historical labels.** Let users [review groups and undo label changes](architecture-decisions.md#change-historical-labels-without-moving-mail)
+   even when the messages have left IMAP.
+3. **File older mail.** Simulate sorting read or previously filed messages.
+   Require separate approval for mailbox moves.
+4. **Show sorting history by account.** Show when the sorter ran and which
    moves succeeded. Flag results that need a manual check.
-2. **Add retraining and re-indexing controls.** Let users rebuild the model or
-   refresh the message index for one account. Leave other accounts unchanged.
 
 ## Later
 
