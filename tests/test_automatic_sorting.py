@@ -125,6 +125,64 @@ def test_disabled_and_independent_dry_run_schedules(automatic_fixture):
     assert all(readonly for mailbox in fixture.mailboxes for _, readonly in mailbox.selections)
 
 
+@pytest.mark.parametrize("generation_changes", [False, True])
+def test_scheduled_dry_run_scores_underreported_full_message(
+    automatic_fixture, monkeypatch, generation_changes,
+):
+    """Score an underreported read with the saved model and skip unavailable inputs."""
+    from ish.imap import BODY_KEY, HEADER_KEY
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    settings(fixture, 0, automatic_sorting=True, dry_run=True)
+    prepare_model(fixture, 0)
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["INBOX"][3] = message("No vector", [b"\\Flagged"])
+    snapshot = deepcopy(mailbox.folders)
+    fetch = mailbox.fetch
+
+    def discrepant_fetch(uids, fields):
+        response = fetch(uids, fields)
+        if fields == ["RFC822.SIZE"] and 1 in response:
+            response[1][b"RFC822.SIZE"] -= 20
+        elif BODY_KEY in response.get(2, {}):
+            # Retain a known vector input, but return it under a partial response key.
+            response[2][BODY_KEY + b"<0>"] = response[2].pop(BODY_KEY)
+        if generation_changes and BODY_KEY in response.get(1, {}):
+            mailbox.generations["INBOX"] += 1
+        return response
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A scheduled dry run must not fit, call a provider, dispatch or write mail")
+
+    monkeypatch.setattr(mailbox, "fetch", discrepant_fetch)
+    for method in ("move", "copy", "add_flags", "remove_flags", "uid_expunge"):
+        monkeypatch.setattr(mailbox, method, unexpected)
+    monkeypatch.setattr("sklearn.ensemble.RandomForestClassifier.fit", unexpected)
+    monkeypatch.setattr("ish.embedding_recovery.openai_provider", unexpected)
+    monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
+    monkeypatch.setattr("ish.move_apply.apply_operation", unexpected)
+    monkeypatch.setattr("ish.move_store.MoveStore.publish", unexpected)
+    if generation_changes:
+        monkeypatch.setattr("ish.automatic_model.AutomaticModel.predict", unexpected)
+
+    result = tick(fixture, 1000)[account]
+    if generation_changes:
+        assert result == {"status": "uidvalidity_unavailable"}
+    else:
+        assert result["status"] == "dry_run"
+        assert result["examined"] == 3
+        assert result["messages_unavailable"] == result["vectors_unavailable"] == 1
+        assert result["proposed"] == 1 and result["skipped"] == 2
+    assert mailbox.folders == snapshot
+    assert mailbox.selections and all(readonly for _, readonly in mailbox.selections)
+    peek = tuple(key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (HEADER_KEY, BODY_KEY))
+    assert {fields for _, _, fields in mailbox.fetches} == {("RFC822.SIZE",), peek}
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone() == (0,)
+
+
 def test_live_requires_all_guards_and_preserves_flags(automatic_fixture, monkeypatch):
     fixture = automatic_fixture
     left, right = fixture.mailboxes
