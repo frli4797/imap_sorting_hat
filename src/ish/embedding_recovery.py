@@ -19,6 +19,7 @@ from .db import LEGACY_EMBEDDING_PROFILE
 from .embedding_compatibility import LEGACY_INPUT, PROFILES, STRUCTURED_INPUT
 from .message import Message
 from . import provider_budget
+from .embedding_tokens import MAX_INPUT_TOKENS, input_token_bound
 from .provider_budget import ProviderCall, ProviderRejected, ProviderResponse
 from .training_library import TrainingConflict, _identity, _library_exists
 from .training_vectors import inspect_vector
@@ -432,6 +433,7 @@ class EmbeddingRecovery:
                     pending, after = self._batch(db, scope.id if scope else None, library, after, size)
                     if not pending:
                         break
+                tokens = [input_token_bound(self.profile.model, text) for _, text in pending.values()]
                 with self._transaction(write=True) as (db, current, _, selection):
                     if current != library or (scope is not None and selection != scope):
                         raise TrainingConflict("The training profile or mailbox changed before provider work.")
@@ -440,11 +442,10 @@ class EmbeddingRecovery:
                     call = prepare(db, self.owner, self.account, self.profile) if prepare else embed
                     lease = None
                     if isinstance(call, ProviderCall):
-                        tokens = [len(text.encode("utf-8")) for _, text in pending.values()]
                         allowance, issue = provider_budget.capacity(db, call.credential, fresh=False)
                         if issue:
                             raise ValueError(f"{issue}. Previously committed batches remain available.")
-                        if max(tokens) > 8192 or sum(tokens) > allowance:
+                        if not all(1 <= count <= MAX_INPUT_TOKENS for count in tokens) or sum(tokens) > allowance:
                             raise ValueError("Embedding token allowance exceeded. Use a smaller valid batch.")
                         lease = provider_budget.reserve(db, sum(tokens))
                     token = _claim(db, scope.id, self.profile, pending)
@@ -674,9 +675,12 @@ class EmbeddingService:
         if not misses or not self._remaining:
             return results, issues
         try:
+            token_bounds = {
+                digest: input_token_bound(profile.model, group[0][3]) for digest, group in misses.items()
+            }
             with AccountConfigurationService(registry).write_lock(owner, account):
                 created, issue = self._generate_batch(registry, owner, account, binding, profile,
-                                                      scope, library, misses)
+                                                      scope, library, misses, token_bounds)
         except ConfigurationError as exc:
             if exc.code == "configuration_busy":
                 return results, issues
@@ -685,7 +689,7 @@ class EmbeddingService:
             issues.add(issue)
         return results | created, issues
 
-    def _generate_batch(self, registry, owner, account, binding, profile, scope, library, misses):
+    def _generate_batch(self, registry, owner, account, binding, profile, scope, library, misses, token_bounds):
         """Reserve capacity and claim each input, then send without a registry writer."""
         pending = {}
         with registry._connect() as db:
@@ -713,9 +717,8 @@ class EmbeddingService:
                 choices = []
                 for digest, group in available.items():
                     priority = min(row[2] for row in group)
-                    # Use UTF-8 bytes as a conservative bound for byte-level tokens.
-                    upper_bound = len(group[0][3].encode("utf-8"))
-                    if 1 <= upper_bound <= 8192:
+                    upper_bound = token_bounds[digest]
+                    if 1 <= upper_bound <= MAX_INPUT_TOKENS:
                         choices.append((priority, digest, group, upper_bound))
                 size_issue = "embedding_input_too_large" if len(choices) < len(available) else None
                 if not choices:
@@ -728,16 +731,20 @@ class EmbeddingService:
                                       if rate else (64_000, None))
                 if issue:
                     return reused, issue
-                if fresh:
-                    choices = [choice for choice in choices if choice[0] == 0]
+                history_budget = token_limit
+                if rate and fresh:
+                    history_budget, _ = provider_budget.capacity(db, call.credential, fresh=False)
                 target = 20 if len(choices) <= 20 else 32 if len(choices) <= 48 else 64
                 total = 0
-                for _, digest, group, upper_bound in choices:
-                    if total + upper_bound <= token_limit:
-                        pending[digest] = group
-                        total += upper_bound
-                        if len(pending) >= min(target, self._remaining):
-                            break
+                for priority, digest, group, upper_bound in choices:
+                    if total + upper_bound > token_limit or (priority > 0 and upper_bound > history_budget):
+                        continue
+                    pending[digest] = group
+                    total += upper_bound
+                    if priority > 0:
+                        history_budget -= upper_bound
+                    if len(pending) >= min(target, self._remaining):
+                        break
                 if not pending:
                     return reused, "embedding_rate_wait"
                 token = _claim(db, scope.id, profile, pending)

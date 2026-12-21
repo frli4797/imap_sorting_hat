@@ -181,7 +181,11 @@ It yields briefly between bounded passes while eligible work remains.
 It checks arrivals before history and rotates the folders it attempts.
 It opens selected folders read-only and fetches full message parts with `BODY.PEEK`.
 Each body request uses at most 40 missing UIDs and an 8 MiB budget based on advertised sizes.
-The parser also checks the returned part sizes.
+The parser checks all returned parts. If valid literals exceed the batch budget, it commits the covered prefix.
+The next window resumes at the first deferred UID.
+A tagged body-fetch rejection splits the batch down to the affected UID.
+Unreadable UID records stay in the current folder generation and prevent full sweep coverage.
+The index suspends reads for a UID after three failed windows.
 The history cursor returns to the newest UID after each complete sweep.
 The index stores the completion time and high water for successful sweeps.
 
@@ -192,6 +196,8 @@ The indexer releases all registry transactions before external calls.
 
 The indexer groups distinct embedding inputs within one account and profile.
 It checks verified vectors first. It offers remaining arrivals before corrections and history.
+If capacity remains, one request can include inputs from several priorities.
+It counts long inputs with a packaged tokenizer and sends the original profile text.
 The provider budget applies to index and recovery workers on one registry.
 It uses one conservative bucket across credentials. Rate state contains no message content.
 The registry reserves one request and token capacity for arrivals when headers show limited capacity.

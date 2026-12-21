@@ -67,11 +67,8 @@ def test_batch_deduplicates_before_claiming_and_prioritizes_arrival(tmp_path, mo
     first, duplicate = candidate("first", "arrival", 0), candidate("second", "arrival", 0)
     arguments = dict(scope, candidates=[old, correction, first, duplicate])
     completed, issues = service(embed).ensure_embeddings(**arguments)
-    assert completed == {first[0]: "created", duplicate[0]: "reused"}
-    assert not issues and calls == [["arrival"]]
-    completed, issues = service(embed).ensure_embeddings(**arguments)
-    assert completed == {old[0]: "created", correction[0]: "created", first[0]: "reused", duplicate[0]: "reused"}
-    assert not issues and calls[-1] == ["corrected", "historical"]
+    assert completed == {old[0]: "created", correction[0]: "created", first[0]: "created", duplicate[0]: "reused"}
+    assert not issues and calls == [["arrival", "corrected", "historical"]]
     completed, issues = service(lambda *_: pytest.fail("warm cache made a request")).ensure_embeddings(**arguments)
     assert set(completed.values()) == {"reused"} and not issues
 
@@ -99,7 +96,7 @@ def test_rate_reserve_and_token_bound_across_accounts(tmp_path, monkeypatch, clo
         requested.extend(texts)
         return vectors(profile, texts)
 
-    inputs = [candidate("too many bytes", "é" * 4097, 0), candidate("fit", "a" * 10, 0),
+    inputs = [candidate("too many bytes", "\u0378" * 8192, 0), candidate("fit", "a" * 10, 0),
               candidate("defer", "b" * 11, 0)]
     completed, issues = service(embed, credential="different").ensure_embeddings(**second, candidates=inputs)
     assert completed == {inputs[1][0]: "created"}
@@ -264,3 +261,47 @@ def test_total_token_budget_preserves_exact_text(tmp_path, monkeypatch):
 
     completed, issues = service(embed).ensure_embeddings(**scope, candidates=inputs)
     assert completed == {key: "created" for key, _, _ in inputs[:9]} and not issues
+
+
+@pytest.mark.parametrize("model", ["text-embedding-ada-002", "text-embedding-3-small", "text-embedding-3-large"])
+def test_profile_text_above_the_byte_bound_uses_offline_token_count(tmp_path, monkeypatch, model):
+    import socket
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    profile = f"openai/body-only-8192/{model}/v1"
+    if profile != PROFILE:
+        activate_new_messages(registry, "owner", account, scope["binding"], profile)
+        scope["profile"] = profile
+
+    def reject_network(*_):
+        pytest.fail("token counting opened a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    text = " hello" * 1365 + "åä"
+    item = candidate("exact long input", text)
+
+    def embed(selected, texts):
+        assert selected.model == model and texts == [text]
+        return vectors(selected, texts)
+
+    completed, issues = service(embed).ensure_embeddings(**scope, candidates=[item])
+    assert completed == {item[0]: "created"} and not issues
+
+
+def test_regular_arrivals_leave_batch_space_for_corrections_and_history(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    history = [candidate(f"history {number}", f"old {number}") for number in range(9)]
+    correction = candidate("correction", "corrected", 1)
+    first = candidate("arrival", "new", 0)
+
+    def embed(profile, texts):
+        assert texts == ["new", "corrected", *[row[1].body for row in history[:2]]]
+        return vectors(profile, texts)
+
+    completed, issues = service(embed, limit=4).ensure_embeddings(
+        **scope, candidates=[*history, correction, first],
+    )
+    assert completed == {row[0]: "created" for row in [first, correction, *history[:2]]}
+    assert not issues

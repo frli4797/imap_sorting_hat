@@ -13,7 +13,7 @@ import time
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_indexing import (
-    EMBEDDINGS_PER_PASS, PASS_SECONDS, POLL_EMBEDDINGS_PER_PASS, index_account, recovery_adapter,
+    EMBEDDINGS_PER_PASS, PASS_SECONDS, POLL_EMBEDDINGS_PER_PASS, index_account, recovery_adapter, retry_unreadable,
 )
 from .account_registry import AccountRegistry
 from .index_library import confirm_correction, indexed_examples
@@ -60,6 +60,7 @@ def main(argv):
         work.add_argument("--embedding-limit", type=int, help="Maximum provider attempts per pass")
     reset = commands.add_parser("reset-provider", help="Resume paid requests after fixing a provider stop")
     reset.add_argument("--embedding-key-file", type=Path, required=True)
+    commands.add_parser("retry-unreadable", help="Re-enable bounded reads for quarantined index UIDs")
     commands.add_parser("observations", help="List copy IDs and label states")
     confirm = commands.add_parser("confirm", help="Record a verified manual move as a label correction")
     confirm.add_argument("--previous", type=int, required=True, help="Observation ID in the former folder")
@@ -86,6 +87,8 @@ def main(argv):
             from .embedding_recovery import reset_provider_stop
 
             reset_provider_stop(registry, args.owner, args.account, args.embedding_key_file)
+        elif args.command == "retry-unreadable":
+            retry_unreadable(registry, args.owner, args.account)
         elif args.command == "observations":
             for copy in indexed_examples(registry, args.owner, args.account):
                 print(json.dumps({"id": copy.observation_id, "folder": copy.folder, "uidvalidity": copy.uidvalidity,

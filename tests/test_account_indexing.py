@@ -157,7 +157,7 @@ def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
     assert run_pass(registry, account, mailbox)["status"] == "partial"
     assert folder not in {copy.folder for copy in indexed_examples(registry, "owner", account)}
     monkeypatch.setattr(mailbox, "fetch", original_fetch)
-    assert run_pass(registry, account, mailbox)["status"] == "complete"
+    assert run_pass(registry, account, mailbox)["indexed"] == 40
     newest = mailbox.append(folder, FakeMailboxMessage("New mail", "a@example.test", "", "Arrived while indexing"))
     reopened = AccountRegistry(registry.path)
     run_pass(reopened, account, mailbox)
@@ -797,3 +797,98 @@ def test_preview_coverage_uses_uidnext_from_final_verification(tmp_path, monkeyp
     assert {row["uid"] for row in healed["decisions"]} == {1, 2}
     assert healed["coverage"][0]["status"] == "indexed"
     assert mailbox.folders == snapshot
+
+
+def test_underreported_bodies_finish_across_restart_without_refetching_cached_prefix(tmp_path, monkeypatch):
+    from ish.account_registry import AccountRegistry
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    raw = {}
+    for number in range(3):
+        message = FakeMailboxMessage(f"Large {number}", "sender@example.test", "", "Synthetic", {imapclient.FLAGGED})
+        uid = mailbox.append("INBOX", message)
+        header = message.raw_parts()[HEADER_KEY]
+        raw[uid] = {HEADER_KEY: header, BODY_KEY: header + b"\r\n" + b"x" * (2_900_000 - len(header) - 2)}
+    fetch = mailbox.fetch
+    requests = []
+
+    def underestimate(uids, fields):
+        if mailbox.selected_folder != "INBOX":
+            return fetch(uids, fields)
+        if fields == ["RFC822.SIZE"]:
+            return {uid: {b"RFC822.SIZE": 1_350_000} for uid in uids}
+        assert set(fields) == {key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (BODY_KEY, HEADER_KEY)}
+        requests.append(list(uids))
+        return {uid: raw[uid] for uid in uids}
+
+    monkeypatch.setattr(mailbox, "fetch", underestimate)
+    assert run_pass(registry, account, mailbox)["status"] == "complete"
+    assert requests == [[3, 2, 1]]
+    assert {row.uid for row in indexed_examples(registry, "owner", account) if row.folder == "INBOX"} == {2, 3}
+    reopened = AccountRegistry(registry.path)
+    assert run_pass(reopened, account, mailbox)["status"] == "complete"
+    assert {row.uid for row in indexed_examples(reopened, "owner", account) if row.folder == "INBOX"} == {1, 2, 3}
+    run_pass(reopened, account, mailbox)
+    assert requests == [[3, 2, 1], [1]]
+    assert all(message.flags == {imapclient.FLAGGED} for message in mailbox.folders["INBOX"].values())
+
+
+def test_bad_uid_is_bounded_and_later_mail_is_indexed_after_restart(tmp_path, monkeypatch):
+    from ish.account_registry import AccountRegistry
+    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.embedding_recovery import training_profile_selection
+    from ish.index_cli import main
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, "openai/body-only-8192/text-embedding-3-small/v1")
+    sent = set()
+
+    def embed(profile, texts):
+        assert not sent.intersection(texts)
+        sent.update(texts)
+        return [[0.25] * profile.dimension for _ in texts]
+
+    def index(current):
+        service = EmbeddingService(embed=embed, allow_provider=True, limit=64)
+        return run_pass(current, account, mailbox, select_profile=training_profile_selection,
+                        ensure_embeddings=service.ensure_embeddings)
+
+    for number in range(3):
+        mailbox.append("INBOX", FakeMailboxMessage(f"Message {number}", "a@example.test", "", "Body", {imapclient.SEEN}))
+    fetch = mailbox.fetch
+    bad_requests = []
+
+    def partial(uids, fields):
+        parts = fetch(uids, fields)
+        if mailbox.selected_folder == "INBOX" and fields != ["RFC822.SIZE"] and 2 in uids:
+            bad_requests.append(2)
+            parts[2][BODY_KEY + b"<0>"] = parts[2].pop(BODY_KEY)
+        return parts
+
+    monkeypatch.setattr(mailbox, "fetch", partial)
+    first = index(registry)
+    assert first["status"] == "partial" and first["unreadable_pending"] == 1
+    assert {row.uid for row in indexed_examples(registry, "owner", account) if row.folder == "INBOX"} == {1, 3}
+    reopened = AccountRegistry(registry.path)
+    for _ in range(4):
+        assert index(reopened)["status"] == "partial"
+    exhausted = len(bad_requests)
+    assert exhausted <= 6
+    new = mailbox.append("INBOX", FakeMailboxMessage("Later", "a@example.test", "", "Arrived", {imapclient.SEEN}))
+    assert index(reopened)["unreadable_pending"] == 1
+    assert len(bad_requests) == exhausted
+    assert {row.uid for row in indexed_examples(reopened, "owner", account) if row.folder == "INBOX"} == {1, 3, new}
+    with reopened._connect(read_only=True) as db:
+        assert db.execute("SELECT completed_high FROM index_coverage WHERE folder='INBOX'").fetchone() == (None,)
+    assert all(message.flags == {imapclient.SEEN} for message in mailbox.folders["INBOX"].values())
+    monkeypatch.setattr(mailbox, "fetch", fetch)
+    assert main(["--registry", str(registry.path), "--owner", "owner", "--account", account,
+                 "retry-unreadable"]) == 0
+    assert index(reopened)["unreadable_pending"] == 0
+    assert {row.uid for row in indexed_examples(reopened, "owner", account) if row.folder == "INBOX"} == {1, 2, 3, new}
+    assert len(sent) == 13

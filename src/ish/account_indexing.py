@@ -23,6 +23,7 @@ FOLDERS_PER_PASS = 12
 UID_WINDOW = 2048
 FETCH_BATCH = 40
 FETCH_BYTES = 8 * 1024 * 1024
+UNREADABLE_ATTEMPTS = 3
 MESSAGE_BYTES = 4 * 1024 * 1024
 EMBEDDINGS_PER_PASS = 16
 POLL_EMBEDDINGS_PER_PASS = 64
@@ -40,7 +41,33 @@ def _select(imap, folder, deadline):
             uid_field(selected, b"UIDNEXT", "mailbox_read_failed") - 1)
 
 
-def _read_window(imap, first, last, known, deadline, *, ascending):
+def _peek(imap, uids, deadline, *, rejected):
+    """Split a tagged FETCH error without retrying a broken IMAP connection."""
+    time_remaining(deadline)
+    try:
+        return imap.fetch(uids, _FIELDS)
+    except IMAPClientError as exc:
+        # Abort, parser and state errors cannot isolate a UID on this connection.
+        if rejected is None or type(exc) is not IMAPClientError:
+            raise
+        if len(uids) == 1:
+            rejected.add(uids[0])
+            return {}
+        middle = len(uids) // 2
+        return (_peek(imap, uids[:middle], deadline, rejected=rejected)
+                | _peek(imap, uids[middle:], deadline, rejected=rejected))
+
+
+def _message_parts(parts, uid, size):
+    """Accept only complete, unoffset literals within the per-part limits."""
+    raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
+    if all(type(raw.get(key)) is bytes and len(raw[key]) <= MESSAGE_BYTES for key in (HEADER_KEY, BODY_KEY)):
+        if len(raw[BODY_KEY]) >= size:
+            return raw
+    return None
+
+
+def _read_window(imap, first, last, known, deadline, *, ascending, unreadable=None):
     """Fetch complete new messages from one bounded UID range."""
     if first > last:
         return first, last, [], {}, []
@@ -61,7 +88,10 @@ def _read_window(imap, first, last, known, deadline, *, ascending):
         for uid in candidates:
             size = sizes.get(uid, {}).get(b"RFC822.SIZE")
             if type(size) is not int or size < 0:
-                raise PreviewError("index_fetch_incomplete")
+                if unreadable is None:
+                    raise PreviewError("index_fetch_incomplete")
+                unreadable.add(uid)
+                continue
             if size > MESSAGE_BYTES:
                 oversized.append(uid)
                 continue
@@ -73,25 +103,40 @@ def _read_window(imap, first, last, known, deadline, *, ascending):
             expected += 2 * size
         if boundary is None and len(unobserved) > FETCH_BATCH:
             boundary = unobserved[FETCH_BATCH]
-    if candidates and boundary is not None:
+    if missing:
+        isolate = unreadable is not None
+        parts = _peek(imap, missing, deadline, rejected=unreadable)
+        actual = 0
+        for uid in missing:
+            size = sizes[uid][b"RFC822.SIZE"]
+            raw = _message_parts(parts, uid, size)
+            if raw is None and isolate and parts and len(missing) > 1 and uid not in unreadable:
+                raw = _message_parts(_peek(imap, [uid], deadline, rejected=unreadable), uid, size)
+            if raw is None:
+                if unreadable is None:
+                    raise PreviewError("index_fetch_incomplete")
+                unreadable.add(uid)
+                continue
+            part_bytes = len(raw[HEADER_KEY]) + len(raw[BODY_KEY])
+            if actual + part_bytes <= FETCH_BYTES:
+                try:
+                    messages[uid] = parse_message(raw)
+                except (ValueError, RecursionError):
+                    if unreadable is None:
+                        raise
+                    unreadable.add(uid)
+            elif actual <= FETCH_BYTES:
+                # The server underestimated its literals. Keep the validated prefix and
+                # leave the remainder for the next window, in the same scan direction.
+                boundary = uid
+            actual += part_bytes
+    if boundary is not None:
         if ascending:
             last = boundary - 1
         else:
             first = boundary + 1
         uids = [uid for uid in uids if first <= uid <= last]
-    if missing:
-        time_remaining(deadline)
-        parts = imap.fetch(missing, _FIELDS)
-        actual = 0
-        for uid in missing:
-            raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
-            if not all(type(raw.get(key)) is bytes and len(raw[key]) <= MESSAGE_BYTES
-                       for key in (HEADER_KEY, BODY_KEY)) or len(raw[BODY_KEY]) < sizes[uid][b"RFC822.SIZE"]:
-                raise PreviewError("index_fetch_incomplete")
-            actual += len(raw[HEADER_KEY]) + len(raw[BODY_KEY])
-            if actual > FETCH_BYTES:
-                raise PreviewError("index_fetch_incomplete")
-            messages[uid] = parse_message(raw)
+        oversized = [uid for uid in oversized if first <= uid <= last]
     return first, last, uids, messages, oversized
 
 
@@ -144,7 +189,8 @@ def _begin_folder(registry, scope, name, *, rotate):
 
 
 def _commit_window(registry, owner, account, revision, scope, name, validity, newest,
-                   history, first, last, uids, messages, oversized, *, reconcile, verified, verified_high=None):
+                   history, first, last, uids, messages, oversized, *, reconcile, verified, verified_high=None,
+                   unreadable=(), quarantined=()):
     """Persist observations and their exact covered range in one commit."""
     now = time.time()
     with registry._connect() as db:
@@ -173,6 +219,7 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
         )
         db.executemany("INSERT INTO index_gaps VALUES (?, ?, ?, ?)",
                        ((scope, name, validity, uid) for uid in oversized))
+        _record_unreadable(db, scope, name, validity, first, last, unreadable, quarantined)
         # Only a successfully read reconciliation window can contribute absence evidence.
         if reconcile:
             db.execute(
@@ -195,6 +242,22 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             _record_coverage(db, scope, name, validity, newest, verified_high, history, verified, now)
 
 
+def _record_unreadable(db, scope, folder, validity, first, last, unreadable, quarantined):
+    """Retain unresolved UID evidence until a verified window reads or excludes that UID."""
+    identity = scope, folder, validity
+    existing = {uid for (uid,) in db.execute(
+        """SELECT uid FROM index_unreadable
+           WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?""", (*identity, first, last),
+    )}
+    db.executemany("DELETE FROM index_unreadable WHERE scope=? AND folder=? AND validity=? AND uid=?",
+                   ((*identity, uid) for uid in existing.difference(unreadable, quarantined)))
+    db.executemany(
+        """INSERT INTO index_unreadable VALUES (?, ?, ?, ?, 1)
+           ON CONFLICT(scope, folder, validity, uid) DO UPDATE SET attempts=attempts+1""",
+        ((*identity, uid) for uid in unreadable),
+    )
+
+
 def _record_coverage(db, scope, folder, validity, observed, high_water, history, verified, now):
     """Update the verified high water and preserve the last completed sweep for this generation."""
     db.execute(
@@ -208,8 +271,9 @@ def _record_coverage(db, scope, folder, validity, observed, high_water, history,
     if not verified or history != 0 or observed != high_water:
         return
     gap = db.execute(
-        "SELECT 1 FROM index_gaps WHERE scope=? AND folder=? AND validity=? LIMIT 1",
-        (scope, folder, validity),
+        """SELECT 1 FROM index_gaps WHERE scope=? AND folder=? AND validity=?
+           UNION ALL SELECT 1 FROM index_unreadable WHERE scope=? AND folder=? AND validity=? LIMIT 1""",
+        (scope, folder, validity, scope, folder, validity),
     ).fetchone()
     if gap is None:
         db.execute(
@@ -249,15 +313,19 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
                 (scope, name, validity, low, high),
             )}
             moved = moved_messages(db, scope, name, validity, low, high)
-        try:
-            first, last, uids, messages, oversized = _read_window(
-                imap, low, high, known | moved.keys(), deadline, ascending=lane == "arrivals",
-            )
-        except PreviewError as exc:
-            if exc.code != "index_fetch_incomplete":
-                raise
-            errors.append(exc.code)
-            continue
+            quarantined = {uid for (uid,) in db.execute(
+                """SELECT uid FROM index_unreadable
+                   WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ? AND attempts>=?""",
+                (scope, name, validity, low, high, UNREADABLE_ATTEMPTS),
+            )}
+        quarantined.difference_update(known, moved)
+        unreadable = set()
+        first, last, uids, messages, oversized = _read_window(
+            imap, low, high, known | moved.keys() | quarantined, deadline,
+            ascending=lane == "arrivals", unreadable=unreadable,
+        )
+        unreadable.intersection_update(uids)
+        quarantined.intersection_update(uids)
         messages.update({uid: moved[uid] for uid in uids if uid not in known and uid in moved})
         verified_validity, verified_newest = _select(imap, folder, deadline)
         if verified_validity != validity:
@@ -273,8 +341,9 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
             history = first - 1
         _commit_window(registry, owner, account, revision, scope, name, validity,
                        observed, history, first, last, uids, messages, oversized,
-                       reconcile=reconcile, verified=reconcile and not errors and not oversized,
-                       verified_high=verified_high)
+                       reconcile=reconcile,
+                       verified=reconcile and not (errors or oversized or unreadable or quarantined),
+                       verified_high=verified_high, unreadable=unreadable, quarantined=quarantined)
         count += len(messages)
         if oversized:
             errors.append("index_message_too_large")
@@ -402,6 +471,18 @@ def recovery_adapter(*, key_file=None, limit=0, batch=False):
     return training_profile_selection, service.ensure_embeddings if batch else service.ensure_embedding
 
 
+def retry_unreadable(registry, owner, account):
+    """Re-enable bounded reads of quarantined messages after operator intervention."""
+    service = AccountConfigurationService(registry)
+    service.authorize(owner, account)
+    with service.operation_lock("index-pass", account), registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_library(db)
+        scope, _ = scoped_id(db, registry, owner, account)
+        db.execute("UPDATE index_unreadable SET attempts=0 WHERE scope=? AND attempts>=?",
+                   (scope, UNREADABLE_ATTEMPTS))
+
+
 def index_account(registry, owner, account, *, connection=account_connection,
                   select_profile=None, ensure_embedding=None, ensure_embeddings=None):
     """Index without opening embedding credentials or authorizing mailbox changes."""
@@ -451,9 +532,16 @@ def index_account(registry, owner, account, *, connection=account_connection,
                        ON f.scope=g.scope AND f.name=g.folder AND f.validity=g.validity
                        WHERE g.scope=? AND f.listed=1""", (scope,),
                 ).fetchone()
+                unreadable, = db.execute(
+                    """SELECT COUNT(*) FROM index_unreadable g JOIN index_folders f
+                       ON f.scope=g.scope AND f.name=g.folder AND f.validity=g.validity
+                       WHERE g.scope=? AND f.listed=1""", (scope,),
+                ).fetchone()
+            if unreadable:
+                errors.append("index_message_unreadable")
             return {"status": "partial" if errors or gaps else "complete", "indexed": indexed,
-                    "issues": sorted(set(errors)), "oversized_pending": gaps, "embeddings": embeddings,
-                    "backlog": backlog}
+                    "issues": sorted(set(errors)), "oversized_pending": gaps, "unreadable_pending": unreadable,
+                    "embeddings": embeddings, "backlog": backlog}
     except (ConfigurationError, PreviewError) as exc:
         return {"status": exc.code}
     except (OSError, IMAPClientError, sqlite3.Error, ValueError):

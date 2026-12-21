@@ -51,6 +51,11 @@ _SCHEMA = (
         PRIMARY KEY (scope, folder, validity, uid),
         FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
+    """CREATE TABLE IF NOT EXISTS index_unreadable (
+        scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL,
+        attempts INTEGER NOT NULL, PRIMARY KEY (scope, folder, validity, uid),
+        FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
+    ) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS index_coverage (
         scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
         high_water INTEGER NOT NULL, completed_high INTEGER, completed_at REAL,

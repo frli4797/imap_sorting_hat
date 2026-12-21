@@ -115,3 +115,48 @@ def test_index_body_batch_stops_at_byte_budget_without_skipping_uid():
     imap.fetch.side_effect = fetch
     first, last, uids, messages, oversized = _read_window(imap, 1, 4, {1}, monotonic() + 10, ascending=True)
     assert (first, last, uids, list(messages), oversized) == (1, 2, [1, 2], [2], [])
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_underreported_batch_trims_only_the_unprocessed_end(ascending):
+    """Complete literals that fit separately must still advance a bounded UID window."""
+    imap = Mock()
+    imap.search.return_value = [1, 2, 3]
+    body = HEADER + b"x" * (2_900_000 - len(HEADER))
+
+    def fetch(uids, fields):
+        if fields == ["RFC822.SIZE"]:
+            return {uid: {b"RFC822.SIZE": 1_350_000} for uid in uids}
+        assert fields == PEEK_FIELDS
+        return {uid: {BODY_KEY: body, HEADER_KEY: HEADER} for uid in uids}
+
+    imap.fetch.side_effect = fetch
+    first, last, uids, messages, oversized = _read_window(imap, 1, 3, set(), monotonic() + 10, ascending=ascending)
+    assert (first, last, uids) == ((1, 2, [1, 2]) if ascending else (2, 3, [3, 2]))
+    assert list(messages) == uids and not oversized
+
+
+def test_tagged_fetch_failure_splits_to_a_single_unreadable_uid():
+    from imapclient.exceptions import IMAPClientError
+
+    imap = Mock()
+    imap.search.return_value = [1, 2, 3]
+    attempts = []
+    body = HEADER + b"Synthetic text\r\n"
+
+    def fetch(uids, fields):
+        if fields == ["RFC822.SIZE"]:
+            return {uid: {b"RFC822.SIZE": len(body)} for uid in uids}
+        attempts.append(uids)
+        if 2 in uids:
+            raise IMAPClientError("FETCH not available")
+        return {uid: {BODY_KEY: body, HEADER_KEY: HEADER} for uid in uids}
+
+    imap.fetch.side_effect = fetch
+    unreadable = set()
+    first, last, uids, messages, oversized = _read_window(
+        imap, 1, 3, set(), monotonic() + 10, ascending=True, unreadable=unreadable,
+    )
+    assert (first, last, uids, list(messages), oversized) == (1, 3, [1, 2, 3], [1, 3], [])
+    assert unreadable == {2}
+    assert [2] in attempts

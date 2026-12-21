@@ -19,7 +19,6 @@ Before production use, complete these checks with offline fixtures.
 
 - Compare both sorters on the same held-out messages. Check results by folder.
 - Rehearse cutover and rollback with an upgraded copy of the registry.
-- Check [provider stop recovery](usage.md#authorize-embedding-requests) during the offline cutover rehearsal.
 
 ### After recovery
 

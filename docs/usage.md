@@ -114,6 +114,10 @@ The fast scan can find an arrival before it finds earlier arrivals.
 Without an active embedding profile, the index keeps content pending. Relabeling reuses existing content.
 The index records messages larger than 4 MiB as `oversized_pending`. Indexing continues around those messages.
 If the pass reports a read or identity error, check the account and rerun the pass.
+The index counts unresolved reads as `unreadable_pending`. It can index other messages while coverage remains partial.
+After three failed windows, the index suspends reads for the affected UID.
+After you correct the mailbox problem, replace `once` with `retry-unreadable`.
+Run `once` or `poll` to resume bounded reads.
 
 #### Authorize embedding requests
 
@@ -127,7 +131,9 @@ The input limit applies to each pass. With `poll`, consecutive passes can submit
 
 The registry encryption key and provider key must differ.
 The index reuses verified vectors before it sends distinct inputs. It gives arrivals first priority, then corrections and history.
-It can send a batch as soon as inputs are available. It uses UTF-8 bytes as a conservative token bound.
+It can send a batch as soon as inputs are available.
+It uses spare batch space for corrections and history.
+For long inputs, it counts tokens locally with the packaged tokenizer.
 Indexing and cached sorting continue during a provider wait.
 
 | Result | Operator action |
