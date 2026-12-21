@@ -45,14 +45,16 @@ python -m pytest -q tests
 | Automatic schedules, scan progress and move permissions | `test_automatic_sorting.py` |
 | Published model loading and nine-destination scoring | `test_automatic_account_model.py` |
 | Compose mounts and [staging refresh](docker.md#automated-staging-refresh) | `test_docker_compose.py`, `test_staging_refresh.py` |
-| Preview, approval and retry safety | `test_sorting_preview.py`, `test_move_approval.py` |
+| Preview, approval and retry safety | `test_shared_account_prediction.py`, `test_sorting_preview.py`, `test_move_approval.py` |
 
 ## Browser regressions
 
-The seven browser tests use temporary registries and local HTTP. They check these tasks.
+The Chromium tests use temporary registries and local HTTP. They check these tasks.
 
 - Select an account.
 - Review email details and switch accounts while a preview runs.
+- Page through pending indexed results at phone, tablet and desktop widths.
+- Review and confirm 40 proposals from one page with 40 or 50 eligible messages.
 - Expand excerpts, confirm selected moves, cancel and recover approvals.
 - Filter and review selections at desktop, tablet and phone widths.
 - Edit, test and discover IMAP settings.

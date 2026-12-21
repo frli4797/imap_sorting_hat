@@ -24,6 +24,7 @@ Before production use, complete these checks with offline fixtures.
 
 1. **Manage folders and training.** Let users select folders, refresh the index
    and retrain from the web interface. Show current and historical example counts by folder.
+   Show excluded labels, fitting and evaluation inputs, and corrections awaiting training.
 2. **Review historical labels.** Let users [review groups and undo label changes](architecture-decisions.md#change-historical-labels-without-moving-mail)
    even when the messages have left IMAP.
 3. **File older mail.** Simulate sorting read or previously filed messages.

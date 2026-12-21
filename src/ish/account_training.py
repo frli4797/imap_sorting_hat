@@ -11,6 +11,7 @@ from uuid import uuid4
 import joblib
 import numpy as np
 
+from .account_registry import ensure_archive_input_index
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
 from .index_library import preserve_legacy_discovery
@@ -133,6 +134,7 @@ class AccountTraining:
     def _run(self, force, interval):
         """Fit outside a write transaction and reject changed training inputs."""
         with self.registry._connect() as db:
+            ensure_archive_input_index(db)
             version, scope, index, settings = self._read(db)
             saved = None if force else self._compatible_report(db, scope)
             if saved:

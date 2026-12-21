@@ -20,7 +20,6 @@ from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, MAX_DESTINATIONS, PreviewError
 from .preview_review import review_fields
 from .model_training import fit_classifier, split_training_data
-from .move_store import MoveStore
 from .settings import resolve_classification_thresholds
 from .embedding_compatibility import PREVIEW_BODY_BYTES, PREVIEW_HEADER_BYTES, PREVIEW_INPUT, embedding_text
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
@@ -230,13 +229,11 @@ def _preview(imap, config: dict, deadline: float, *, include_review=False) -> di
     }
 
 
-def preview_account(registry, owner: str, account: str, *, include_review=False) -> dict:
-    """Preview an authorized account at its verified effective revision."""
-    deadline = monotonic() + DEADLINE_SECONDS
-    config, revision = sorting_account_config(registry, owner, account)
-    MoveStore(registry).learn_mailbox_binding(config)
-    result = simulate_sorting(config, deadline, include_review=include_review)
-    return {**result, "_configuration_revision": revision}
+def preview_account(registry, owner: str, account: str, *, include_review=False, after=(0, 0, 0)) -> dict:
+    """Read an indexed account page at the verified effective revision."""
+    from .indexed_preview import preview_account as indexed_preview
+
+    return indexed_preview(registry, owner, account, include_review=include_review, after=after)
 
 
 def sorting_account_config(registry, owner, account, *, require_imported=False):
@@ -262,8 +259,9 @@ def main() -> None:
     """Provide one bounded preview result to the API process on stdout."""
     logging.disable(logging.CRITICAL)
     try:
-        registry_path, owner, account, include_review = json.load(sys.stdin)
-        result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review)
+        registry_path, owner, account, include_review, *cursor = json.load(sys.stdin)
+        result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review,
+                                 after=cursor[0] if cursor else (0, 0, 0))
         envelope = {"result": result}
     except PreviewError as exc:
         envelope = {"error": exc.code}

@@ -202,8 +202,8 @@ class MoveStore:
                 (preview_id, account, owner, binding, expiry, revision),
             )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-            if automatic:
-                metadata = {"generations": generations, "publication": publication}
+            if automatic or publication is not None:
+                metadata = {"generations": generations, "publication": publication, "automatic": automatic}
                 db.execute("INSERT INTO automatic_previews VALUES (?, ?)", (preview_id, json.dumps(metadata)))
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
@@ -213,7 +213,8 @@ class MoveStore:
         row = db.execute(
             """SELECT p.binding, p.expires_at FROM sorting_previews p
                LEFT JOIN automatic_previews a ON a.preview_id = p.id
-               WHERE p.id = ? AND p.account_id = ? AND p.owner_id = ? AND (a.preview_id IS NOT NULL) = ?""",
+               WHERE p.id = ? AND p.account_id = ? AND p.owner_id = ? AND
+                 COALESCE(json_extract(a.training_generations, '$.automatic'), a.preview_id IS NOT NULL) = ?""",
             (preview_id, account, owner, automatic),
         ).fetchone()
         if row is None:

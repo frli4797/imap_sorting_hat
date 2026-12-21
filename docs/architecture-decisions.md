@@ -2,7 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-20.
+First recorded 2026-12-14. Updated 2026-12-21.
 
 The account API supports preview and manual approvals. Registry-backed automatic
 sorting is available for imported accounts. The standalone daemon still supports YAML.
@@ -52,8 +52,8 @@ Use one versioned profile for recovered training and new messages. The profile
 identifies the provider, endpoint, model, input format and dimension. A body-only
 profile uses exactly the first 8,192 characters of the decoded body.
 Structured standalone input includes headers and uses the same character limit.
-Preview uses partial IMAP fetches and a 6,000-character limit.
-Automatic sorting reads full message parts and uses the published model's active profile.
+Preview and automatic sorting read verified inputs and vectors from the account index.
+Both use the active profile and the latest compatible published account model.
 
 Record approval for each archived vector against its owner, account, mailbox and
 snapshot. Keep approval and generated vectors separate from the import receipt.
@@ -89,6 +89,34 @@ A prediction alone cannot confirm a label.
 **Retention is open.** Options include 30,000 or more messages per account or
 about one year of mail. A year of mail can contain fewer than 16,000 messages.
 Decide how to protect the minimum before applying an age limit.
+
+### Reuse stored messages and embeddings
+
+**Decision for all account workflows**
+
+Check the account library before downloading message content or requesting an embedding.
+Repeated downloads increase latency. Repeated embedding requests also send mail outside the system and can incur charges.
+
+1. Match the owner, account, mailbox, folder, UIDVALIDITY and UID to a verified observation.
+2. Reuse stored headers and message text. Fetch only missing data if needed.
+3. Check for a verified embedding of the exact input under the active profile.
+4. Reuse that embedding across folders, label changes, training runs and predictions within the same account and mailbox.
+5. If the vector is missing, let the authorized indexer generate it from stored content.
+
+An approved archive record can supply a vector to another message with the same provider input.
+The lookup checks exact input text and archive evidence under the selected account profile.
+Matching vector values can use different encodings. Conflicting values block predictions and provider requests for that input.
+Keep the messages and their labels distinct.
+
+Coordinate concurrent requests so only one worker fetches missing content or submits the same input.
+An uncertain provider result still requires operator review before retry.
+
+A move can assign a new UID. Use a confirmed MOVE receipt to link the new observation to stored content.
+An old UID or a Message-ID alone cannot prove identity. If identity is uncertain, verify the message before reuse.
+Keep live checks for folder identity, message presence and flags before a move.
+
+**Current behavior.** The indexer fills content and vector gaps. Preview and automatic sorting read the index.
+Unknown copies need a complete read to establish their identity.
 
 ### Separate training from sorting
 
@@ -197,12 +225,29 @@ the same package layout. Flask uses `web/` in a source checkout and
 its files under `/assets`. The same Compose commands start the API and worker.
 See [offline validation](development.md#check-the-picker-assets).
 
+## Share account data between Preview and automatic sorting
+
+Preview and automatic sorting share the mailbox index and the published account model.
+Both paths use verified vectors for the active profile and exact input.
+For the same eligible message and account state, both return the same destination, confidence and decision reason.
+
+Preview pages through indexed messages and recorded fetch gaps.
+It shows the publication, skipped items and reasons.
+It reports coverage from the index and checks live metadata before it proposes moves.
+A scan is complete when arrivals and history cover the verified high water for the same UID generation.
+A fast-tail observation or an advancing UIDNEXT can leave gaps even when the most recent message is visible.
+Leave missing vectors to the authorized indexer.
+
+Training management and historical label review remain separate work.
+Those views will show eligible and excluded examples and distinguish current mail from retained examples.
+They will identify fitting and evaluation inputs and show corrections awaiting training.
+
 ## Separate prediction from permission to move
 
-Preview uses read-only IMAP and trains in memory. [Sample limits](api.md#preview-limits) restrict the work per folder. Scores can differ from a full standalone run. The API stores proposals for a limited time so users can review them. [#30](https://github.com/frli4797/imap_sorting_hat/pull/30) · [#36](https://github.com/frli4797/imap_sorting_hat/pull/36)
-
-Approval covers only the selected proposals. The worker checks ownership, settings,
-dry-run restrictions and mailbox state again.
+Preview uses read-only IMAP for metadata and stores expiring proposals.
+Approval covers only the selected proposals.
+The worker checks ownership, settings, dry-run restrictions and the current publication.
+It also checks mailbox generations, presence and flags before it sends a move.
 
 A move can succeed even if the reply never arrives. The worker records a durable claim
 before native UID MOVE to prevent a second attempt. A matching COPYUID identifies the

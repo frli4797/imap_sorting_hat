@@ -1,4 +1,4 @@
-"""Verify automatic scoring's read boundary with synthetic IMAP responses."""
+"""Verify the shared index input boundary with synthetic IMAP responses."""
 
 from time import monotonic
 from unittest.mock import Mock
@@ -7,12 +7,18 @@ import pytest
 from imapclient.exceptions import ProtocolError
 from imapclient.response_parser import parse_fetch_response
 
-from ish.account_indexing import MESSAGE_BYTES
-from ish.automatic_prediction import _full_messages
+from ish.account_indexing import MESSAGE_BYTES, _read_window
+from ish.preview_runner import PreviewError
 from ish.imap import BODY_KEY, HEADER_KEY
 
 PEEK_FIELDS = [b"BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC BCC)]", b"BODY.PEEK[]"]
 HEADER = b"Subject: Synthetic\r\n\r\n"
+
+
+def _read(imap):
+    """Run a single missing UID through the production index fetch."""
+    imap.search.return_value = [42]
+    return _read_window(imap, 42, 42, set(), monotonic() + 10, ascending=True)
 
 
 @pytest.mark.parametrize(("reported", "returned"), [
@@ -28,7 +34,7 @@ def test_complete_wire_literal_with_underestimated_size(reported, returned):
     ])
     imap = Mock()
     imap.fetch.side_effect = [{42: {b"RFC822.SIZE": reported}}, parts]
-    assert _full_messages(imap, [42], monotonic() + 10)[42].subject == "Synthetic"
+    assert _read(imap)[3][42].subject == "Synthetic"
     imap.fetch.assert_called_with([42], PEEK_FIELDS)
 
 
@@ -37,7 +43,11 @@ def test_invalid_or_oversized_metadata_prevents_peek(reported):
     """Skip the body request when advertised metadata fails the preflight."""
     imap = Mock()
     imap.fetch.return_value = {42: {b"RFC822.SIZE": reported}}
-    assert _full_messages(imap, [42], monotonic() + 10) == {}
+    if reported == MESSAGE_BYTES + 1:
+        assert _read(imap)[4] == [42]
+    else:
+        with pytest.raises(PreviewError, match="index_fetch_incomplete"):
+            _read(imap)
     imap.fetch.assert_called_once_with([42], ["RFC822.SIZE"])
 
 
@@ -83,6 +93,7 @@ def test_incomplete_or_invalid_peek_does_not_produce_input(problem):
     imap.fetch.side_effect = fetch
     if problem == "malformed_literal":
         with pytest.raises(ProtocolError, match="Expecting literal of size"):
-            _full_messages(imap, [42], monotonic() + 10)
+            _read(imap)
     else:
-        assert _full_messages(imap, [42], monotonic() + 10) == {}
+        with pytest.raises(PreviewError, match="index_fetch_incomplete"):
+            _read(imap)

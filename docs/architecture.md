@@ -15,7 +15,7 @@ ish / python -m ish.app
 Web picker / ish accounts client commands
   └─ Account HTTP API ── registry.sqlite, operator key, YAML fallback
        ├─ IMAP probe ── login and folder discovery
-       ├─ Preview worker ── read-only IMAP and OpenAI
+       ├─ Preview worker ── account index, published model and read-only IMAP metadata
        └─ Approval worker ── verified UID MOVE
 
 ish worker --account ACCOUNT_ID
@@ -31,7 +31,7 @@ ish train --owner OWNER_ID --account ACCOUNT_ID once
 
 ish automatic
   └─ Registry-backed schedules ── scan progress and durable move claims
-       ├─ Prediction ── published model, full read-only IMAP fetches and verified vectors
+       ├─ Prediction ── published model, account index and verified vectors
        └─ Shared dispatch ── verified UID MOVE
 ```
 
@@ -59,7 +59,7 @@ Stop the standalone daemon before you allow registry-backed moves for its mailbo
 | [ClassificationService](../src/ish/classification_service.py) | Scans unread mail and groups eligible moves by destination. Interactive mode includes read messages. |
 | [Metrics](../src/ish/metrics.py) | Records training, classification and cache statistics. |
 
-The sorter and preview share [model training](../src/ish/model_training.py) and
+The standalone sorter and sample simulation share [model training](../src/ish/model_training.py) and
 [decision rules](../src/ish/sorting_decision.py). Training uses a balanced random
 forest. When sample counts permit, it reserves a stratified test set and calibrates the
 model.
@@ -115,13 +115,8 @@ They cannot authorize a move.
 The library keeps original vector bytes, source profiles and available timestamps.
 A profile names the model and input format. The operator must verify the historical provider.
 The library keeps vectors with unknown provenance for later review.
-| Behavior | Standalone daemon | Interactive preview |
-| --- | --- | --- |
-| Training inputs | [Selects](../src/ish/training_manager.py) up to the first 1,600 UIDs that IMAP returns per destination. | [Selects](../src/ish/sorting_preview.py) up to eight messages per destination and 64 messages in total. |
-| Saved data | Keeps message content and embeddings in SQLite across runs. | Fits a temporary model for each preview that scores unread mail. |
-
-A preview with nine destinations can select seven messages per folder.
-Registry automatic sorting uses the separately published model described below.
+The standalone daemon keeps its own message cache and model.
+Registry Preview and automatic sorting read the same independently published account model.
 
 ## Independent account training
 
@@ -160,12 +155,10 @@ prevents simultaneous edits and approvals.
 use a supplied password. These checks, previews and approvals share the
 [IMAP host policy and TLS checks](../src/ish/account_mailbox.py).
 
-[Preview](../src/ish/sorting_preview.py) runs in a
-[separate process with a time limit](../src/ish/preview_runner.py). It lists folders,
-checks UIDVALIDITY and uses read-only selection with `BODY.PEEK`. It trains in memory.
-[Sample limits](api.md#preview-limits) can affect scores.
-
-The API stores expiring proposals. It leaves local caches and models intact.
+[Preview](../src/ish/indexed_preview.py) runs in a
+[separate process with a time limit](../src/ish/preview_runner.py).
+It reads one page of scoped observations and checks live IMAP metadata when it can propose moves.
+The API stores expiring proposals and their model publication.
 
 ## Registry import and account worker
 
@@ -174,8 +167,7 @@ A schema upgrade preserves ownership and move history. The
 embedding settings and encrypted credentials with managed IMAP settings. It advances the
 account revision. A protected receipt detects changes to the import file on retry.
 
-The [account worker](../src/ish/account_worker.py) shares folder selection, training and
-ranking with preview. It reads one imported account and checks its revision again before
+The [account worker](../src/ish/account_worker.py) runs a bounded sample simulation. It reads one imported account and checks its revision again before
 reporting results. UID mappings, embeddings and the model stay in memory.
 
 The API publishes proposals for approval. The worker sends simulation results directly
@@ -188,6 +180,7 @@ It uses the account cadence and locks out concurrent index passes.
 It opens selected folders read-only and fetches full message parts with `BODY.PEEK`.
 The separate arrivals and history budgets allow indexing with an empty inbox.
 The history cursor returns to the newest UID after each complete sweep.
+The index stores the completion time and high water for successful sweeps.
 
 Each accepted window confirms UIDVALIDITY after the fetch.
 The registry checks the owner, mailbox binding and configuration revision inside the write transaction.
@@ -198,7 +191,9 @@ The [index library](../src/ish/index_library.py) keeps observation IDs separate 
 An observation scopes a UID to its folder and UIDVALIDITY. Copies can share one content record.
 A missing UID contributes absence evidence only after a complete reconciliation window.
 Folder removal and UIDVALIDITY resets do not erase examples.
-Use exact move receipts to identify ISH assignments. Preserve ambiguous copies for review.
+Use exact move receipts to link the destination observation to stored content.
+Unknown copies require a complete download before they can reuse a vector.
+Preserve ambiguous copies for review.
 An operator can confirm a manual move after two recorded absence checks.
 Confirmation checks the exact former and replacement UIDs in a fresh read-only IMAP session.
 The registry rechecks the account revision and both observations before recording the correction.
@@ -209,8 +204,7 @@ Legacy observations omit UIDVALIDITY, so a matching UID or hash cannot establish
 An explicit profile and the embedding service control vector reuse.
 Pending work remains in the registry when the profile or service is unavailable.
 Completions apply to one profile activation. Revocation or reactivation makes old completions ineligible.
-Independent training and automatic prediction use verified vectors for the active profile.
-The interactive preview uses its own bounded inputs.
+Independent training, Preview and automatic prediction use verified vectors for the active profile.
 
 ## Registry automatic sorting
 
@@ -236,7 +230,8 @@ The sorter treats ASCII case variants of `INBOX` as one label.
 IMAP commands use the server's current spelling.
 The sorter skips the pass if the artifact fails these checks.
 
-The sorter reads complete source messages with read-only PEEK commands and a size limit.
+The sorter reads source content from verified index observations.
+It searches live unread UIDs and checks each source generation.
 It uses only verified vectors for the exact decoded input and active training profile.
 The indexer can fill gaps when an operator permits provider use.
 The sorter skips a message if its full input or vector is unavailable.

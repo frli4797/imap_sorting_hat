@@ -9,7 +9,6 @@ import pytest
 from fake_imap import FakeMailboxMessage
 from ish.account_configuration import AccountConfigurationService
 from ish.account_training import AccountTraining
-from ish.automatic_model import AutomaticModel
 from ish.automatic_sorting import run_account
 from ish.embedding_compatibility import PROFILES
 from ish.embedding_recovery import _input
@@ -17,7 +16,7 @@ from ish.imap import parse_message
 from test_account_training import corpus, vector
 from test_embedding_recovery import PROFILE
 from test_training_library import DESTINATIONS
-from test_account_indexing import synthetic_mailbox
+from test_account_indexing import run_pass, synthetic_mailbox
 
 
 def enable(registry, account):
@@ -54,6 +53,13 @@ def test_restarted_sorter_uses_large_published_forest(tmp_path, monkeypatch, cap
             raw = vector(label, label).tobytes()
             db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
                        (scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
+    # The fixture's training corpus is preindexed. Keep its IMAP high waters aligned.
+    with registry._connect() as db:
+        for folder, newest in db.execute("SELECT name, newest FROM index_folders").fetchall():
+            mailbox.next_uids[folder] = newest + 1
+    run_pass(registry, account, mailbox)
+    run_pass(registry, account, mailbox)
+    mailbox.commands.clear()
     original_search = mailbox.search
     mailbox.search = lambda criteria: original_search(criteria[:2])
     before = deepcopy(mailbox.folders)
@@ -66,19 +72,27 @@ def test_restarted_sorter_uses_large_published_forest(tmp_path, monkeypatch, cap
     monkeypatch.setattr("ish.sorting_preview.fit_classifier", unexpected)
     monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
     monkeypatch.setattr("sklearn.ensemble.RandomForestClassifier.fit", unexpected)
-    predict = AutomaticModel.predict
-    predicted = []
+    from ish import automatic_prediction
 
-    def observe(model, vectors):
-        scores = predict(model, vectors)
-        predicted.extend(model.classifier.classes_[scores.argmax(axis=1)])
-        return scores
+    predict = automatic_prediction.predict_sorting
+    automatic_decisions = []
 
-    monkeypatch.setattr(AutomaticModel, "predict", observe)
+    def observe(*args, **kwargs):
+        result = predict(*args, **kwargs)
+        automatic_decisions.extend(result["decisions"])
+        return result
+
+    monkeypatch.setattr(automatic_prediction, "predict_sorting", observe)
     result = run_account(type(registry)(registry.path), "owner", account, now=100)
     assert result["status"] == "dry_run"
     assert result["proposed"] == result["examined"] == 9, result
-    assert predicted == list(reversed(DESTINATIONS))
+    assert [row["destination"] for row in automatic_decisions] == list(reversed(DESTINATIONS))
+    from ish.sorting_preview import preview_account
+
+    page = preview_account(type(registry)(registry.path), "owner", account)
+    proposals = [row for row in page["decisions"] if row["source_folder"] == "INBOX"]
+    assert proposals == automatic_decisions
+    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     assert mailbox.folders == before
     with registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone() == (0,)

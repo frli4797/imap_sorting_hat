@@ -14,6 +14,7 @@ from .account_configuration import (
     IMPORT_RECEIPT_IDENTITY, AccountConfigurationService, ConfigurationError, CredentialProvider,
     _read_embedding_key, embedding_identity,
 )
+from .account_registry import ensure_archive_input_index
 from .db import LEGACY_EMBEDDING_PROFILE
 from .embedding_compatibility import LEGACY_INPUT, PROFILES, STRUCTURED_INPUT
 from .message import Message
@@ -113,29 +114,57 @@ def _generated(db, scope, profile, digest):
     return None
 
 
-def _approved(db, library, profile, key, input_digest):
-    """Resolve attested bytes from the immutable archive and recheck their fingerprint."""
-    row = db.execute(
-        """SELECT e.data, a.digest, a.source_profile FROM archive_embedding_attestations a
-           JOIN training_embeddings e ON e.library_id=a.library_id AND e.msg_hash=a.msg_hash
+class ConflictingVectors(TrainingConflict):
+    """Indicate that one exact input has different verified vector values."""
+
+
+def _approved(db, library, profile, text, input_digest):
+    """Verify each attested origin and compare its actual input to the requested text."""
+    rows = db.execute(
+        """SELECT a.msg_hash, a.source_profile, a.digest, e.data,
+                  c.from_addr, c.to_addr, c.subject, c.body
+           FROM archive_embedding_attestations a
+           LEFT JOIN training_embeddings e ON e.library_id=a.library_id AND e.msg_hash=a.msg_hash
              AND e.profile=a.source_profile
-           WHERE a.library_id=? AND a.profile=? AND a.msg_hash=? AND a.input_digest=?""",
-        (library, profile.id, key, input_digest),
-    ).fetchone()
-    if row and _digest(row[0]) == row[1] and _source_matches(row[2], profile):
-        return _decode(row[0], profile.dimension)
-    return None
+           LEFT JOIN training_content c ON c.library_id=a.library_id AND c.msg_hash=a.msg_hash
+           WHERE a.library_id=? AND a.profile=? AND a.input_digest=?
+           ORDER BY a.msg_hash, a.source_profile""",
+        (library, profile.id, input_digest),
+    )
+    selected = None
+    for key, source, expected, raw, *content in rows:
+        message = Message(None, *content)
+        if (type(raw) is not bytes or not _source_matches(source, profile) or _digest(raw) != expected
+                or message.hash() != key or not _has_input(message, profile)
+                or profile.text(message) != text):
+            raise TrainingConflict("An attested embedding failed integrity or exact input checks.")
+        decoded = _decode(raw, profile.dimension)
+        if decoded is None:
+            raise TrainingConflict("An attested embedding could not be decoded.")
+        selected = _agree(selected, decoded)
+    return selected
+
+
+def _agree(previous, candidate):
+    """Combine exact vector values, accepting equivalent encodings and signed zeros."""
+    if previous is None:
+        return candidate
+    if candidate is None or previous == candidate:
+        return previous
+    if np.array_equal(np.frombuffer(previous, dtype="<f8"), np.frombuffer(candidate, dtype="<f8")):
+        return min(previous, candidate)
+    raise ConflictingVectors("Verified embeddings disagree for the same provider input.")
 
 
 def _candidate(db, scope, library, profile, key, message):
-    """Resolve generated or individually attested training data in one profile."""
+    """Resolve all verified vectors for one exact input within the selected scope."""
     if message.hash() != key:
         raise TrainingConflict("Retained message content failed integrity checks.")
     if not _has_input(message, profile):
         return None
-    _, digest = _input(message, profile)
-    archived = _approved(db, library, profile, key, digest) if library else None
-    return archived or _generated(db, scope, profile, digest)
+    text, digest = _input(message, profile)
+    archived = _approved(db, library, profile, text, digest) if library else None
+    return _agree(archived, _generated(db, scope, profile, digest))
 
 
 def _has_input(message, profile):
@@ -147,6 +176,7 @@ def _install(db):
     """Create the additive compatibility tables without committing the caller's transaction."""
     for statement in _SCHEMA:
         db.execute(statement)
+    ensure_archive_input_index(db)
 
 
 def _scope(db, owner, account, binding, *, create=False):
@@ -241,7 +271,7 @@ class EmbeddingRecovery:
     def assess(self):
         """Count retained examples and estimate distinct eligible provider inputs offline."""
         counts = dict(retained=0, decodable=0, verified_compatible=0, unknown=0,
-                      incompatible_or_damaged=0, missing=0, active=0, unavailable_input=0)
+                      incompatible_or_damaged=0, missing=0, active=0, unavailable_input=0, vector_conflict=0)
         pending = set()
         with self._transaction() as (db, library, binding, scope):
             active = scope and scope.profile == self.profile.id and scope.archive_enabled
@@ -257,7 +287,11 @@ class EmbeddingRecovery:
                 ).fetchall()
                 decodable = [source for source, raw in archive if _decode(raw, self.profile.dimension) is not None]
                 counts["decodable"] += bool(decodable)
-                compatible = scope and _candidate(db, scope.id, library, self.profile, key, message) is not None
+                try:
+                    compatible = scope and _candidate(db, scope.id, library, self.profile, key, message) is not None
+                except ConflictingVectors:
+                    counts["vector_conflict"] += 1
+                    continue
                 if compatible:
                     counts["verified_compatible"] += 1
                     counts["active"] += bool(active and eligible)
@@ -332,10 +366,13 @@ class EmbeddingRecovery:
         """Validate staged and attested records before selecting a single profile."""
         with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
                 self._transaction(write=True) as (db, library, _, scope):
-            count = sum(
-                _candidate(db, scope.id, library, self.profile, key, message) is not None
-                for key, message, eligible in self._messages(db, library) if eligible
-            )
+            count = 0
+            for key, message, eligible in self._messages(db, library):
+                if eligible:
+                    try:
+                        count += _candidate(db, scope.id, library, self.profile, key, message) is not None
+                    except ConflictingVectors:
+                        continue
             if not count:
                 raise TrainingConflict("There are no verified, eligible vectors for this profile.")
             _select(db, scope.id, self.profile.id, archive=True)
@@ -366,7 +403,7 @@ class EmbeddingRecovery:
 
     def _check_batch(self, db, library, pending):
         """Recheck the label, content key and exact input before storing results."""
-        for digest, (key, _) in pending.items():
+        for digest, (key, text) in pending.items():
             row = db.execute(
                 """SELECT c.from_addr, c.to_addr, c.subject, c.body FROM training_content c
                    JOIN training_labels l USING (library_id, msg_hash)
@@ -375,7 +412,7 @@ class EmbeddingRecovery:
             ).fetchone()
             message = Message(None, *row) if row else None
             if (message is None or message.hash() != key or not _has_input(message, self.profile)
-                    or _input(message, self.profile)[1] != digest):
+                    or _input(message, self.profile) != (text, digest)):
                 raise TrainingConflict("The claimed training inputs changed during provider work.")
 
     def reembed(self, embed=None, *, limit, batch_size, prepare=None):
@@ -607,7 +644,7 @@ class EmbeddingService:
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = self._resolve(db, owner, account, binding, key, message, profile.id)
-            if current != (scope, library) or _input(message, profile)[1] != digest:
+            if current != (scope, library) or _input(message, profile) != (text, digest):
                 return "pending"
             _finish(db, scope.id, profile, (digest,), token, matrix, "index")
         return "created"

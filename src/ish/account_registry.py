@@ -40,6 +40,13 @@ def _digest(token: str) -> bytes | None:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
+def ensure_archive_input_index(db):
+    """Index attestations by scope and exact provider input on existing registries."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive_embedding_attestations'").fetchone():
+        db.execute("""CREATE INDEX IF NOT EXISTS archive_attestations_by_input
+                      ON archive_embedding_attestations (library_id, profile, input_digest)""")
+
+
 class AccountRegistry:
     """Resolve account IDs within an owner and manage opaque browser sessions."""
 
@@ -139,6 +146,7 @@ class AccountRegistry:
         if db.execute("PRAGMA user_version").fetchone()[0] == 6:
             migrate_automatic_bindings(db)
             db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
+        ensure_archive_input_index(db)
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:
         """Check the legacy YAML account fields without loading sorter settings."""

@@ -82,6 +82,17 @@ def message(subject, flags=()):
                               "private mail body", set(flags))
 
 
+def sampled_preview(registry, owner, account, **kwargs):
+    """Supply legacy simulation decisions to exercise existing approval and UI tests."""
+    from ish import sorting_preview
+    from ish.move_store import MoveStore
+
+    config, revision = sorting_preview.sorting_account_config(registry, owner, account)
+    MoveStore(registry).learn_mailbox_binding(config)
+    result = sorting_preview.simulate_sorting(config, time.monotonic() + 20, **kwargs)
+    return result | {"_configuration_revision": revision}
+
+
 @pytest.fixture
 def preview_fixture(tmp_path, monkeypatch):
     from ish import sorting_preview
@@ -138,7 +149,7 @@ def preview_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(sorting_preview, "OpenAI", Mock(return_value=SimpleNamespace(
         embeddings=SimpleNamespace(create=embeddings), close=Mock(),
     )))
-    run = Mock(wraps=sorting_preview.preview_account)
+    run = Mock(wraps=sampled_preview)
     app = create_app(registry.path, secure_cookie=False, preview_runner=run)
     return SimpleNamespace(app=app, registry=registry, accounts=entries, tokens=tokens, mailboxes=mailboxes,
                            clients=clients, runner=run, root=root, embeddings=embeddings,
@@ -522,7 +533,7 @@ def test_preview_worker_error_is_sanitized(monkeypatch, tmp_path):
 
     source = str(Path(__file__).resolve().parents[1] / "src")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH")))))
-    with pytest.raises(preview_runner.PreviewError, match="configuration_invalid"):
+    with pytest.raises(preview_runner.PreviewError, match="import_required"):
         from ish.account_registry import AccountRegistry
         registry = AccountRegistry(tmp_path / "accounts.sqlite")
         path = tmp_path / "nonexistent-settings-secret.yaml"
@@ -619,7 +630,6 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
     release = Event()
     completed = Event()
     from ish.preview_runner import ERRORS, MAX_DESTINATIONS
-    from ish.sorting_preview import preview_account
 
     def slow_preview(registry, owner, account, **kwargs):
         if account == first.id:
@@ -627,10 +637,10 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             if not release.wait(timeout=15):
                 raise TimeoutError("test did not release first preview")
             try:
-                return preview_account(registry, owner, account, **kwargs)
+                return sampled_preview(registry, owner, account, **kwargs)
             finally:
                 completed.set()
-        return preview_account(registry, owner, account, **kwargs)
+        return sampled_preview(registry, owner, account, **kwargs)
 
     fixture.runner.side_effect = slow_preview
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
@@ -647,7 +657,7 @@ def test_picker_previews_selected_account_and_discards_late_response(preview_fix
             preview = page.locator("#preview-button")
             status = page.locator("#preview-status")
             picker.select_option(first.id)
-            expect(page.get_by_text("Preview may send message text", exact=False)).to_be_visible()
+            expect(page.get_by_text("Preview shows indexed mail", exact=False)).to_be_visible()
             preview.click()
             assert waiting.wait(timeout=5)
             expect(status).to_have_text("Running read-only preview…")

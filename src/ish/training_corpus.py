@@ -8,7 +8,7 @@ import numpy as np
 
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES
-from .embedding_recovery import _approved, _generated, _has_input, _input, _library, _scope
+from .embedding_recovery import ConflictingVectors, _candidate, _has_input, _input, _library, _scope
 from .index_library import discovery_keys, examples_in_scope, scoped_id
 from .message import Message
 from .training_library import TrainingConflict
@@ -77,18 +77,8 @@ def _label_exclusion(example, corrected, destinations):
     return None
 
 
-def _vector(db, selection, profile, library, example, digest):
-    """Read a verified vector or distinguish missing data from incompatible evidence."""
-    archive = library if selection.archive_enabled else None
-    raw = _approved(db, archive, profile, example.key, digest) if archive else None
-    if raw is not None:
-        return raw, None
-    try:
-        raw = _generated(db, selection.id, profile, digest)
-    except TrainingConflict:
-        return None, "incompatible_vector"
-    if raw is not None:
-        return raw, None
+def _missing_vector_reason(db, selection, library, example, digest):
+    """Distinguish a missing vector from incompatible evidence for this example."""
     other = db.execute(
         "SELECT 1 FROM generated_training_vectors WHERE scope_id=? AND input_digest=? LIMIT 1",
         (selection.id, digest),
@@ -97,7 +87,7 @@ def _vector(db, selection, profile, library, example, digest):
         "SELECT 1 FROM training_embeddings WHERE library_id=? AND msg_hash=? LIMIT 1",
         (library, example.key),
     ).fetchone()
-    return None, "incompatible_vector" if other or archived else "missing_vector"
+    return "incompatible_vector" if other or archived else "missing_vector"
 
 
 def collect(db, owner, account, scope, index, settings):
@@ -131,35 +121,40 @@ def collect(db, owner, account, scope, index, settings):
             elif example.message.hash() != example.key or not _has_input(example.message, profile):
                 reason = "incompatible_input"
             else:
-                _, digest = _input(example.message, profile)
-                groups[digest].append(example)
+                text, digest = _input(example.message, profile)
+                groups[digest, text].append(example)
         if reason:
             excluded[reason] += 1
 
+    active_archive = scope.archive[0] if scope.archive else None
     vectors, labels = [], []
     fingerprint = hashlib.sha256()
-    for digest, examples in sorted(groups.items()):
+    for (digest, _), examples in sorted(groups.items()):
         folders = {item.label for item in examples}
         if len(folders) != 1:
             excluded["ambiguous"] += len(examples)
             continue
-        selected = None
-        for example in examples:
-            raw, reason = _vector(db, selection, profile, library, example, digest)
-            if reason:
-                excluded[reason] += 1
-            elif selected is None:
-                selected = raw
-                source = "retained" if example.retained else example.state
-            else:
-                excluded["duplicate_input"] += 1
-        if selected is not None:
-            label = folders.pop()
-            fingerprint.update(bytes.fromhex(digest))
-            fingerprint.update(label.encode() + b"\0")
-            fingerprint.update(selected)
-            vectors.append(np.frombuffer(selected, dtype="<f8"))
-            labels.append(label)
-            eligible_by_source[source] += 1
+        example = examples[0]
+        try:
+            selected = _candidate(db, selection.id, active_archive, profile, example.key, example.message)
+        except ConflictingVectors:
+            excluded["vector_conflict"] += len(examples)
+            continue
+        except TrainingConflict:
+            excluded["incompatible_vector"] += len(examples)
+            continue
+        if selected is None:
+            excluded.update(_missing_vector_reason(db, selection, library, item, digest) for item in examples)
+            continue
+        if len(examples) > 1:
+            excluded["duplicate_input"] += len(examples) - 1
+        label = folders.pop()
+        source = "retained" if example.retained else example.state
+        fingerprint.update(bytes.fromhex(digest))
+        fingerprint.update(label.encode() + b"\0")
+        fingerprint.update(selected)
+        vectors.append(np.frombuffer(selected, dtype="<f8"))
+        labels.append(label)
+        eligible_by_source[source] += 1
     report.update(excluded=dict(excluded), eligible=len(labels), eligible_by_source=dict(eligible_by_source))
     return vectors, labels, report, fingerprint.hexdigest()

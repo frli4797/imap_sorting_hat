@@ -1,6 +1,7 @@
 """Bounded read-only indexing for a single imported account."""
 
 from dataclasses import astuple
+import hashlib
 import json
 import sqlite3
 import time
@@ -9,9 +10,11 @@ from imapclient.exceptions import IMAPClientError
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
+from .account_registry import ensure_archive_input_index
+from .embedding_recovery import ConflictingVectors
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .index_library import destination_policy, initialize_library, scoped_id
+from .index_library import destination_policy, initialize_library, moved_messages, scoped_id
 from .message import Message
 from .preview_runner import PreviewError
 
@@ -70,7 +73,7 @@ def _read_window(imap, first, last, known, deadline, *, ascending):
         for uid in missing:
             raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
             if not all(type(raw.get(key)) is bytes and len(raw[key]) <= MESSAGE_BYTES
-                       for key in (HEADER_KEY, BODY_KEY)):
+                       for key in (HEADER_KEY, BODY_KEY)) or len(raw[BODY_KEY]) < sizes[uid][b"RFC822.SIZE"]:
                 raise PreviewError("index_fetch_incomplete")
             messages[uid] = parse_message(raw)
     return first, last, uids, messages, oversized
@@ -114,12 +117,15 @@ def _begin_folder(registry, scope, name):
     with registry._connect() as db:
         db.execute("UPDATE index_folders SET attempted=?, verified=0 WHERE scope=? AND name=?", (time.time(), scope, name))
         return db.execute(
-            "SELECT validity, newest, history, disappeared FROM index_folders WHERE scope=? AND name=?", (scope, name),
+            """SELECT f.validity, f.newest, f.history, f.disappeared, COALESCE(c.high_water, f.newest)
+               FROM index_folders f LEFT JOIN index_coverage c
+                 ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
+               WHERE f.scope=? AND f.name=?""", (scope, name),
         ).fetchone()
 
 
 def _commit_window(registry, owner, account, revision, scope, name, validity, newest,
-                   history, first, last, uids, messages, oversized, *, reconcile, verified):
+                   history, first, last, uids, messages, oversized, *, reconcile, verified, verified_high=None):
     """Persist observations and their exact covered range in one commit."""
     now = time.time()
     with registry._connect() as db:
@@ -129,8 +135,12 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
         for uid, message in messages.items():
             key = message.hash()
             payload = json.dumps(astuple(message)[1:], ensure_ascii=False)
+            existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
+            if existing is not None and json.loads(existing[0]) != json.loads(payload):
+                key = "decoded-v1:" + hashlib.sha256(payload.encode()).hexdigest()
             db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
-            if db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone() != (payload,):
+            if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
+                                     (scope, key)).fetchone()[0]) != json.loads(payload):
                 raise PreviewError("index_content_conflict")
             db.execute(
                 """INSERT INTO index_observations (scope, folder, validity, uid, hash, first_seen)
@@ -160,17 +170,44 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             (validity, newest, history, verified, scope, name),
         )
 
+        if verified_high is not None:
+            _record_coverage(db, scope, name, validity, newest, verified_high, history, verified, now)
+
+
+def _record_coverage(db, scope, folder, validity, observed, high_water, history, verified, now):
+    """Update the verified high water and preserve the last completed sweep for this generation."""
+    db.execute(
+        """INSERT INTO index_coverage (scope, folder, validity, high_water) VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope, folder) DO UPDATE SET
+             high_water=excluded.high_water, validity=excluded.validity,
+             completed_high=CASE WHEN index_coverage.validity=excluded.validity THEN completed_high END,
+             completed_at=CASE WHEN index_coverage.validity=excluded.validity THEN completed_at END""",
+        (scope, folder, validity, high_water),
+    )
+    if not verified or history != 0 or observed != high_water:
+        return
+    gap = db.execute(
+        "SELECT 1 FROM index_gaps WHERE scope=? AND folder=? AND validity=? LIMIT 1",
+        (scope, folder, validity),
+    ).fetchone()
+    if gap is None:
+        db.execute(
+            "UPDATE index_coverage SET completed_high=?, completed_at=? WHERE scope=? AND folder=?",
+            (high_water, now, scope, folder),
+        )
+
 
 def _index_folder(registry, owner, account, revision, imap, scope, name, folder, deadline):
     """Give arrivals and a repeating historical sweep separate budgets."""
-    previous_validity, observed, history, disappeared = _begin_folder(registry, scope, name)
+    previous_validity, observed, history, disappeared, previous_high = _begin_folder(registry, scope, name)
     validity, newest = _select(imap, folder, deadline)
     if disappeared and previous_validity == validity:
         raise PreviewError("uidvalidity_reused")
     if previous_validity != validity:
         observed, history = newest, newest
-    if newest < observed:
+    elif newest < max(observed, previous_high):
         raise PreviewError("uidnext_regressed")
+    verified_high = newest
     history = history or newest
     count, errors = 0, []
     windows = []
@@ -186,20 +223,23 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
                    WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?""",
                 (scope, name, validity, low, high),
             )}
+            moved = moved_messages(db, scope, name, validity, low, high)
         try:
             first, last, uids, messages, oversized = _read_window(
-                imap, low, high, known, deadline, ascending=lane == "arrivals",
+                imap, low, high, known | moved.keys(), deadline, ascending=lane == "arrivals",
             )
         except PreviewError as exc:
             if exc.code != "index_fetch_incomplete":
                 raise
             errors.append(exc.code)
             continue
+        messages.update({uid: moved[uid] for uid in uids if uid not in known and uid in moved})
         verified_validity, verified_newest = _select(imap, folder, deadline)
         if verified_validity != validity:
             raise PreviewError("uidvalidity_changed")
-        if verified_newest < newest:
+        if verified_newest < verified_high:
             raise PreviewError("uidnext_regressed")
+        verified_high = verified_newest
         # A fast-tail read never moves either durable cursor over an unread range.
         reconcile = lane == "history"
         if lane == "arrivals":
@@ -208,7 +248,8 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
             history = first - 1
         _commit_window(registry, owner, account, revision, scope, name, validity,
                        observed, history, first, last, uids, messages, oversized,
-                       reconcile=reconcile, verified=reconcile and not errors and not oversized)
+                       reconcile=reconcile, verified=reconcile and not errors and not oversized,
+                       verified_high=verified_high)
         count += len(messages)
         if oversized:
             errors.append("index_message_too_large")
@@ -225,6 +266,7 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         scoped_id(db, registry, owner, account, revision=revision)
+        ensure_archive_input_index(db)
         pending = db.execute(
             """SELECT c.hash, c.payload FROM index_content c LEFT JOIN index_embeddings e
                ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
@@ -243,10 +285,14 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         if select_profile(*profile_args) != selection:
             break
         try:
+            message = Message(None, *json.loads(payload))
             result = ensure_embedding(
                 registry=registry, owner=owner, account=account, binding=binding,
-                msg_hash=key, message=Message(None, *json.loads(payload)), profile=profile,
+                msg_hash=message.hash(), message=message, profile=profile,
             )
+        except ConflictingVectors:
+            issues.add("vector_conflict")
+            continue
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
             continue

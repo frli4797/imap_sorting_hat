@@ -16,7 +16,7 @@ from .preview_runner import DEADLINE_SECONDS, ERRORS, PreviewError, run_bounded
 
 
 def simulate_account(registry, account):
-    """Run the same sorter preview computation without storing proposals or training data."""
+    """Run the bounded sample simulation without saving proposals or a model."""
     from .sorting_preview import simulate_sorting, sorting_account_config
 
     deadline = monotonic() + DEADLINE_SECONDS

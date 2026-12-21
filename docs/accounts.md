@@ -133,31 +133,35 @@ Changing the IMAP host or username also clears this permission.
 
 ## Preview sorting
 
-**Caution** A preview can send message excerpts to OpenAI and incur charges. It checks
-unread mail without changing flags.
-
-Choose **Preview sorting** or run this command.
+Choose **Preview sorting** for an imported account, or run this command.
 
 ```sh
 ish accounts preview "$ACCOUNT_ID"
 ```
 
-Each preview trains a model in memory. The [sample limits](api.md#preview-limits) can
-change the scores compared with the standalone sorter.
+Preview uses the account index and published model. It checks eligible mail without changing flags.
+If the index or model is pending, check the [indexing](usage.md#index-an-imported-account) and [training](usage.md#train-a-registry-account-offline) procedures.
+Preview makes no embedding requests.
 
-In the web interface, check the sender, subject and received time for each message.
-Check the source folder, decision and confidence. Use **All**, **Proposed** or
-**Skipped** to filter the list. Open **Details** for the full sender, received date,
-folder paths and excerpt. Open **IMAP details** to see the UID and UIDVALIDITY.
+Check each message's source folder, decision and confidence. Use **All**, **Proposed**
+or **Skipped** to filter the page. Open **Details** for the sender and excerpt.
+Open **IMAP details** to see the UID and UIDVALIDITY.
 
-Choose **Refresh preview** to scan again. A new preview clears the selection.
-Changing accounts, signing out or saving settings also clears the selection.
+Each page shows up to 40 results. You can approve up to 40 proposals from one page.
+Choose **Next page** to continue. For the CLI, pass the previous result's `next_after`
+value to `ish accounts preview "$ACCOUNT_ID" --after`.
+Page changes, refreshes and account changes clear the selection.
 
-The received time uses the browser's time zone. Some messages have no excerpt in the
-sample. The account CLI shows mailbox identifiers and decisions.
+Check the coverage status before interpreting an empty page.
+A partial or stale index can omit messages. Received time is unavailable in the index.
 
-An empty list means the scan succeeded. If no source folder is available, check the
-folder names and repeat the folder search.
+### Update an existing account
+
+After an upgrade, refresh any preview that was open before the upgrade.
+If the account still uses registered YAML, [import it](migration.md#import-settings-into-the-account-registry).
+Run the indexer before relying on predictions for newly arrived mail.
+A compatible published model remains available after the upgrade.
+Coverage timestamps appear after the first complete index sweep.
 
 ## Approve moves
 
