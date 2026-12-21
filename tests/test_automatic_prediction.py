@@ -1,0 +1,88 @@
+"""Verify automatic scoring's read boundary with synthetic IMAP responses."""
+
+from time import monotonic
+from unittest.mock import Mock
+
+import pytest
+from imapclient.exceptions import ProtocolError
+from imapclient.response_parser import parse_fetch_response
+
+from ish.account_indexing import MESSAGE_BYTES
+from ish.automatic_prediction import _full_messages
+from ish.imap import BODY_KEY, HEADER_KEY
+
+PEEK_FIELDS = [b"BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC BCC)]", b"BODY.PEEK[]"]
+HEADER = b"Subject: Synthetic\r\n\r\n"
+
+
+@pytest.mark.parametrize(("reported", "returned"), [
+    (11_422, 16_314), (30_693, 34_081), (14_091, 17_410), (14_091, 17_411),
+])
+def test_complete_wire_literal_with_underestimated_size(reported, returned):
+    """Use the declared literal size and the UID from the parsed response."""
+    body = HEADER + b"x" * (returned - len(HEADER) - 2) + b"\r\n"
+    parts = parse_fetch_response([
+        (b"3 (UID 42 " + HEADER_KEY + b" {%d}" % len(HEADER), HEADER),
+        (b" BODY[] {%d}" % returned, body),
+        b")",
+    ])
+    imap = Mock()
+    imap.fetch.side_effect = [{42: {b"RFC822.SIZE": reported}}, parts]
+    assert _full_messages(imap, [42], monotonic() + 10)[42].subject == "Synthetic"
+    imap.fetch.assert_called_with([42], PEEK_FIELDS)
+
+
+@pytest.mark.parametrize("reported", [MESSAGE_BYTES + 1, None, -1, True, b"10"])
+def test_invalid_or_oversized_metadata_prevents_peek(reported):
+    """Skip the body request when advertised metadata fails the preflight."""
+    imap = Mock()
+    imap.fetch.return_value = {42: {b"RFC822.SIZE": reported}}
+    assert _full_messages(imap, [42], monotonic() + 10) == {}
+    imap.fetch.assert_called_once_with([42], ["RFC822.SIZE"])
+
+
+@pytest.mark.parametrize("problem", [
+    "short", "oversized_body", "oversized_header", "partial_body", "partial_header",
+    "missing_body", "missing_header", "non_bytes", "wrong_uid", "malformed_literal",
+])
+def test_incomplete_or_invalid_peek_does_not_produce_input(problem):
+    """Reject invalid parts and let the protocol parser abort malformed wire reads."""
+    body = HEADER + b"Synthetic text\r\n"
+    parts = {HEADER_KEY: HEADER, BODY_KEY: body}
+    uid = 42
+    reported = len(body)
+    if problem == "short":
+        parts[BODY_KEY] = body[:-1]
+    elif problem == "oversized_body":
+        parts[BODY_KEY] = b"x" * (MESSAGE_BYTES + 1)
+    elif problem == "oversized_header":
+        parts[HEADER_KEY] = b"x" * (MESSAGE_BYTES + 1)
+    elif problem == "partial_body":
+        parts[BODY_KEY + b"<0>"] = parts.pop(BODY_KEY)
+    elif problem == "partial_header":
+        parts[HEADER_KEY + b"<0>"] = parts.pop(HEADER_KEY)
+    elif problem == "missing_body":
+        del parts[BODY_KEY]
+    elif problem == "missing_header":
+        del parts[HEADER_KEY]
+    elif problem == "non_bytes":
+        parts[BODY_KEY] = None
+    elif problem == "wrong_uid":
+        uid = 43
+
+    def fetch(uids, fields):
+        if fields == ["RFC822.SIZE"]:
+            return {42: {b"RFC822.SIZE": reported}}
+        assert fields == PEEK_FIELDS
+        if problem == "malformed_literal":
+            # The payload exceeds the preflight size but falls short of its wire count.
+            return parse_fetch_response([(b"3 (UID 42 BODY[] {50}", body + b"x"), b")"])
+        return {uid: parts}
+
+    imap = Mock()
+    imap.fetch.side_effect = fetch
+    if problem == "malformed_literal":
+        with pytest.raises(ProtocolError, match="Expecting literal of size"):
+            _full_messages(imap, [42], monotonic() + 10)
+    else:
+        assert _full_messages(imap, [42], monotonic() + 10) == {}

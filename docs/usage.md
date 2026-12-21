@@ -229,7 +229,11 @@ Only separately authorized indexing or recovery can create missing vectors.
 | `model_changed` or `configuration_changed` | Check current settings. The next pass checks the latest publication. |
 | `model_prediction_invalid` | Keep moves disabled. Check and replace the publication. |
 | `vectors_unavailable` above zero | Check index progress, provider authorization and unresolved embedding claims. |
-| `messages_unavailable` above zero | Check incomplete reads or messages above the 4 MiB read limit. |
+| `messages_unavailable` above zero | Check for incomplete reads or parts above the 4 MiB limit. |
+
+The sorter accepts a full message body that exceeds the server's reported size.
+The reported size, returned header and returned body must each fit within 4 MiB.
+The sorter skips bodies shorter than the reported size.
 
 The daemon queues up to 40 messages per folder when their vectors are missing.
 Each visit can retry up to eight queued UIDs within its scan budget.

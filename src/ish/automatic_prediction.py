@@ -22,7 +22,7 @@ MAX_SOURCE_MESSAGES = 40
 
 
 def _full_messages(imap, uids, deadline):
-    """Read complete bounded PEEK literals, skipping absent or oversized messages."""
+    """Read full PEEK parts within bounds even when RFC822.SIZE is underestimated."""
     messages = {}
     for batch in batched(uids, FETCH_BATCH):
         time_remaining(deadline)
@@ -36,8 +36,11 @@ def _full_messages(imap, uids, deadline):
         for uid in bounded:
             raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
             header, body = raw.get(HEADER_KEY), raw.get(BODY_KEY)
+            # IMAPClient checks the wire literal length. Keep RFC822.SIZE as
+            # a lower bound and require the unoffset response keys for both parts.
             if (type(header) is bytes and type(body) is bytes
-                    and len(header) <= MESSAGE_BYTES and len(body) == sizes[uid][b"RFC822.SIZE"]):
+                    and len(header) <= MESSAGE_BYTES
+                    and sizes[uid][b"RFC822.SIZE"] <= len(body) <= MESSAGE_BYTES):
                 try:
                     messages[uid] = parse_message(raw)
                 except (ValueError, TypeError, LookupError, RecursionError):
