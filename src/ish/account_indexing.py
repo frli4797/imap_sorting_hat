@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, ProtocolError
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
@@ -41,21 +41,24 @@ def _select(imap, folder, deadline):
             uid_field(selected, b"UIDNEXT", "mailbox_read_failed") - 1)
 
 
-def _peek(imap, uids, deadline, *, rejected):
-    """Split a tagged FETCH error without retrying a broken IMAP connection."""
+def _fetch_with_isolation(imap, uids, fields, deadline, *, rejected):
+    """Split tagged failures and empty grouped replies on a usable IMAP session."""
     time_remaining(deadline)
     try:
-        return imap.fetch(uids, _FIELDS)
+        parts = imap.fetch(uids, fields)
     except IMAPClientError as exc:
         # Abort, parser and state errors cannot isolate a UID on this connection.
         if rejected is None or type(exc) is not IMAPClientError:
             raise
-        if len(uids) == 1:
-            rejected.add(uids[0])
-            return {}
-        middle = len(uids) // 2
-        return (_peek(imap, uids[:middle], deadline, rejected=rejected)
-                | _peek(imap, uids[middle:], deadline, rejected=rejected))
+        parts = {}
+    if parts or rejected is None:
+        return parts
+    if len(uids) == 1:
+        rejected.add(uids[0])
+        return {}
+    middle = len(uids) // 2
+    return (_fetch_with_isolation(imap, uids[:middle], fields, deadline, rejected=rejected)
+            | _fetch_with_isolation(imap, uids[middle:], fields, deadline, rejected=rejected))
 
 
 def _message_parts(parts, uid, size):
@@ -83,10 +86,14 @@ def _read_window(imap, first, last, known, deadline, *, ascending, unreadable=No
     expected = 0
     boundary = None
     if candidates:
-        time_remaining(deadline)
-        sizes = imap.fetch(candidates, ["RFC822.SIZE"])
+        size_fields = ["RFC822.SIZE"]
+        sizes = _fetch_with_isolation(imap, candidates, size_fields, deadline, rejected=unreadable)
         for uid in candidates:
             size = sizes.get(uid, {}).get(b"RFC822.SIZE")
+            if ((type(size) is not int or size < 0) and unreadable is not None
+                    and len(candidates) > 1 and uid not in unreadable):
+                sizes.update(_fetch_with_isolation(imap, [uid], size_fields, deadline, rejected=unreadable))
+                size = sizes.get(uid, {}).get(b"RFC822.SIZE")
             if type(size) is not int or size < 0:
                 if unreadable is None:
                     raise PreviewError("index_fetch_incomplete")
@@ -105,13 +112,14 @@ def _read_window(imap, first, last, known, deadline, *, ascending, unreadable=No
             boundary = unobserved[FETCH_BATCH]
     if missing:
         isolate = unreadable is not None
-        parts = _peek(imap, missing, deadline, rejected=unreadable)
+        parts = _fetch_with_isolation(imap, missing, _FIELDS, deadline, rejected=unreadable)
         actual = 0
         for uid in missing:
             size = sizes[uid][b"RFC822.SIZE"]
             raw = _message_parts(parts, uid, size)
             if raw is None and isolate and parts and len(missing) > 1 and uid not in unreadable:
-                raw = _message_parts(_peek(imap, [uid], deadline, rejected=unreadable), uid, size)
+                single = _fetch_with_isolation(imap, [uid], _FIELDS, deadline, rejected=unreadable)
+                raw = _message_parts(single, uid, size)
             if raw is None:
                 if unreadable is None:
                     raise PreviewError("index_fetch_incomplete")
@@ -510,7 +518,10 @@ def index_account(registry, owner, account, *, connection=account_connection,
                             errors.extend(issues)
                             if issues:
                                 failed.add(name)
-                        except (OSError, IMAPClientError, ValueError, RecursionError):
+                        except (OSError, IMAPClientAbortError, ProtocolError):
+                            # Do not reuse a session after a transport or parse failure.
+                            raise
+                        except (IMAPClientError, ValueError, RecursionError):
                             failed.add(name)
                             errors.append("index_folder_read_failed")
                         except PreviewError as exc:

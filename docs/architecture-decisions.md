@@ -231,7 +231,9 @@ Preview and automatic sorting share the mailbox index and the published account 
 Both paths use verified vectors for the active profile and exact input.
 For the same eligible message and account state, both return the same destination, confidence and decision reason.
 
-Preview pages through indexed messages and recorded fetch gaps.
+Preview pages through indexed messages and recorded fetch gaps for the current UID generation.
+It distinguishes oversized messages from unreadable messages.
+Both types of gap appear as skipped rows with no move proposal.
 It shows the publication, skipped items and reasons.
 It reports coverage from the index and checks live metadata before it proposes moves.
 A scan is complete when arrivals and history cover the verified high water for the same UID generation.

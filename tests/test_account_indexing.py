@@ -892,3 +892,60 @@ def test_bad_uid_is_bounded_and_later_mail_is_indexed_after_restart(tmp_path, mo
     assert index(reopened)["unreadable_pending"] == 0
     assert {row.uid for row in indexed_examples(reopened, "owner", account) if row.folder == "INBOX"} == {1, 2, 3, new}
     assert len(sent) == 13
+
+
+def test_tagged_size_failure_and_empty_grouped_body_reply_isolate_search_uids(tmp_path, monkeypatch):
+    from imapclient.exceptions import IMAPClientError
+    from ish.account_registry import AccountRegistry
+    from ish.index_library import indexed_examples
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = IndexMailbox({"INBOX": {}})
+    for number in range(3):
+        mailbox.append("INBOX", FakeMailboxMessage(f"Item {number}", "sender@example.test", "", "Synthetic", {imapclient.SEEN}))
+    fetch = mailbox.fetch
+    size_attempts = []
+    body_attempts = []
+
+    def fragmented(uids, fields):
+        if fields == ["RFC822.SIZE"]:
+            size_attempts.append(tuple(uids))
+            if 2 in uids:
+                raise IMAPClientError("metadata unavailable for this UID")
+        else:
+            body_attempts.append(tuple(uids))
+            if len(uids) > 1:
+                return {}
+        return fetch(uids, fields)
+
+    monkeypatch.setattr(mailbox, "fetch", fragmented)
+    result = run_pass(registry, account, mailbox)
+    assert result["status"] == "partial" and result["unreadable_pending"] == 1
+    assert {row.uid for row in indexed_examples(registry, "owner", account)} == {1, 3}
+    assert (2,) in size_attempts and (1,) in body_attempts and (3,) in body_attempts
+    reopened = AccountRegistry(registry.path)
+    for _ in range(4):
+        assert run_pass(reopened, account, mailbox)["unreadable_pending"] == 1
+    attempts = len(size_attempts)
+    new = mailbox.append("INBOX", FakeMailboxMessage("Later", "sender@example.test", "", "New", {imapclient.SEEN}))
+    assert run_pass(reopened, account, mailbox)["unreadable_pending"] == 1
+    assert size_attempts[attempts:] == [(new,)]
+    assert {row.uid for row in indexed_examples(reopened, "owner", account)} == {1, 3, new}
+    assert all(message.flags == {imapclient.SEEN} for message in mailbox.folders["INBOX"].values())
+
+
+def test_abort_ends_index_session_before_trying_other_folders(tmp_path, monkeypatch):
+    from imapclient.exceptions import IMAPClientAbortError
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = synthetic_mailbox()
+    commands = []
+
+    def interrupted(uids, fields):
+        commands.append((mailbox.selected_folder, tuple(uids), fields))
+        raise IMAPClientAbortError("Disconnected")
+
+    monkeypatch.setattr(mailbox, "fetch", interrupted)
+    result = run_pass(registry, account, mailbox)
+    assert result == {"status": "index_pass_failed"}
+    assert len(commands) == 1

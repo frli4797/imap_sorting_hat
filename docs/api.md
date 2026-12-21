@@ -159,6 +159,12 @@ contain only move metadata.
 | Worker deadline | 20 seconds |
 | Proposal lifetime | 10 minutes |
 
+Each recorded fetch gap in a current folder generation counts as one skipped row.
+An oversized message has reason `index_message_too_large`.
+An unreadable message has reason `index_message_unreadable`.
+These rows have null confidence and destination. They omit review text and proposal IDs.
+Unreadable gaps keep folder coverage partial until the index resolves them.
+
 Preview makes no embedding requests and trains no model.
 The automatic sorter has separate bounded scans for eligible unread mail.
 

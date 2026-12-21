@@ -183,7 +183,8 @@ It opens selected folders read-only and fetches full message parts with `BODY.PE
 Each body request uses at most 40 missing UIDs and an 8 MiB budget based on advertised sizes.
 The parser checks all returned parts. If valid literals exceed the batch budget, it commits the covered prefix.
 The next window resumes at the first deferred UID.
-A tagged body-fetch rejection splits the batch down to the affected UID.
+Tagged fetch rejections and empty grouped replies split into smaller batches, down to one UID.
+This applies to both size metadata and body parts.
 Unreadable UID records stay in the current folder generation and prevent full sweep coverage.
 The index suspends reads for a UID after three failed windows.
 The history cursor returns to the newest UID after each complete sweep.

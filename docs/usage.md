@@ -115,6 +115,7 @@ Without an active embedding profile, the index keeps content pending. Relabeling
 The index records messages larger than 4 MiB as `oversized_pending`. Indexing continues around those messages.
 If the pass reports a read or identity error, check the account and rerun the pass.
 The index counts unresolved reads as `unreadable_pending`. It can index other messages while coverage remains partial.
+Preview shows an unreadable message as a skipped row. The account CLI reports `index_message_unreadable`.
 After three failed windows, the index suspends reads for the affected UID.
 After you correct the mailbox problem, replace `once` with `retry-unreadable`.
 Run `once` or `poll` to resume bounded reads.

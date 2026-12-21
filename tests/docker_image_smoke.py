@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 import yaml
 
@@ -36,6 +37,20 @@ def wait_for_picker(server):
     raise RuntimeError("Gunicorn did not serve the account picker")
 
 
+def verify_tokenizer(cache):
+    """Count long embedding inputs from installed data with an empty cache."""
+    from ish.embedding_tokens import input_token_bound
+
+    cache.mkdir()
+    text = " hello" * 1365 + "åä"
+    assert len(text.encode("utf-8")) == 8194
+    with patch.dict(os.environ, {"TIKTOKEN_CACHE_DIR": str(cache)}):
+        with patch("socket.socket.connect", side_effect=AssertionError("Tokenizer attempted a connection")):
+            for model in ("text-embedding-ada-002", "text-embedding-3-small", "text-embedding-3-large"):
+                assert input_token_bound(model, text) == 1367, model
+    assert not list(cache.iterdir())
+
+
 def main():
     """Bootstrap a synthetic registry and smoke-test the Compose API command."""
     command = yaml.safe_load(Path(sys.argv[1]).read_text())["services"]["api"]["command"]
@@ -43,6 +58,7 @@ def main():
     subprocess.run(["ish", "--help"], check=True)
     subprocess.run(["ish", "accounts", "--help"], check=True)
     with tempfile.TemporaryDirectory() as temporary:
+        verify_tokenizer(Path(temporary) / "tokenizer-cache")
         settings = Path(temporary) / "settings.yaml"
         settings.write_text("host: imap.invalid\nusername: sample@example.invalid\n")
         registry = str(Path(temporary) / "registry.sqlite")
@@ -85,7 +101,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait()
-    print("Installed sorter CLI, Gunicorn API, authenticated CLI and packaged picker verified")
+    print("Installed sorter CLI, Gunicorn API, authenticated CLI, packaged picker and offline tokenizer verified")
 
 
 if __name__ == "__main__":
