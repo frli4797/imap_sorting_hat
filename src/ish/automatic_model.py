@@ -23,6 +23,7 @@ class AutomaticModel:
     scope: TrainingScope
     publication: str
     classifier: RandomForestClassifier
+    report: dict
 
     def predict(self, vectors):
         """Reject invalid probability matrices before ranking any messages."""
@@ -58,14 +59,14 @@ def _publication(db, registry, owner, account, revision):
     report = publication_report(saved[1], manifest, saved[2])
     if report is None or type(artifact) is not bytes or hashlib.sha256(artifact).hexdigest() != report["artifact_digest"]:
         raise PreviewError("model_corrupt")
-    return scope, report["publication"], artifact
+    return scope, report, artifact
 
 
 def load_model(registry, owner, account, revision):
     """Load only the private registry artifact after checking metadata and integrity."""
     with registry._connect(read_only=True) as db:
         db.execute("BEGIN")
-        scope, publication, artifact = _publication(db, registry, owner, account, revision)
+        scope, report, artifact = _publication(db, registry, owner, account, revision)
     try:
         classifier = joblib.load(io.BytesIO(artifact))
     except Exception:
@@ -80,12 +81,12 @@ def load_model(registry, owner, account, revision):
             raise ValueError
     except Exception:
         raise PreviewError("model_incompatible") from None
-    return AutomaticModel(scope, publication, classifier)
+    return AutomaticModel(scope, report["publication"], classifier, report)
 
 
 def verify_publication(db, registry, owner, account, revision, publication):
     """Reject predictions if their publication or compatibility changed during the pass."""
-    scope, current, _ = _publication(db, registry, owner, account, revision)
-    if current != publication:
+    scope, report, _ = _publication(db, registry, owner, account, revision)
+    if report["publication"] != publication:
         raise PreviewError("model_changed")
     return scope

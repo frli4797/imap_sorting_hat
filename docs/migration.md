@@ -4,8 +4,8 @@
 
 Choose the procedure for your installation.
 
-The API serves the web interface and CLI in a separate container. It trains previews in
-memory. You do not need to import mail, caches or models.
+The API serves the web interface and CLI in a separate container.
+Sorting Preview requires an imported account. Predictions need an index and a compatible published model.
 
 The standalone daemon still reads its own YAML. Changes in the web interface do not
 affect it.
@@ -340,19 +340,17 @@ Choose one registration per mailbox before you restore live permission.
 
 ### Check the folders and preview
 
-**Caution** Login and folder checks contact IMAP. A preview can send message excerpts to
-OpenAI and incur charges. Use these checks only with permission.
+**Caution** Login, folder checks and Preview can contact IMAP. Use these checks only with permission.
 
 1. Open **Account details**.
 2. Test the login.
 3. List the folders.
 4. Check the sources, ignored folders and destination leaves.
-5. Choose **Preview sorting**.
+5. If the account is imported, choose **Preview sorting**.
 6. Verify that mailbox flags and folders stay unchanged.
 
-The login and folder checks do not fetch messages. The preview uses a limited sample. It
-can give different scores from the daemon. Check [preview limits](api.md#preview-limits)
-for training requirements.
+Preview uses the existing index. Before cutover, run the indexer and publish a compatible model.
+Check the coverage and pending reasons in Preview.
 
 To switch to managed IMAP settings, enter a fresh password. Keep dry-run mode on. Save
 the settings. Keep the YAML mount for embeddings and thresholds until you
@@ -606,11 +604,10 @@ For plain Docker, remove the settings mount from the [launch function](#plain-do
 Keep `ISH_DRY_RUN=1` in `api.env`. Stop the API container. Rename it before you repeat
 the Gunicorn launch command.
 
-Check the imported account in the web interface. A preview and a worker pass can both
-read real mail and incur embedding charges.
+Check the imported account in the web interface. Preview uses the account index.
 
-With permission to contact IMAP and OpenAI, run a read-only preview. For the worker
-pass, replace `ACCOUNT_ID` with the ID from the import.
+**Caution** The separate sample worker can read real mail and incur embedding charges.
+With permission to contact IMAP and OpenAI, run the worker with the imported account ID.
 
 ```sh
 docker compose run --rm --no-deps -T api ish worker --account ACCOUNT_ID
@@ -827,8 +824,7 @@ Use the empty source profile for a direct v0.1.1 import.
 | `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
 
 Assessment, verification and activation require no network. Activation makes
-verified vectors available for independent training and automatic sorting.
-The interactive preview keeps its own model and inputs.
+verified vectors available for independent training, Preview and automatic sorting.
 
 ### Fill gaps from retained content
 

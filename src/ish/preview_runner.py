@@ -36,9 +36,9 @@ class PreviewError(Exception):
         super().__init__(code)
 
 
-def run_preview(registry, owner: str, account: str, *, include_review=False) -> dict:
+def run_preview(registry, owner: str, account: str, *, include_review=False, after=("", 0)) -> dict:
     """Run one preview and kill the worker if any phase blocks past the deadline."""
-    return run_bounded("ish.sorting_preview", [str(registry.path), owner, account, include_review])
+    return run_bounded("ish.sorting_preview", [str(registry.path), owner, account, include_review, after])
 
 
 def run_bounded(module, params, *, timeout=None, forward_stderr=False):

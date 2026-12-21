@@ -34,8 +34,10 @@ export const accountApi = {
     return fetch(accountPath(id));
   },
 
-  preview(id, signal) {
-    return fetch(`${accountPath(id)}/sorting-preview?include_review=true`, jsonRequest("POST", {}, signal));
+  preview(id, signal, after) {
+    const query = new URLSearchParams({ include_review: "true" });
+    if (after) query.set("after", after);
+    return fetch(`${accountPath(id)}/sorting-preview?${query}`, jsonRequest("POST", {}, signal));
   },
 
   applyMoves(id, previewId, proposalIds, key) {

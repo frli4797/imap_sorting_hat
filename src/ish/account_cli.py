@@ -9,7 +9,7 @@ import sys
 import warnings
 from dataclasses import asdict
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
 import requests
@@ -189,7 +189,8 @@ def _query(args):
         if args.action == "imap":
             result = _imap_command(path + "/imap", args)
         elif args.action == "preview":
-            result = _request(path + "/sorting-preview", payload={}, timeout=DEADLINE_SECONDS + 10)
+            query = "?" + urlencode({"after": args.after}) if args.after else ""
+            result = _request(path + "/sorting-preview" + query, payload={}, timeout=DEADLINE_SECONDS + 10)
         else:
             result = _request(path)
         print(json.dumps(result))
@@ -206,8 +207,9 @@ def main(argv: list[str]) -> int:
     commands.add_parser("list", help="List your accounts from the API")
     show = commands.add_parser("show", help="Show one account from the API")
     show.add_argument("id")
-    preview = commands.add_parser("preview", help="Preview sorting for one account (may request embeddings)")
+    preview = commands.add_parser("preview", help="Preview indexed sorting results for one account")
     preview.add_argument("id")
+    preview.add_argument("--after", help="Continue from the previous page’s next_after value")
     apply = commands.add_parser("apply", help="Confirm and apply selected proposals from one preview")
     apply.add_argument("id", metavar="account-id")
     apply.add_argument("preview_id")

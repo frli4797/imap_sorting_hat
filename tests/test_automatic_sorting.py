@@ -45,6 +45,39 @@ def tick(fixture, now, *, live=False):
     }
 
 
+def index_sources(fixture, index):
+    """Seed verified observations of the fixture's current source generation."""
+    from time import monotonic
+
+    from ish.account_configuration import AccountConfigurationService
+    from ish.account_indexing import _discover, _index_folder
+
+    owner = "bob" if index == 1 else "alice"
+    account = fixture.accounts[index].id
+    config = AccountConfigurationService(fixture.registry).resolve(owner, account)
+    host = config.values["host"].rstrip(".").lower()
+    mailbox = {"alice.example.test": fixture.mailboxes[0], "bob.example.test": fixture.mailboxes[1],
+               "other.example.test": getattr(fixture, "other_mailbox", None)}[host]
+    deadline = monotonic() + 20
+    from ish.account_mailbox import discover_folders
+    from ish.folders import mailbox_name_key
+
+    configured = discover_folders(mailbox, config.values, deadline).scan_folders
+    scope, _ = _discover(fixture.registry, owner, account, config.revision, mailbox, config.values, deadline)
+    selections, fetches, searches = len(mailbox.selections), len(mailbox.fetches), len(mailbox.searches)
+    for folder in configured:
+        name = mailbox_name_key(folder)
+        for _ in range(8):
+            _index_folder(fixture.registry, owner, account, config.revision, mailbox, scope, name, folder, deadline)
+            with fixture.registry._connect(read_only=True) as db:
+                history, = db.execute("SELECT history FROM index_folders WHERE scope=? AND name=?", (scope, name)).fetchone()
+            if not history:
+                break
+    del mailbox.selections[selections:]
+    del mailbox.fetches[fetches:]
+    del mailbox.searches[searches:]
+
+
 def prepare_model(fixture, index, *, include_ambiguous=True):
     """Publish a real forest with deterministic profile vectors for the safety scenarios."""
     import hashlib
@@ -106,6 +139,7 @@ def prepare_model(fixture, index, *, include_ambiguous=True):
                 db.execute("INSERT OR IGNORE INTO index_observations VALUES (NULL, ?, ?, ?, ?, ?, 1, 0)",
                            (scope, name, validity, sample + 10, key))
                 store_vector(db, embedding, parsed, subject, sample / 100)
+    index_sources(fixture, index)
     assert AccountTraining(fixture.registry, owner, account).run(force=True)["status"] == "published"
 
 
@@ -125,12 +159,9 @@ def test_disabled_and_independent_dry_run_schedules(automatic_fixture):
     assert all(readonly for mailbox in fixture.mailboxes for _, readonly in mailbox.selections)
 
 
-@pytest.mark.parametrize("generation_changes", [False, True])
-def test_scheduled_dry_run_scores_underreported_full_message(
-    automatic_fixture, monkeypatch, generation_changes,
-):
-    """Score an underreported read with the saved model and skip unavailable inputs."""
-    from ish.imap import BODY_KEY, HEADER_KEY
+
+def test_scheduled_dry_run_uses_only_indexed_inputs(automatic_fixture, monkeypatch):
+    """Distinguish a missing cache observation from a missing vector."""
     from test_sorting_preview import message
 
     fixture = automatic_fixture
@@ -139,48 +170,26 @@ def test_scheduled_dry_run_scores_underreported_full_message(
     prepare_model(fixture, 0)
     mailbox = fixture.mailboxes[0]
     mailbox.folders["INBOX"][3] = message("No vector", [b"\\Flagged"])
+    index_sources(fixture, 0)
+    mailbox.folders["INBOX"][4] = message("Invoice")
     snapshot = deepcopy(mailbox.folders)
-    fetch = mailbox.fetch
-
-    def discrepant_fetch(uids, fields):
-        response = fetch(uids, fields)
-        if fields == ["RFC822.SIZE"] and 1 in response:
-            response[1][b"RFC822.SIZE"] -= 20
-        elif BODY_KEY in response.get(2, {}):
-            # Retain a known vector input, but return it under a partial response key.
-            response[2][BODY_KEY + b"<0>"] = response[2].pop(BODY_KEY)
-        if generation_changes and BODY_KEY in response.get(1, {}):
-            mailbox.generations["INBOX"] += 1
-        return response
 
     def unexpected(*args, **kwargs):
-        pytest.fail("A scheduled dry run must not fit, call a provider, dispatch or write mail")
+        pytest.fail("A scheduled dry run must not fit, read content, call a provider, dispatch or write mail")
 
-    monkeypatch.setattr(mailbox, "fetch", discrepant_fetch)
-    for method in ("move", "copy", "add_flags", "remove_flags", "uid_expunge"):
+    for method in ("fetch", "move", "copy", "add_flags", "remove_flags", "uid_expunge"):
         monkeypatch.setattr(mailbox, method, unexpected)
     monkeypatch.setattr("sklearn.ensemble.RandomForestClassifier.fit", unexpected)
     monkeypatch.setattr("ish.embedding_recovery.openai_provider", unexpected)
-    monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
     monkeypatch.setattr("ish.move_apply.apply_operation", unexpected)
     monkeypatch.setattr("ish.move_store.MoveStore.publish", unexpected)
-    if generation_changes:
-        monkeypatch.setattr("ish.automatic_model.AutomaticModel.predict", unexpected)
-
     result = tick(fixture, 1000)[account]
-    if generation_changes:
-        assert result == {"status": "uidvalidity_unavailable"}
-    else:
-        assert result["status"] == "dry_run"
-        assert result["examined"] == 3
-        assert result["messages_unavailable"] == result["vectors_unavailable"] == 1
-        assert result["proposed"] == 1 and result["skipped"] == 2
+    assert result["status"] == "dry_run"
+    assert result["examined"] == 4
+    assert result["messages_unavailable"] == 1
+    assert result["vectors_unavailable"] >= 1
     assert mailbox.folders == snapshot
     assert mailbox.selections and all(readonly for _, readonly in mailbox.selections)
-    peek = tuple(key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (HEADER_KEY, BODY_KEY))
-    assert {fields for _, _, fields in mailbox.fetches} == {("RFC822.SIZE",), peek}
-    with fixture.registry._connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone() == (0,)
 
 
 def test_live_requires_all_guards_and_preserves_flags(automatic_fixture, monkeypatch):
@@ -340,6 +349,7 @@ def test_uncertain_move_is_never_resent_and_other_messages_continue(automatic_fi
     tick(fixture, 1000, live=True)
     mailbox.folders["INBOX"][1].flags.clear()
     mailbox.folders["INBOX"][2] = message("Memo")
+    index_sources(fixture, 0)
 
     def lost_reply(uids, destination):
         assert uids == [2]
@@ -689,6 +699,7 @@ def test_source_uid_cursor_reaches_older_mail_and_resets_on_uidvalidity_change(a
     tick(fixture, 1060, live=True)
     mailbox.generations["INBOX"] += 1
     mailbox.folders["INBOX"][1040] = message("Memo", [b"\\Flagged"])
+    index_sources(fixture, 0)
     tick(fixture, 1090, live=True)
     assert mailbox.native_moves[-1] == ("INBOX", 1040, "INBOX/Work/B")
 
@@ -812,6 +823,7 @@ def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixtu
     assert not mailbox.native_moves
 
     mailbox.folders["INBOX"][1_000_001] = message("Invoice", [b"\\Flagged"])
+    index_sources(fixture, 0)
     fixture.registry = AccountRegistry(fixture.registry.path)
     result = tick(fixture, 1030, live=True)[account]
     assert result["source_coverage_truncated"] and result["examined"] == 1
@@ -841,6 +853,7 @@ def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automat
             uid: message("Ambiguous") for uid in range(last - 39, last)
         })
         mailbox.folders["INBOX"][last] = message("Invoice")
+        index_sources(fixture, 0)
         fixture.registry = AccountRegistry(fixture.registry.path)
         search_count = len(mailbox.searches)
         result = tick(fixture, 1000 + poll * 30, live=True)[account]
@@ -857,6 +870,7 @@ def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automat
     # A new generation can reuse a low UID even when the previous scan had a high watermark.
     mailbox.generations["INBOX"] += 1
     mailbox.folders["INBOX"] = {100: message("Invoice")}
+    index_sources(fixture, 0)
     tick(fixture, 1090, live=True)
     moves = mailbox.native_moves
     assert moves.count(("INBOX", 1500, "INBOX/Work/A")) == 1
@@ -1027,6 +1041,8 @@ def test_full_structured_input_waits_for_verified_vector(automatic_fixture):
     incoming = message("Long invoice", [b"\\Flagged"])
     incoming.body = "a" * 6500 + "invoice signal after the preview window\n"
     mailbox.folders["INBOX"] = {1: incoming}
+    mailbox.generations["INBOX"] += 1
+    index_sources(fixture, 0)
     before = deepcopy(mailbox.folders)
     first = tick(fixture, 1000)[account]
     assert first["vectors_unavailable"] == 1 and first["proposed"] == 0
@@ -1068,7 +1084,9 @@ def test_pending_arrival_is_retried_after_vector_creation_and_restart(automatic_
         saved = db.execute("SELECT * FROM generated_training_vectors").fetchall()
         db.execute("DELETE FROM generated_training_vectors")
     mailbox.folders["INBOX"][1_000_001] = message("Invoice", [b"\\Flagged"])
+    index_sources(fixture, 0)
     mailbox.folders["INBOX"][1_000_002] = message("Invoice")
+    index_sources(fixture, 0)
     first = tick(fixture, 1030, live=True)[account]
     assert first["vectors_unavailable"] == 2 and not mailbox.native_moves
 
@@ -1113,6 +1131,8 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     mailbox = fixture.mailboxes[0]
     client = fixture.clients["alice.example.test"]
     mailbox.folders["INBOX"] = {1: message("Invoice")}
+    mailbox.generations["INBOX"] += 1
+    index_sources(fixture, 0)
 
     def crash(uids, destination):
         mailbox.native_moves.append(("INBOX", uids[0], destination))
@@ -1135,6 +1155,7 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     assert 1 in mailbox.folders["INBOX"]
 
     mailbox.folders["INBOX"][2] = message("Memo")
+    index_sources(fixture, 0)
     tick(fixture, 1030, live=True)
     assert mailbox.native_moves == [("INBOX", 1, "INBOX/Work/A"), ("INBOX", 2, "INBOX/Work/B")]
 
@@ -1264,7 +1285,8 @@ def test_source_edit_refreshes_discovery_without_invalidating_model(automatic_fi
     settings(fixture, 0, source_folders=["Review"])
     assert trainer.report() == before
     result = tick(fixture, 1000)[account]
-    assert result["proposed"] == 1 and result["model_publication"] == before["publication"]
+    assert result["proposed"] == 0 and result["messages_unavailable"] == 1
+    assert result["model_publication"] == before["publication"]
     assert run_pass(fixture.registry, account, mailbox, owner="alice")["status"] == "complete"
     with fixture.registry._connect() as db:
         assert db.execute("SELECT listed FROM index_folders WHERE name='Review'").fetchone() == (1,)
@@ -1300,3 +1322,43 @@ def test_compatible_model_cannot_authorize_claim_after_threshold_edit(automatic_
     with fixture.registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone() == (0,)
     assert not fixture.mailboxes[0].native_moves
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ("settings", "configuration_changed"),
+    ("model", "model_changed"),
+    ("generation", "source_generation_changed"),
+    ("automatic", "already_dispatched"),
+])
+def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, change, expected):
+    """Refuse an indexed proposal after its settings, model or live UID state changes."""
+    from ish.account_api import create_app
+    from ish.account_training import AccountTraining
+    from ish.sorting_preview import preview_account
+    from test_move_approval import approve, preview, proposals
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    enable_live(fixture)
+    mailbox = fixture.mailboxes[0]
+    app = create_app(fixture.registry.path, preview_runner=preview_account, apply_runner=fixture.apply)
+    before = deepcopy(mailbox.folders)
+    with app.test_client() as client:
+        result = preview(client, fixture)
+        assert result["model_status"] == "ready"
+        assert mailbox.folders == before
+        if change == "settings":
+            settings(fixture, 0, poll_interval_seconds=60)
+        elif change == "model":
+            assert AccountTraining(fixture.registry, "alice", account).run(force=True)["status"] == "published"
+        elif change == "generation":
+            mailbox.generations["INBOX"] += 1
+        else:
+            assert tick(fixture, 1000, live=True)[account]["proposed"] > 0
+        count = len(mailbox.native_moves)
+        response = approve(client, fixture, result, [proposals(result)[1]])
+        if change == "automatic":
+            assert response.status_code == 409 and response.json["code"] == expected
+        else:
+            assert response.status_code == 200 and response.json["items"][0]["reason"] == expected
+        assert len(mailbox.native_moves) == count

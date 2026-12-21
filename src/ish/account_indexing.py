@@ -1,6 +1,7 @@
 """Bounded read-only indexing for a single imported account."""
 
 from dataclasses import astuple
+import hashlib
 import json
 import sqlite3
 import time
@@ -11,7 +12,7 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .index_library import destination_policy, initialize_library, scoped_id
+from .index_library import destination_policy, initialize_library, moved_messages, scoped_id
 from .message import Message
 from .preview_runner import PreviewError
 
@@ -70,7 +71,7 @@ def _read_window(imap, first, last, known, deadline, *, ascending):
         for uid in missing:
             raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
             if not all(type(raw.get(key)) is bytes and len(raw[key]) <= MESSAGE_BYTES
-                       for key in (HEADER_KEY, BODY_KEY)):
+                       for key in (HEADER_KEY, BODY_KEY)) or len(raw[BODY_KEY]) < sizes[uid][b"RFC822.SIZE"]:
                 raise PreviewError("index_fetch_incomplete")
             messages[uid] = parse_message(raw)
     return first, last, uids, messages, oversized
@@ -129,8 +130,12 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
         for uid, message in messages.items():
             key = message.hash()
             payload = json.dumps(astuple(message)[1:], ensure_ascii=False)
+            existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
+            if existing is not None and json.loads(existing[0]) != json.loads(payload):
+                key = "decoded-v1:" + hashlib.sha256(payload.encode()).hexdigest()
             db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
-            if db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone() != (payload,):
+            if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
+                                     (scope, key)).fetchone()[0]) != json.loads(payload):
                 raise PreviewError("index_content_conflict")
             db.execute(
                 """INSERT INTO index_observations (scope, folder, validity, uid, hash, first_seen)
@@ -160,6 +165,19 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             (validity, newest, history, verified, scope, name),
         )
 
+        if verified and history == 0:
+            no_gaps = db.execute(
+                "SELECT 1 FROM index_gaps WHERE scope=? AND folder=? AND validity=? LIMIT 1",
+                (scope, name, validity),
+            ).fetchone() is None
+            if no_gaps:
+                db.execute(
+                    """INSERT INTO index_scans VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(scope, folder) DO UPDATE SET validity=excluded.validity,
+                       newest=excluded.newest, completed_at=excluded.completed_at""",
+                    (scope, name, validity, newest, now),
+                )
+
 
 def _index_folder(registry, owner, account, revision, imap, scope, name, folder, deadline):
     """Give arrivals and a repeating historical sweep separate budgets."""
@@ -186,15 +204,17 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
                    WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?""",
                 (scope, name, validity, low, high),
             )}
+            moved = moved_messages(db, scope, name, validity, low, high)
         try:
             first, last, uids, messages, oversized = _read_window(
-                imap, low, high, known, deadline, ascending=lane == "arrivals",
+                imap, low, high, known | moved.keys(), deadline, ascending=lane == "arrivals",
             )
         except PreviewError as exc:
             if exc.code != "index_fetch_incomplete":
                 raise
             errors.append(exc.code)
             continue
+        messages.update({uid: moved[uid] for uid in uids if uid not in known and uid in moved})
         verified_validity, verified_newest = _select(imap, folder, deadline)
         if verified_validity != validity:
             raise PreviewError("uidvalidity_changed")
@@ -243,9 +263,10 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         if select_profile(*profile_args) != selection:
             break
         try:
+            message = Message(None, *json.loads(payload))
             result = ensure_embedding(
                 registry=registry, owner=owner, account=account, binding=binding,
-                msg_hash=key, message=Message(None, *json.loads(payload)), profile=profile,
+                msg_hash=message.hash(), message=message, profile=profile,
             )
         except ConfigurationError:
             issues.add("embedding_credential_rejected")

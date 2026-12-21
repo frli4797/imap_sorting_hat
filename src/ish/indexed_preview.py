@@ -1,0 +1,188 @@
+"""Page through account observations and score live eligible copies from the index."""
+
+import json
+import os
+from collections import defaultdict
+from datetime import datetime, timezone
+from time import monotonic
+
+from .account_configuration import AccountConfigurationService, ConfigurationError
+from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
+from .automatic_model import load_model
+from .automatic_prediction import score_sources
+from .folders import mailbox_name_key
+from .index_library import discovery_keys, scoped_id
+from .message import Message
+from .move_apply import StaleMove, verify_training_folders
+from .move_store import MoveStore
+from .preview_review import EXCERPT_CHARACTERS, HEADER_CHARACTERS, _compact
+from .preview_runner import DEADLINE_SECONDS, PreviewError
+from .settings import resolve_classification_thresholds
+
+PAGE_SIZE = 50
+
+
+def _page(db, scope, snapshot, after):
+    """Page current generations, including recorded fetch gaps, in folder order."""
+    if scope is None:
+        return [], []
+    has_scans = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_scans'").fetchone()
+    scan_fields = "s.completed_at, s.newest" if has_scans else "NULL, NULL"
+    join = ("LEFT JOIN index_scans s ON s.scope=f.scope AND s.folder=f.name AND s.validity=f.validity"
+            if has_scans else "")
+    folders = db.execute(
+        f"""SELECT f.name, f.validity, f.newest, f.verified, f.revision IN (?, ?), f.disappeared, {scan_fields}
+            FROM index_folders f {join} WHERE f.scope=? AND f.listed=1 ORDER BY f.name""",
+        (*discovery_keys(snapshot), scope),
+    ).fetchall()
+    rows = db.execute(
+        """WITH copies AS (
+            SELECT o.folder, o.validity, o.uid, c.payload, o.absent
+            FROM index_observations o JOIN index_content c USING (scope, hash)
+            WHERE o.scope=?
+            UNION ALL
+            SELECT folder, validity, uid, NULL, 0 FROM index_gaps WHERE scope=?
+        )
+        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared
+        FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
+        WHERE f.listed=1 AND ((c.folder<>'INBOX'), c.folder, -c.uid) > (?, ?, ?)
+        ORDER BY (c.folder<>'INBOX'), c.folder, c.uid DESC LIMIT ?""",
+        (scope, scope, scope, int(bool(after[0]) and after[0] != "INBOX"), *after, PAGE_SIZE + 1),
+    ).fetchall()
+    return rows, folders
+
+
+def _live_inputs(config, deadline, model, rows):
+    """Check current presence and flags without downloading message content."""
+    reasons, sources, current_folders = {}, [], {}
+    by_folder = defaultdict(list)
+    for row in rows:
+        by_folder[row[0]].append(row)
+    with account_connection(config, deadline) as imap:
+        folders = discover_folders(imap, config, deadline)
+        verify_training_folders(imap, folders, model.scope.generations, deadline)
+        names = {mailbox_name_key(folder.name): folder.name for folder in folders.available_folders if folder.selectable}
+        scan = {mailbox_name_key(name) for name in folders.scan_folders}
+        for key, name in names.items():
+            if key not in by_folder:
+                continue
+            time_remaining(deadline)
+            metadata = imap.select_folder(name, readonly=True)
+            validity = uid_field(metadata, b"UIDVALIDITY", "uidvalidity_unavailable")
+            newest = uid_field(metadata, b"UIDNEXT", "mailbox_read_failed") - 1
+            if b"UIDNOTSTICKY" in metadata:
+                raise PreviewError("uidvalidity_unavailable")
+            page = by_folder.pop(key)
+            matched = [uid for _, generation, uid, _, _, high, disappeared in page
+                       if generation == validity and newest >= high and not disappeared]
+            time_remaining(deadline)
+            flags = imap.get_flags(matched) if matched else {}
+            time_remaining(deadline)
+            current = imap.folder_status(name, ["UIDVALIDITY"])
+            if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+                raise PreviewError("uidvalidity_unavailable")
+            current_folders[key] = (validity, newest)
+            for _, generation, uid, payload, _, _, _ in page:
+                identity = (key, generation, uid)
+                if uid not in matched:
+                    reasons[identity] = "index_stale"
+                elif uid not in flags:
+                    reasons[identity] = "message_unavailable"
+                elif payload is None:
+                    reasons[identity] = "index_message_too_large"
+                elif key not in scan:
+                    reasons[identity] = "outside_sources"
+                elif any(flag.upper() == b"\\DELETED" for flag in flags[uid]):
+                    reasons[identity] = "message_deleted"
+                elif any(flag.upper() == b"\\SEEN" for flag in flags[uid]):
+                    reasons[identity] = "message_read"
+                else:
+                    sources.append((name, generation, uid, Message(uid, *json.loads(payload))))
+        for key, page in by_folder.items():
+            reasons.update({(key, validity, uid): "index_stale" for _, validity, uid, *_ in page})
+    return sources, reasons, {mailbox_name_key(name) for name in folders.move_targets}, current_folders
+
+
+def _review(payload):
+    """Return bounded text fields from the indexed message."""
+    sender, _, subject, body = json.loads(payload)
+    return {
+        "sender": _compact(sender or "", HEADER_CHARACTERS),
+        "subject": _compact(subject or "", HEADER_CHARACTERS),
+        "excerpt": _compact(body or "", EXCERPT_CHARACTERS),
+        "received_at": None,
+    }
+
+
+def preview_account(registry, owner, account, *, include_review=False, after=("", 0)):
+    """Read one page without fitting, provider calls, or mailbox writes."""
+    deadline = monotonic() + DEADLINE_SECONDS
+    service = AccountConfigurationService(registry)
+    try:
+        with registry._connect(read_only=True) as db:
+            db.execute("BEGIN")
+            scope, snapshot = scoped_id(db, registry, owner, account)
+            rows, folders = _page(db, scope, snapshot, after)
+        page = rows[:PAGE_SIZE]
+        revision = snapshot.revision
+        thresholds, invalid = resolve_classification_thresholds(snapshot.base_settings | snapshot.values, os.environ)
+        if invalid:
+            raise PreviewError("configuration_invalid")
+        model_status = "ready"
+        model = None
+        reasons, scored, checked = {}, {}, {}
+        try:
+            model = load_model(registry, owner, account, revision)
+            if page:
+                config, _ = service.network_config(owner, account, require_imported=True, expected_revision=revision)
+                sources, reasons, allowed, checked = _live_inputs(config, deadline, model, page)
+                results = score_sources(registry, owner, account, model, sources, allowed, thresholds, deadline)
+                scored = {(mailbox_name_key(row["source_folder"]), row["uidvalidity"], row["uid"]): row for row in results}
+                if any(row["destination"] is not None for row in results):
+                    MoveStore(registry).learn_mailbox_binding(config)
+        except StaleMove as exc:
+            model_status = str(exc)
+        except PreviewError as exc:
+            if exc.code not in ("model_missing", "model_incompatible", "model_corrupt"):
+                raise
+            model_status = exc.code
+    except ConfigurationError as exc:
+        raise PreviewError(exc.code) from None
+
+    decisions = []
+    for folder, validity, uid, payload, absent, _, disappeared in page:
+        identity = (folder, validity, uid)
+        reason = model_status
+        if payload is None:
+            reason = "index_message_too_large"
+        elif disappeared or absent >= 2:
+            reason = "index_stale"
+        item = scored.get(identity, dict(source_folder=folder, uidvalidity=validity, uid=uid,
+                                        destination=None, confidence=None, reason=reasons.get(identity, reason)))
+        if include_review and payload is not None and not disappeared:
+            item["review"] = _review(payload)
+        decisions.append(item)
+    proposed = sum(item["destination"] is not None for item in decisions)
+    coverage = [
+        {"folder": name, "status": "stale" if disappeared or not policy or
+         (name in checked and checked[name] != (validity, newest)) else
+         "partial" if not verified or completed is None or completed_high != newest else "indexed",
+         "last_success_at": datetime.fromtimestamp(completed, timezone.utc).isoformat() if completed else None,
+         "live_checked": name in checked}
+        for name, validity, newest, verified, policy, disappeared, completed, completed_high in folders
+    ]
+    return {
+        "counts": dict(examined=len(page), proposed=proposed, skipped=len(page) - proposed),
+        "decisions": decisions,
+        "model_status": model_status,
+        "model_publication": model.publication if model_status == "ready" else None,
+        "training": {key: model.report.get(key) for key in ("published_at", "eligible", "fit", "held_out", "folders")}
+        if model_status == "ready" else None,
+        "coverage": coverage,
+        "limit_reached": False,
+        "next_after": json.dumps([page[-1][0], -page[-1][2]], separators=(",", ":")) if len(rows) > PAGE_SIZE else None,
+        "_mailbox_binding": mailbox_binding(snapshot.values),
+        "_destination_generations": model.scope.generations if model_status == "ready" else {},
+        "_model_publication": model.publication if model_status == "ready" else None,
+        "_configuration_revision": revision,
+    }

@@ -45,6 +45,10 @@ class IndexMailbox(FakeImapClient):
         self.commands.append(("UID FETCH", *data))
         return super().fetch(uids, data)
 
+    def get_flags(self, uids):
+        return {uid: tuple(self.folders[self.selected_folder][uid].flags)
+                for uid in uids if uid in self.folders[self.selected_folder]}
+
     def append(self, folder, message):
         uid = self.next_uids[folder]
         self.folders[folder][uid] = deepcopy(message)
@@ -198,9 +202,12 @@ def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, mon
         confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10,
                            connection=index_connection(mailbox))
     run_pass(registry, account, mailbox, **service)
+    mailbox.commands.clear()
     for _ in range(2):
         confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10,
                            connection=index_connection(mailbox))
+    run_pass(type(registry)(registry.path), account, mailbox, **service)
+    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     corrected = list(indexed_examples(registry, "owner", account))
     labels = {copy.observation_id: (copy.label, copy.state) for copy in corrected}
     assert labels[old.observation_id] == (None, "retired")
@@ -354,7 +361,9 @@ def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
     with registry._connect() as db:
         db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
                    (destination_uid, operation))
+    mailbox.commands.clear()
     run_pass(registry, account, mailbox)
+    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     item, = (row for row in indexed_examples(registry, "owner", account)
              if row.folder == destination and row.uid == destination_uid)
     assert item.state == "ish_move" and item.label is None

@@ -101,9 +101,13 @@
       <div class="preview-intro">
         <h1 id="preview-title">Sorting preview</h1>
         <button id="preview-button" type="button">Preview sorting</button>
-        <p>Preview may send message text to your configured embedding provider. Your mailbox stays unchanged.</p>
+        <p>Preview shows indexed mail and checks current mailbox status when a model is ready. Moves require separate confirmation.</p>
       </div>
       <p id="preview-status" role="status"></p>
+      <details id="preview-coverage" hidden>
+        <summary>Index coverage</summary>
+        <ul id="preview-coverage-folders"></ul>
+      </details>
       <div id="preview-filters" hidden>
         <div class="filters" role="group" aria-label="Filter sorting decisions">
           <button type="button" data-filter="all" aria-pressed="true">All</button>
@@ -125,6 +129,10 @@
           <button id="review-moves" class="primary" type="button" disabled>Review selected moves</button>
         </footer>
       </div>
+      <nav id="preview-pages" aria-label="Preview pages" hidden>
+        <button id="previous-page" type="button">Previous page</button>
+        <button id="next-page" type="button">Next page</button>
+      </nav>
       <button id="recover-moves" type="button" hidden>Check move status</button>
       <p id="move-status" role="status" tabindex="-1"></p>
       <ul id="move-results"></ul>

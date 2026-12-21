@@ -97,73 +97,66 @@ Embedding key rotation advances the revision and invalidates earlier proposals.
 
 ## Sorting preview
 
-**Caution** A preview can send training and source message excerpts to the embedding
-provider. Charges can apply.
-
-Send `POST /v1/accounts/{id}/sorting-preview` with `{}`. The worker opens folders
-read-only and uses partial `BODY.PEEK` requests. It keeps the model in memory. The
-registry stores proposal metadata.
+Send `POST /v1/accounts/{id}/sorting-preview` with `{}` for an imported account.
+Preview reads the account index and uses the latest compatible published model.
+With a model ready, it checks folder identity, message presence and flags through read-only IMAP.
 
 | Response field | Contents |
 | --- | --- |
 | `account_id` | Selected account |
-| `counts` | `examined`, `proposed`, `skipped` and `training` |
-| `limit_reached` | Whether a scan limit cut the search short |
-| `decisions` | Each item's `source_folder`, `uidvalidity`, `uid`, `destination`, `confidence` and `reason` |
+| `counts` | Page counts for `examined`, `proposed` and `skipped` |
+| `decisions` | Source folder, UIDVALIDITY, UID, destination, confidence and reason |
+| `model_status`, `model_publication` | Prediction availability and the publication ID when ready |
+| `training` | Published training counts, fit and evaluation counts by folder, and publication time |
+| `coverage` | Folder status, last recorded complete scan and whether this page checked its live UID namespace |
+| `next_after` | Cursor for the next page, or null at the end |
+| `limit_reached` | Reserved compatibility field. Use the cursor and coverage to interpret this page. |
 | `preview_id`, `expires_at` | Preview ID and expiry time in Unix seconds |
 
-A skipped item has a null destination. If a message disappears or decoding fails, the
-reason is `message_unavailable` and confidence is null. The default response excludes
-message text. The account CLI uses this default.
+Send the cursor as the URL-encoded `after` query parameter to continue.
+Pages show up to 50 rows each. They reflect the current index at the time of each request.
+Refresh after indexing or mailbox changes to start from the first page.
 
-Each proposed move has a `proposal_id`. Keep the opaque preview and proposal IDs for
-approval.
+A skipped item has a null destination. For a missing vector, the reason is
+`vector_unavailable`. Only the authorized indexer can fill that gap.
+An empty page can mean the index is still empty or the cursor reached the end.
+Check coverage before treating the index as complete. Preview pages cover listed folders in their indexed UID generation.
+Use the training tools to inspect retained examples from earlier generations.
+
+Each proposed move has a `proposal_id`. Keep the preview and proposal IDs for approval.
+Select proposals from one page at a time.
 
 ### Request email details for review
 
-Add `?include_review=true` to the preview request. Each decision then has a `review`
-object. If the message disappeared before the fetch, `review` is null.
+Add `?include_review=true` to include bounded display text from stored content.
+The CLI omits this option. Render these fields as text.
 
 | Review field | Contents |
 | --- | --- |
-| `sender` | Decoded `From` header, up to 240 characters |
-| `subject` | Decoded `Subject` header, up to 240 characters |
-| `received_at` | IMAP `INTERNALDATE` in UTC, in ISO 8601 format |
-| `excerpt` | Text from the inline body sample, up to 320 characters |
+| `sender` | Decoded sender, up to 240 characters |
+| `subject` | Decoded subject, up to 240 characters |
+| `received_at` | Null because the index does not store received time |
+| `excerpt` | Decoded body text, up to 320 characters |
 
-Unavailable fields are null. Render these fields as text in the client. The worker
-prefers inline plain text. For HTML-only messages, it extracts text without loading
-remote resources.
-
-The worker reads `INTERNALDATE` with the source message. The response uses
-`Cache-Control: no-store`. Proposal lookups and operation results contain only their
-existing metadata.
+The response uses `Cache-Control: no-store`. Proposal lookups and operation results
+contain only move metadata.
 
 ### Preview limits
 
 | Resource | Limit |
 | --- | --- |
-| Folder discovery | 1,000 listed folders. Larger listings fail. |
-| Source scan | Up to 12 folders and 40 unread messages total |
-| Search window | Most recent 1,000 possible UIDs per opened folder |
-| Training | 2–24 selectable leaf destinations, at least two usable examples in each |
-| Sampling | Equal cap per destination, up to 8 per folder and 64 total |
-| Message data | Up to 4 KiB of selected headers, 64 KiB of raw message and 6,000 characters per embedding |
-| Worker deadline | 20 seconds including settings, IMAP, embeddings and fitting |
+| Folder discovery | 1,000 listed folders |
+| Page size | 50 indexed observations and recorded fetch gaps |
+| Worker deadline | 20 seconds |
 | Proposal lifetime | 10 minutes |
 
-If the worker finds readable source mail, it trains on every destination. Insufficient
-examples in any destination cause the preview to fail. More destinations can reduce the
-sample per folder.
-
-`limit_reached` covers folder, UID window and message limits. A successful scan with no
-unread mail returns 200 and an empty decision list. See [errors](#errors) for failed
-scans.
+Preview makes no embedding requests and trains no model.
+The automatic sorter has separate bounded scans for eligible unread mail.
 
 ## Approve selected moves
 
 **Caution** This request can move mail. The server must support native UID MOVE. The
-worker checks account and server dry-run settings before dispatch.
+worker checks dry-run settings, the current publication and live mailbox state before dispatch.
 
 1. Send `GET /v1/accounts/{id}/previews/{preview_id}`.
 2. Show the user the source, UID and destination from `proposals`.

@@ -147,7 +147,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
     if work is None:
         return
     owner, account, binding, expiry, revision, training, items = work
-    automatic = training is not None
+    automatic = False
     generations = publication = None
     deadline = time.monotonic() + APPLY_SECONDS
     current = items[0]
@@ -155,7 +155,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
 
     def verify_revision(db):
         """Check effective settings without decrypting at each write boundary."""
-        latest = service.resolve(owner, account, db, require_imported=automatic)
+        latest = service.resolve(owner, account, db, require_imported=training is not None)
         if automatic and (
             not allow_automatic or not latest.automatic_live_moves_possible or latest.live_binding != binding
         ):
@@ -164,7 +164,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             raise StaleMove("dry_run_enabled")
         if latest.revision != revision:
             raise StaleMove("configuration_changed")
-        if automatic:
+        if training is not None:
             from .automatic_model import verify_publication
 
             scope = verify_publication(db, registry, owner, account, revision, publication)
@@ -178,10 +178,11 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             verify_revision(db)
 
     try:
-        if automatic:
+        if training is not None:
             metadata = json.loads(training)
             if not isinstance(metadata, dict) or not isinstance(metadata.get("publication"), str):
                 raise StaleMove("model_incompatible")
+            automatic = metadata.get("automatic", True)
             generations, publication = metadata["generations"], metadata["publication"]
         if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
@@ -196,19 +197,19 @@ def apply_operation(registry, operation, *, allow_automatic=False):
 
             with account_connection(config, deadline) as imap:
                 capabilities = imap.capabilities()
-                if b"MOVE" not in capabilities or (generations is not None and b"UIDPLUS" not in capabilities):
+                if b"MOVE" not in capabilities or (automatic and b"UIDPLUS" not in capabilities):
                     _reject(store, operation, current, "native_move_required", "unsupported")
                     return
 
                 folders = discover_folders(imap, config, deadline)
-                training_names = verify_training_folders(imap, folders, generations, deadline) if automatic else None
+                training_names = verify_training_folders(imap, folders, generations, deadline) if generations is not None else None
                 for current in items:
                     _validate_item(imap, folders, _imap_item(current, training_names), deadline, readonly=True)
 
                 for current in items:
                     verify_current()
                     folders = discover_folders(imap, config, deadline)
-                    training_names = verify_training_folders(imap, folders, generations, deadline) if automatic else None
+                    training_names = verify_training_folders(imap, folders, generations, deadline) if generations is not None else None
                     item = _imap_item(current, training_names)
                     source_flags = _validate_item(imap, folders, item, deadline, readonly=False)
                     time_remaining(deadline)

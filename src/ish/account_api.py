@@ -1,5 +1,6 @@
 """Account discovery API and browser session endpoints."""
 
+import json
 import os
 from collections.abc import Callable
 from dataclasses import asdict
@@ -133,6 +134,15 @@ def create_app(
         if not request.is_json:
             return {"error": "Content-Type must be application/json"}, 415
         review_options = {"include_review": True} if request.args.get("include_review") == "true" else {}
+        if (cursor := request.args.get("after")) is not None:
+            try:
+                after = json.loads(cursor) if len(cursor) <= 8192 else None
+                if (not isinstance(after, list) or len(after) != 2 or not isinstance(after[0], str)
+                        or type(after[1]) is not int or not -(2 ** 32) < after[1] < 0):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                return {"error": "Invalid preview cursor.", "code": "invalid_cursor"}, 400
+            review_options["after"] = after
         try:
             result = preview_runner(registry, owner, account_id, **review_options)
         except PreviewError as exc:

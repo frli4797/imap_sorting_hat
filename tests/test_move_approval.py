@@ -32,6 +32,7 @@ class ApprovalMailbox(PreviewMailbox):
     def __init__(self, source):
         super().__init__(source.folders, source.generation)
         self.generations = {folder: source.generation for folder in self.folders}
+        self.high_water = {}
         self.use_uid = True
         self.move_capable = True
         self.native_moves = []
@@ -49,7 +50,10 @@ class ApprovalMailbox(PreviewMailbox):
 
     def select_folder(self, folder, readonly=False):
         result = super().select_folder(folder, readonly)
-        result[b"UIDVALIDITY"] = self.generations[folder]
+        validity = self.generations[folder]
+        result[b"UIDVALIDITY"] = validity
+        key = (folder, validity)
+        result[b"UIDNEXT"] = self.high_water[key] = max(result[b"UIDNEXT"], self.high_water.get(key, 1))
         return result
 
     def folder_status(self, folder, fields):
@@ -71,6 +75,9 @@ class ApprovalMailbox(PreviewMailbox):
                 for uid in uids if uid in self.folders[self.selected_folder]
             }
         return super().fetch(uids, data)
+
+    def get_flags(self, uids):
+        return {uid: parts[b"FLAGS"] for uid, parts in self.fetch(uids, ["FLAGS"]).items()}
 
     def move(self, uids, destination):
         assert self.use_uid and not self.readonly and len(uids) == 1

@@ -75,8 +75,8 @@ ish worker --registry /var/lib/ish/accounts/registry.sqlite --account ACCOUNT_ID
 ```
 
 The worker reads the current settings and folder list. It opens folders read-only and
-uses `BODY.PEEK`. It trains a model in memory within the
-[preview limits](api.md#preview-limits).
+uses `BODY.PEEK`. It trains a temporary model on a bounded sample.
+The worker samples up to eight messages per destination and 64 messages total.
 
 The worker returns its decisions as JSON. It creates no proposals, dispatch claims,
 cache files or model files.

@@ -51,6 +51,11 @@ _SCHEMA = (
         PRIMARY KEY (scope, folder, validity, uid),
         FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
+    """CREATE TABLE IF NOT EXISTS index_scans (
+        scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
+        newest INTEGER NOT NULL, completed_at REAL NOT NULL,
+        PRIMARY KEY (scope, folder), FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
+    )""",
     """CREATE TABLE IF NOT EXISTS index_embeddings (
         scope INTEGER NOT NULL, hash TEXT NOT NULL, profile TEXT NOT NULL, generation INTEGER NOT NULL,
         attempted REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +142,30 @@ def _move_receipts(db, owner, account, binding):
     """Return canonical destination copy IDs acknowledged by ISH."""
     return {(mailbox_name_key(folder), validity, uid)
             for folder, validity, uid in db.execute(_MOVE_RECEIPTS, (owner, account, binding, binding))}
+
+
+def moved_messages(db, scope, name, validity, first, last):
+    """Reuse exact source inputs for destinations identified by native MOVE receipts."""
+    rows = db.execute(
+        """SELECT i.destination_uid, c.payload
+           FROM index_scopes s
+           JOIN sorting_previews v ON v.owner_id=s.owner AND v.account_id=s.account
+           JOIN sorting_operations op ON op.preview_id=v.id AND op.account_id=s.account
+           JOIN sorting_items i ON i.operation_id=op.id
+           JOIN sorting_proposals p ON p.preview_id=v.id AND p.id=i.proposal_id
+           JOIN index_observations o ON o.scope=s.id AND o.folder=(CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END)
+             AND o.validity=p.uidvalidity AND o.uid=p.uid
+           JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
+           WHERE s.id=? AND (op.binding=s.binding OR EXISTS (
+               SELECT 1 FROM sorting_binding_aliases a
+               WHERE a.historical_binding=op.binding AND a.canonical_binding=s.binding))
+           AND (CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END)=?
+           AND p.destination_uidvalidity=? AND i.destination_uid BETWEEN ? AND ?
+           AND i.status IN ('acknowledged', 'applied', 'flags_unverified')
+           GROUP BY i.destination_uid HAVING COUNT(DISTINCT c.payload)=1""",
+        (scope, name, validity, first, last),
+    )
+    return {uid: Message(uid, *json.loads(payload)) for uid, payload in rows}
 
 
 def examples_in_scope(db, scope, snapshot, owner, account):
@@ -266,3 +295,19 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
             if current_scope != scope or latest != evidence:
                 raise PreviewError("correction_evidence_unavailable")
             db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))
+
+
+def cached_messages(db, scope, folder, validity, newest, uids):
+    """Resolve immutable UID observations only in the verified mailbox generation."""
+    if scope is None or not uids:
+        return {}
+    placeholders = ",".join("?" for _ in uids)
+    rows = db.execute(
+        f"""SELECT o.uid, c.payload FROM index_observations o
+            JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
+            JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
+            WHERE o.scope=? AND o.folder=? AND o.validity=? AND o.uid IN ({placeholders})
+            AND f.validity=o.validity AND f.disappeared=0 AND f.newest<=?""",
+        (scope, mailbox_name_key(folder), validity, *uids, newest),
+    )
+    return {uid: Message(uid, *json.loads(payload)) for uid, payload in rows}

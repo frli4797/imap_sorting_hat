@@ -5,6 +5,17 @@ const reasons = {
   disallowed_destination: "Destination unavailable",
   same_folder: "Same source and destination",
   message_unavailable: "Message unavailable",
+  message_read: "Already read",
+  message_deleted: "Marked for deletion",
+  model_missing: "Waiting for a published model",
+  model_incompatible: "Published model is incompatible",
+  model_corrupt: "Published model is unavailable",
+  vector_unavailable: "Waiting for a verified embedding",
+  index_stale: "Indexed copy needs verification",
+  index_message_too_large: "Message exceeds the indexing limit",
+  outside_sources: "Outside automatic sorting sources",
+  training_destinations_changed: "Training destinations changed",
+  training_generation_changed: "Training folder identity changed",
 };
 const receivedTime = new Intl.DateTimeFormat(undefined, {
   year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",

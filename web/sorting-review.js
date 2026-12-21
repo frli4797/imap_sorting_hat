@@ -7,6 +7,12 @@ export function createSortingReview({ onSessionExpired }) {
   const previewButton = document.querySelector("#preview-button");
   const previewStatus = document.querySelector("#preview-status");
   const previewResults = document.querySelector("#preview-results");
+  const coverage = document.querySelector("#preview-coverage");
+  const coverageFolders = document.querySelector("#preview-coverage-folders");
+  const pagination = document.querySelector("#preview-pages");
+  const previousPage = document.querySelector("#previous-page");
+  const nextPage = document.querySelector("#next-page");
+  let pageCursors = [null];
   const inbox = document.querySelector("#inbox");
   const filterPanel = document.querySelector("#preview-filters");
   const filterButtons = [...filterPanel.querySelectorAll("button[data-filter]")];
@@ -62,7 +68,7 @@ export function createSortingReview({ onSessionExpired }) {
     updateSelection();
   }
 
-  previewButton.addEventListener("click", async () => {
+  async function loadPage(cursors) {
     if (!selection?.id) return;
     const selected = selection.id;
     const controller = new AbortController();
@@ -72,7 +78,7 @@ export function createSortingReview({ onSessionExpired }) {
     previewStatus.textContent = "Running read-only preview…";
     resetInbox();
     try {
-      const response = await accountApi.preview(selected, controller.signal);
+      const response = await accountApi.preview(selected, controller.signal, cursors.at(-1));
       if (pendingPreview !== controller) return;
       if (response.status === 401) {
         onSessionExpired();
@@ -86,13 +92,36 @@ export function createSortingReview({ onSessionExpired }) {
       }
       if (result.account_id !== selected) throw new Error("Unexpected preview account.");
       latestPreview = result;
+      pageCursors = cursors;
+      pagination.hidden = cursors.length === 1 && !result.next_after;
+      previousPage.disabled = cursors.length === 1;
+      nextPage.disabled = !result.next_after;
       previewButton.textContent = "Refresh preview";
       const { examined, proposed, skipped } = result.counts;
-      const summary = examined
+      let summary = examined
         ? `${examined} examined · ${proposed} proposed · ${skipped} skipped.`
-        : "No unread messages found in the preview.";
+        : result.coverage ? "No indexed messages on this page." : "No unread messages found in the preview.";
+      if (result.coverage) {
+        const stale = result.coverage.some((folder) => folder.status === "stale");
+        const partial = !result.coverage.length || result.coverage.some((folder) => folder.status === "partial");
+        if (stale) summary += " Some mailbox coverage is stale.";
+        if (partial) summary += " Index coverage is incomplete.";
+        coverage.hidden = !result.coverage.length;
+        coverageFolders.replaceChildren(...result.coverage.map((folder) => {
+          const row = document.createElement("li");
+          const scan = folder.last_success_at
+            ? new Date(folder.last_success_at).toLocaleString()
+            : "No complete scan recorded";
+          const verified = folder.live_checked ? "Live folder checked" : "From index";
+          row.textContent = `${folder.folder} · ${folder.status} · ${scan} · ${verified}`;
+          return row;
+        }));
+        if (result.model_status !== "ready") {
+          summary += ` Predictions unavailable (${result.model_status.replaceAll("_", " ")}).`;
+        }
+      }
       previewStatus.textContent = summary + (result.limit_reached ? " A preview limit was reached." : "");
-      previewStatus.classList.toggle("sr-only", Boolean(examined && !result.limit_reached));
+      previewStatus.classList.toggle("sr-only", Boolean(examined && !result.limit_reached && !result.coverage));
       previewResults.replaceChildren(...result.decisions.map(
         (item, index) => messageRow(item, index, selectProposal),
       ));
@@ -114,7 +143,11 @@ export function createSortingReview({ onSessionExpired }) {
         previewButton.disabled = false;
       }
     }
-  });
+  }
+
+  previewButton.addEventListener("click", () => loadPage([null]));
+  previousPage.addEventListener("click", () => loadPage(pageCursors.slice(0, -1)));
+  nextPage.addEventListener("click", () => loadPage([...pageCursors, latestPreview.next_after]));
 
   function operationStorageKey(id) {
     return `ish-move-operation:${id}`;
@@ -131,7 +164,9 @@ export function createSortingReview({ onSessionExpired }) {
     latestPreview = null;
     dismissConfirmation();
     selectedProposals.clear();
-    inbox.hidden = filterPanel.hidden = true;
+    inbox.hidden = filterPanel.hidden = pagination.hidden = coverage.hidden = true;
+    coverage.open = false;
+    coverageFolders.replaceChildren();
     previewResults.replaceChildren();
     showFilter("all");
     updateSelection();
