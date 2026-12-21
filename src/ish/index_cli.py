@@ -12,7 +12,9 @@ from threading import Event
 import time
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
-from .account_indexing import EMBEDDINGS_PER_PASS, PASS_SECONDS, index_account, recovery_adapter
+from .account_indexing import (
+    EMBEDDINGS_PER_PASS, PASS_SECONDS, POLL_EMBEDDINGS_PER_PASS, index_account, recovery_adapter,
+)
 from .account_registry import AccountRegistry
 from .index_library import confirm_correction, indexed_examples
 from .preview_runner import PreviewError, run_bounded
@@ -27,7 +29,7 @@ def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
         try:
             result = run_bounded(
                 "ish.index_cli", [str(registry.path), owner, account, str(key_file) if key_file else None, limit],
-                timeout=PASS_SECONDS + 5,
+                timeout=PASS_SECONDS + (35 if key_file else 5),
             )
         except PreviewError as exc:
             result = {"status": exc.code}
@@ -37,7 +39,8 @@ def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
         LOGGER.info("Account %s %s", account, json.dumps(result))
         snapshot = AccountConfigurationService(registry).resolve(owner, account, require_imported=True)
         interval = snapshot.automation["poll_interval_seconds"]
-        stopped.wait(max(0, interval - (time.monotonic() - started)))
+        delay = .1 if result.get("backlog") else interval - (time.monotonic() - started)
+        stopped.wait(max(.1, delay))
     return 0
 
 
@@ -55,6 +58,8 @@ def main(argv):
         work.add_argument("--allow-provider", action="store_true", help="Allow the selected embedding provider")
         work.add_argument("--embedding-key-file", type=Path, help="Private file containing the provider key")
         work.add_argument("--embedding-limit", type=int, help="Maximum provider attempts per pass")
+    reset = commands.add_parser("reset-provider", help="Resume paid requests after fixing a provider stop")
+    reset.add_argument("--embedding-key-file", type=Path, required=True)
     commands.add_parser("observations", help="List copy IDs and label states")
     confirm = commands.add_parser("confirm", help="Record a verified manual move as a label correction")
     confirm.add_argument("--previous", type=int, required=True, help="Observation ID in the former folder")
@@ -67,8 +72,9 @@ def main(argv):
             key_file = args.embedding_key_file
             limit = args.embedding_limit
             if args.allow_provider:
-                if key_file is None or limit is None or not 1 <= limit <= EMBEDDINGS_PER_PASS:
-                    parser.error(f"--allow-provider requires a key file and a limit from 1 to {EMBEDDINGS_PER_PASS}")
+                maximum = EMBEDDINGS_PER_PASS if args.command == "once" else POLL_EMBEDDINGS_PER_PASS
+                if key_file is None or limit is None or not 1 <= limit <= maximum:
+                    parser.error(f"--allow-provider requires a key file and a limit from 1 to {maximum}")
             elif key_file is not None or limit is not None:
                 parser.error("Embedding provider options require --allow-provider")
             stopped = Event()
@@ -76,7 +82,11 @@ def main(argv):
                 signal.signal(signum, lambda *_: stopped.set())
             return _poll(registry, args.owner, args.account, stopped, once=args.command == "once",
                          key_file=key_file, limit=limit or 0)
-        if args.command == "observations":
+        if args.command == "reset-provider":
+            from .embedding_recovery import reset_provider_stop
+
+            reset_provider_stop(registry, args.owner, args.account, args.embedding_key_file)
+        elif args.command == "observations":
             for copy in indexed_examples(registry, args.owner, args.account):
                 print(json.dumps({"id": copy.observation_id, "folder": copy.folder, "uidvalidity": copy.uidvalidity,
                                   "uid": copy.uid, "absent_checks": copy.absent_checks,
@@ -97,8 +107,8 @@ def _worker():
     logging.disable(logging.CRITICAL)
     path, owner, account, key_file, limit = json.load(sys.stdin)
     try:
-        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
-        result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embedding=ensure)
+        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit, batch=True)
+        result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embeddings=ensure)
     except PreviewError as exc:
         result = {"status": exc.code}
     except Exception:

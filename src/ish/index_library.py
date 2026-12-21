@@ -56,6 +56,11 @@ _SCHEMA = (
         high_water INTEGER NOT NULL, completed_high INTEGER, completed_at REAL,
         PRIMARY KEY (scope, folder), FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
+    """CREATE TABLE IF NOT EXISTS index_embedding_priority (
+        scope INTEGER NOT NULL, hash TEXT NOT NULL, priority INTEGER NOT NULL,
+        PRIMARY KEY (scope, hash),
+        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash)
+    ) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS index_embeddings (
         scope INTEGER NOT NULL, hash TEXT NOT NULL, profile TEXT NOT NULL, generation INTEGER NOT NULL,
         attempted REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
@@ -294,7 +299,18 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
             latest = _correction_evidence(db, current_scope, current, owner, account, previous, replacement)
             if current_scope != scope or latest != evidence:
                 raise PreviewError("correction_evidence_unavailable")
+            initialize_library(db)
             db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))
+            key, = db.execute("SELECT hash FROM index_observations WHERE scope=? AND id=?",
+                              (scope, replacement)).fetchone()
+            prioritize_embedding(db, scope, key, 1)
+
+
+def prioritize_embedding(db, scope, key, priority):
+    """Promote work while retaining any higher priority already recorded."""
+    db.execute("""INSERT INTO index_embedding_priority VALUES (?, ?, ?)
+                  ON CONFLICT(scope, hash) DO UPDATE SET priority=MIN(priority, excluded.priority)""",
+               (scope, key, priority))
 
 
 def cached_messages(db, scope, folder, validity, newest, uids):

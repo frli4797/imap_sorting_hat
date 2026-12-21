@@ -14,16 +14,19 @@ from .account_registry import ensure_archive_input_index
 from .embedding_recovery import ConflictingVectors
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .index_library import destination_policy, initialize_library, moved_messages, scoped_id
+from .index_library import destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id
 from .message import Message
 from .preview_runner import PreviewError
 
 PASS_SECONDS = 60
 FOLDERS_PER_PASS = 12
 UID_WINDOW = 2048
-FETCH_BATCH = 8
+FETCH_BATCH = 40
+FETCH_BYTES = 8 * 1024 * 1024
 MESSAGE_BYTES = 4 * 1024 * 1024
 EMBEDDINGS_PER_PASS = 16
+POLL_EMBEDDINGS_PER_PASS = 64
+_EMBEDDING_QUEUE = 256
 _FIELDS = [field.replace(b"BODY[", b"BODY.PEEK[", 1) for field in (HEADER_KEY, BODY_KEY)]
 
 
@@ -47,33 +50,46 @@ def _read_window(imap, first, last, known, deadline, *, ascending):
         raise PreviewError("index_search_incomplete")
     uids = sorted(set(uids), reverse=not ascending)
     # Known UIDs cost no body fetch. Stop just before the first unprocessed UID.
-    missing = [uid for uid in uids if uid not in known]
-    if len(missing) > FETCH_BATCH:
-        boundary = missing[FETCH_BATCH]
-        if ascending:
-            last = boundary - 1
-        else:
-            first = boundary + 1
-        uids = [uid for uid in uids if first <= uid <= last]
-        missing = missing[:FETCH_BATCH]
-    messages, oversized = {}, []
-    if missing:
+    unobserved = [uid for uid in uids if uid not in known]
+    candidates = unobserved[:FETCH_BATCH]
+    messages, oversized, missing = {}, [], []
+    expected = 0
+    boundary = None
+    if candidates:
         time_remaining(deadline)
-        sizes = imap.fetch(missing, ["RFC822.SIZE"])
-        for uid in missing:
+        sizes = imap.fetch(candidates, ["RFC822.SIZE"])
+        for uid in candidates:
             size = sizes.get(uid, {}).get(b"RFC822.SIZE")
             if type(size) is not int or size < 0:
                 raise PreviewError("index_fetch_incomplete")
             if size > MESSAGE_BYTES:
                 oversized.append(uid)
-        missing = [uid for uid in missing if uid not in oversized]
+                continue
+            # The header-field literal overlaps the full RFC822 body.
+            if expected + 2 * size > FETCH_BYTES:
+                boundary = uid
+                break
+            missing.append(uid)
+            expected += 2 * size
+        if boundary is None and len(unobserved) > FETCH_BATCH:
+            boundary = unobserved[FETCH_BATCH]
+    if candidates and boundary is not None:
+        if ascending:
+            last = boundary - 1
+        else:
+            first = boundary + 1
+        uids = [uid for uid in uids if first <= uid <= last]
     if missing:
         time_remaining(deadline)
         parts = imap.fetch(missing, _FIELDS)
+        actual = 0
         for uid in missing:
             raw = {key.replace(b'"', b""): value for key, value in parts.get(uid, {}).items()}
             if not all(type(raw.get(key)) is bytes and len(raw[key]) <= MESSAGE_BYTES
                        for key in (HEADER_KEY, BODY_KEY)) or len(raw[BODY_KEY]) < sizes[uid][b"RFC822.SIZE"]:
+                raise PreviewError("index_fetch_incomplete")
+            actual += len(raw[HEADER_KEY]) + len(raw[BODY_KEY])
+            if actual > FETCH_BYTES:
                 raise PreviewError("index_fetch_incomplete")
             messages[uid] = parse_message(raw)
     return first, last, uids, messages, oversized
@@ -112,12 +128,15 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
     return scope, [(name, folders[name]) for (name,) in order]
 
 
-def _begin_folder(registry, scope, name):
+def _begin_folder(registry, scope, name, *, rotate):
     """Rotate even after a timeout so another folder can run next."""
     with registry._connect() as db:
-        db.execute("UPDATE index_folders SET attempted=?, verified=0 WHERE scope=? AND name=?", (time.time(), scope, name))
+        if rotate:
+            db.execute("UPDATE index_folders SET attempted=?, verified=0 WHERE scope=? AND name=?",
+                       (time.time(), scope, name))
         return db.execute(
-            """SELECT f.validity, f.newest, f.history, f.disappeared, COALESCE(c.high_water, f.newest)
+            """SELECT f.validity, f.newest, f.history, f.disappeared,
+                      COALESCE(c.high_water, f.newest), c.completed_high
                FROM index_folders f LEFT JOIN index_coverage c
                  ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
                WHERE f.scope=? AND f.name=?""", (scope, name),
@@ -142,6 +161,8 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
                                      (scope, key)).fetchone()[0]) != json.loads(payload):
                 raise PreviewError("index_content_conflict")
+            if not reconcile:
+                prioritize_embedding(db, scope, key, 0)
             db.execute(
                 """INSERT INTO index_observations (scope, folder, validity, uid, hash, first_seen)
                    VALUES (?, ?, ?, ?, ?, ?)""", (scope, name, validity, uid, key, now),
@@ -197,25 +218,29 @@ def _record_coverage(db, scope, folder, validity, observed, high_water, history,
         )
 
 
-def _index_folder(registry, owner, account, revision, imap, scope, name, folder, deadline):
-    """Give arrivals and a repeating historical sweep separate budgets."""
-    previous_validity, observed, history, disappeared, previous_high = _begin_folder(registry, scope, name)
+def _index_folder(registry, owner, account, revision, imap, scope, name, folder, deadline, *, sweep):
+    """Run one arrival or historical chunk without crossing an unprocessed UID."""
+    previous_validity, observed, history, disappeared, previous_high, completed = _begin_folder(
+        registry, scope, name, rotate=not sweep,
+    )
     validity, newest = _select(imap, folder, deadline)
     if disappeared and previous_validity == validity:
         raise PreviewError("uidvalidity_reused")
     if previous_validity != validity:
-        observed, history = newest, newest
+        observed, history, completed = newest, newest, None
     elif newest < max(observed, previous_high):
         raise PreviewError("uidnext_regressed")
     verified_high = newest
     history = history or newest
     count, errors = 0, []
     windows = []
-    if newest - observed > FETCH_BATCH:
-        windows.append(("tail", max(observed + 1, newest - UID_WINDOW + 1), newest))
-    if newest > observed:
-        windows.append(("arrivals", observed + 1, min(newest, observed + UID_WINDOW)))
-    windows.append(("history", max(1, history - UID_WINDOW + 1), history))
+    if sweep:
+        windows.append(("history", max(1, history - UID_WINDOW + 1), history))
+    else:
+        if newest - observed > FETCH_BATCH:
+            windows.append(("tail", max(observed + 1, newest - UID_WINDOW + 1), newest))
+        if newest > observed:
+            windows.append(("arrivals", observed + 1, min(newest, observed + UID_WINDOW)))
     for lane, low, high in windows:
         with registry._connect(read_only=True) as db:
             known = {uid for (uid,) in db.execute(
@@ -253,10 +278,14 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
         count += len(messages)
         if oversized:
             errors.append("index_message_too_large")
-    return count, errors
+    progressed = bool(windows) and not errors and (
+        observed < verified_high or (sweep and history > 0 and completed is None)
+    )
+    return count, errors, progressed
 
 
-def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile, ensure_embedding):
+def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile,
+                        ensure_embedding, ensure_embeddings):
     """Retry a bounded queue and invalidate completions when activation changes."""
     profile_args = registry, owner, account, binding
     selection = select_profile(*profile_args) if select_profile else None
@@ -267,50 +296,77 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         db.execute("BEGIN IMMEDIATE")
         scoped_id(db, registry, owner, account, revision=revision)
         ensure_archive_input_index(db)
-        pending = db.execute(
-            """SELECT c.hash, c.payload FROM index_content c LEFT JOIN index_embeddings e
-               ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
-               WHERE c.scope=? AND COALESCE(e.completed, 0)=0
-               ORDER BY COALESCE(e.attempted, 0), c.hash LIMIT ?""",
-            (profile, generation, scope, EMBEDDINGS_PER_PASS),
-        ).fetchall()
+        queue = """SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
+                          COALESCE(e.attempted, 0) AS attempted
+                   FROM index_content c LEFT JOIN index_embeddings e
+                   ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
+                   LEFT JOIN index_embedding_priority p ON p.scope=c.scope AND p.hash=c.hash
+                   WHERE c.scope=? AND COALESCE(e.completed, 0)=0"""
+        if ensure_embeddings is not None:
+            # Give each lane space in the sample so blocked inputs cannot hide another lane.
+            pending = db.execute(
+                f"""WITH pending AS ({queue})
+                    SELECT hash, payload, priority FROM (
+                        SELECT * FROM pending WHERE priority=0 ORDER BY attempted, hash LIMIT ?
+                    ) UNION ALL SELECT hash, payload, priority FROM (
+                        SELECT * FROM pending WHERE priority=1 ORDER BY attempted, hash LIMIT ?
+                    ) UNION ALL SELECT hash, payload, priority FROM (
+                        SELECT * FROM pending WHERE priority=2 ORDER BY attempted, hash LIMIT ?
+                    )""",
+                (profile, generation, scope, POLL_EMBEDDINGS_PER_PASS, POLL_EMBEDDINGS_PER_PASS, _EMBEDDING_QUEUE),
+            ).fetchall()
+        else:
+            pending = [(key, payload, priority) for key, payload, priority, _ in db.execute(
+                f"{queue} ORDER BY priority, attempted, c.hash LIMIT ?",
+                (profile, generation, scope, EMBEDDINGS_PER_PASS),
+            )]
         db.executemany(
             """INSERT INTO index_embeddings (scope, hash, profile, generation, attempted) VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(scope, hash, profile, generation) DO UPDATE SET attempted=excluded.attempted""",
-            ((scope, key, profile, generation, time.time()) for key, _ in pending),
+            ((scope, key, profile, generation, time.time()) for key, _, _ in pending),
         )
     counts = dict(reused=0, created=0)
     issues = set()
-    for key, payload in pending if ensure_embedding is not None else ():
+    results = {}
+    if ensure_embeddings is not None and pending:
+        try:
+            results, issues = ensure_embeddings(
+                registry=registry, owner=owner, account=account, binding=binding,
+                profile=profile, generation=generation,
+                candidates=[(key, Message(None, *json.loads(payload)), priority)
+                            for key, payload, priority in pending],
+            )
+        except ConfigurationError:
+            issues.add("embedding_credential_rejected")
+        except Exception:
+            issues.add("embedding_request_failed")
+    for key, payload, _ in pending if ensure_embedding is not None else ():
         if select_profile(*profile_args) != selection:
             break
         try:
             message = Message(None, *json.loads(payload))
-            result = ensure_embedding(
+            results[key] = ensure_embedding(
                 registry=registry, owner=owner, account=account, binding=binding,
                 msg_hash=message.hash(), message=message, profile=profile,
             )
         except ConflictingVectors:
             issues.add("vector_conflict")
-            continue
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
-            continue
         except Exception:
-            # Exception details may include message content or credentials.
             issues.add("embedding_request_failed")
-            continue
-        if result in counts:
-            with registry._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                scoped_id(db, registry, owner, account, revision=revision)
-                if select_profile(*profile_args) != selection:
-                    break
-                db.execute(
+    completed = [(key, result) for key, result in results.items() if result in counts]
+    if completed:
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            scoped_id(db, registry, owner, account, revision=revision)
+            if select_profile(*profile_args) == selection:
+                db.executemany(
                     "UPDATE index_embeddings SET completed=1 WHERE scope=? AND hash=? AND profile=? AND generation=?",
-                    (scope, key, profile, generation),
+                    ((scope, key, profile, generation) for key, _ in completed),
                 )
-            counts[result] += 1
+                for _, result in completed:
+                    counts[result] += 1
     current = select_profile(*profile_args)
     return _embedding_counts(registry, scope, current, counts if current == selection else {}), issues
 
@@ -327,7 +383,7 @@ def _embedding_counts(registry, scope, selection, counts):
     return counts | {"pending": count}
 
 
-def recovery_adapter(*, key_file=None, limit=0):
+def recovery_adapter(*, key_file=None, limit=0, batch=False):
     """Wire the sibling service with an optional explicitly bounded provider."""
     try:
         from .embedding_recovery import EmbeddingService, training_profile_selection
@@ -343,11 +399,11 @@ def recovery_adapter(*, key_file=None, limit=0):
         service = EmbeddingService(prepare=openai_provider(key_file), allow_provider=True, limit=limit)
     else:
         service = EmbeddingService()
-    return training_profile_selection, service.ensure_embedding
+    return training_profile_selection, service.ensure_embeddings if batch else service.ensure_embedding
 
 
 def index_account(registry, owner, account, *, connection=account_connection,
-                  select_profile=None, ensure_embedding=None):
+                  select_profile=None, ensure_embedding=None, ensure_embeddings=None):
     """Index without opening embedding credentials or authorizing mailbox changes."""
     service = AccountConfigurationService(registry)
     try:
@@ -356,34 +412,48 @@ def index_account(registry, owner, account, *, connection=account_connection,
             config, revision = service.network_config(owner, account, require_imported=True)
             binding = mailbox_binding(config)
             deadline = time.monotonic() + PASS_SECONDS
-            indexed, errors = 0, []
+            indexed, errors, backlog = 0, [], False
             with connection(config, deadline) as imap:
                 scope, folders = _discover(registry, owner, account, revision, imap, config, deadline)
-                for name, folder in folders:
-                    try:
-                        added, issues = _index_folder(
-                            registry, owner, account, revision, imap, scope, name, folder, deadline,
-                        )
-                        indexed += added
-                        errors.extend(issues)
-                    except (OSError, IMAPClientError, ValueError, RecursionError):
-                        errors.append("index_folder_read_failed")
-                    except PreviewError as exc:
-                        if exc.code in ("deadline_exceeded", "configuration_changed"):
-                            raise
-                        errors.append(exc.code)
+                failed = set()
+                for sweep in (False, True):
+                    for name, folder in folders:
+                        if name in failed:
+                            continue
+                        try:
+                            added, issues, more = _index_folder(
+                                registry, owner, account, revision, imap, scope, name, folder, deadline, sweep=sweep,
+                            )
+                            indexed += added
+                            backlog |= more
+                            errors.extend(issues)
+                            if issues:
+                                failed.add(name)
+                        except (OSError, IMAPClientError, ValueError, RecursionError):
+                            failed.add(name)
+                            errors.append("index_folder_read_failed")
+                        except PreviewError as exc:
+                            if exc.code in ("deadline_exceeded", "configuration_changed"):
+                                raise
+                            failed.add(name)
+                            errors.append(exc.code)
             embeddings, embedding_issues = _process_embeddings(
-                registry, owner, account, scope, binding, revision, select_profile, ensure_embedding,
+                registry, owner, account, scope, binding, revision, select_profile, ensure_embedding, ensure_embeddings,
             )
+            backlog |= bool(embeddings["pending"] and (embeddings.get("created") or embeddings.get("reused")))
             errors.extend(embedding_issues)
             with registry._connect(read_only=True) as db:
+                backlog |= db.execute(
+                    "SELECT 1 FROM index_folders WHERE scope=? AND listed=1 AND attempted=0 LIMIT 1", (scope,),
+                ).fetchone() is not None
                 gaps, = db.execute(
                     """SELECT COUNT(*) FROM index_gaps g JOIN index_folders f
                        ON f.scope=g.scope AND f.name=g.folder AND f.validity=g.validity
                        WHERE g.scope=? AND f.listed=1""", (scope,),
                 ).fetchone()
             return {"status": "partial" if errors or gaps else "complete", "indexed": indexed,
-                    "issues": sorted(set(errors)), "oversized_pending": gaps, "embeddings": embeddings}
+                    "issues": sorted(set(errors)), "oversized_pending": gaps, "embeddings": embeddings,
+                    "backlog": backlog}
     except (ConfigurationError, PreviewError) as exc:
         return {"status": exc.code}
     except (OSError, IMAPClientError, sqlite3.Error, ValueError):

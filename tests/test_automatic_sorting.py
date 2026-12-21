@@ -68,7 +68,9 @@ def index_sources(fixture, index):
     for folder in configured:
         name = mailbox_name_key(folder)
         for _ in range(8):
-            _index_folder(fixture.registry, owner, account, config.revision, mailbox, scope, name, folder, deadline)
+            for sweep in (False, True):
+                _index_folder(fixture.registry, owner, account, config.revision, mailbox, scope, name, folder,
+                              deadline, sweep=sweep)
             with fixture.registry._connect(read_only=True) as db:
                 history, = db.execute("SELECT history FROM index_folders WHERE scope=? AND name=?", (scope, name)).fetchone()
             if not history:

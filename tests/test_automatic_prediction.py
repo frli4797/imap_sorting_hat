@@ -97,3 +97,21 @@ def test_incomplete_or_invalid_peek_does_not_produce_input(problem):
     else:
         with pytest.raises(PreviewError, match="index_fetch_incomplete"):
             _read(imap)
+
+
+def test_index_body_batch_stops_at_byte_budget_without_skipping_uid():
+    """Probe only missing metadata and leave the first deferred UID for the next chunk."""
+    imap = Mock()
+    imap.search.return_value = [1, 2, 3, 4]
+    body = HEADER + b"x" * (MESSAGE_BYTES - len(HEADER))
+
+    def fetch(uids, fields):
+        if fields == ["RFC822.SIZE"]:
+            assert uids == [2, 3, 4]
+            return {uid: {b"RFC822.SIZE": len(body)} for uid in uids}
+        assert fields == PEEK_FIELDS and uids == [2]
+        return {2: {BODY_KEY: body, HEADER_KEY: HEADER}}
+
+    imap.fetch.side_effect = fetch
+    first, last, uids, messages, oversized = _read_window(imap, 1, 4, {1}, monotonic() + 10, ascending=True)
+    assert (first, last, uids, list(messages), oversized) == (1, 2, [1, 2], [2], [])

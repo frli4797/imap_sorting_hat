@@ -171,6 +171,7 @@ destination_folders: [Filed/0, Filed/1]
             assert base_url == "https://api.openai.com/v1"
             assert max_retries == 0
             self.embeddings = self
+            self.with_raw_response = self
             self.http_client = http_client
 
         def __enter__(self):
@@ -187,7 +188,9 @@ destination_folders: [Filed/0, Filed/1]
             items = [] if len(calls) == 2 else [
                 SimpleNamespace(index=i, embedding=[0.25] * 1536) for i in range(len(input))
             ]
-            return SimpleNamespace(model=model, data=items[::-1])
+            return SimpleNamespace(
+                headers={}, parse=lambda: SimpleNamespace(model=model, data=items[::-1]),
+            )
 
     monkeypatch.setattr("openai.OpenAI", Provider)
     key_file = tmp_path / "key"
@@ -210,6 +213,10 @@ destination_folders: [Filed/0, Filed/1]
 
     assert main(run) == 1
     assert "Previously committed" in capsys.readouterr().err
+    from ish import provider_budget
+
+    clock = provider_budget.time.time
+    monkeypatch.setattr(provider_budget.time, "time", lambda: clock() + 10)
     assert main(run) == 0
     assert calls.count(calls[0]) == 1
     assert calls.count(calls[1]) == 1

@@ -144,7 +144,7 @@ def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
     registry, account = register_index_account(tmp_path, monkeypatch)
     mailbox = synthetic_mailbox()
     folder = DESTINATIONS[0]
-    for i in range(30):
+    for i in range(120):
         mailbox.append(folder, FakeMailboxMessage(str(i), "a@example.test", "", "Synthetic"))
     original_fetch = mailbox.fetch
 
@@ -615,11 +615,13 @@ def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, mo
         def wait(self, delay):
             times.append(delay)
 
+    backlog = False
+
     def invoke(module, args, *, timeout):
         assert module == "ish.index_cli"
         assert args == [str(registry.path), "owner", account, None, 0]
         assert timeout == index_cli.PASS_SECONDS + 5
-        return {"status": "complete"}
+        return {"status": "complete", "backlog": backlog}
 
     monkeypatch.setattr(index_cli, "run_bounded", invoke)
     monkeypatch.setattr(index_cli.time, "monotonic", lambda: 200)
@@ -630,6 +632,11 @@ def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, mo
         snapshot = service.resolve("owner", account)
         assert not snapshot.automation["automatic_sorting"]
         service.update("owner", account, snapshot.revision, dict(poll_interval_seconds=90))
+
+    backlog = True
+    times.clear()
+    assert index_cli._poll(registry, "owner", account, StopAfterFirstWait(), once=False) == 0
+    assert times == [0.1]
 
 
 def test_arrival_tail_does_not_skip_the_contiguous_cursor(tmp_path, monkeypatch):
@@ -642,7 +649,7 @@ def test_arrival_tail_does_not_skip_the_contiguous_cursor(tmp_path, monkeypatch)
         mailbox.append(folder, FakeMailboxMessage(f"History {i}", "a@example.test", "", "Synthetic"))
     run_pass(registry, account, mailbox)
     arrivals = {mailbox.append(folder, FakeMailboxMessage(f"Arrival {i}", "a@example.test", "", "Synthetic"))
-                for i in range(25)}
+                for i in range(145)}
     run_pass(registry, account, mailbox)
 
     def indexed_uids():

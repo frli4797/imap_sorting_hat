@@ -18,6 +18,8 @@ from .account_registry import ensure_archive_input_index
 from .db import LEGACY_EMBEDDING_PROFILE
 from .embedding_compatibility import LEGACY_INPUT, PROFILES, STRUCTURED_INPUT
 from .message import Message
+from . import provider_budget
+from .provider_budget import ProviderCall, ProviderRejected, ProviderResponse
 from .training_library import TrainingConflict, _identity, _library_exists
 from .training_vectors import inspect_vector
 
@@ -436,13 +438,35 @@ class EmbeddingRecovery:
                     scope = selection
                     self._check_batch(db, library, pending)
                     call = prepare(db, self.owner, self.account, self.profile) if prepare else embed
+                    lease = None
+                    if isinstance(call, ProviderCall):
+                        tokens = [len(text.encode("utf-8")) for _, text in pending.values()]
+                        allowance, issue = provider_budget.capacity(db, call.credential, fresh=False)
+                        if issue:
+                            raise ValueError(f"{issue}. Previously committed batches remain available.")
+                        if max(tokens) > 8192 or sum(tokens) > allowance:
+                            raise ValueError("Embedding token allowance exceeded. Use a smaller valid batch.")
+                        lease = provider_budget.reserve(db, sum(tokens))
                     token = _claim(db, scope.id, self.profile, pending)
+                headers, issue = {}, None
                 try:
-                    matrix = self.profile.validate_matrix(
-                        call(self.profile, [text for _, text in pending.values()]), len(pending),
-                    )
+                    response = call(self.profile, [text for _, text in pending.values()])
+                    if isinstance(response, ProviderResponse):
+                        headers, response = response.headers, response.vectors
+                    matrix = self.profile.validate_matrix(response, len(pending))
+                except ProviderRejected as exc:
+                    headers, issue = exc.headers, exc.code
                 except Exception:
-                    raise ValueError("Embedding batch is uncertain. Previously committed batches remain available.") from None
+                    issue = "embedding_request_uncertain"
+                if lease:
+                    with self.registry._connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        provider_budget.finish(db, lease, call.credential, headers, issue)
+                        if issue and issue != "embedding_request_uncertain":
+                            db.execute("DELETE FROM embedding_claims WHERE scope_id=? AND profile=? AND token=?",
+                                       (scope.id, self.profile.id, token))
+                if issue:
+                    raise ValueError(f"{issue}. Previously committed batches remain available.")
                 with self._transaction(write=True) as (db, current, _, selection):
                     if current != library or selection != scope:
                         raise TrainingConflict("The training profile or mailbox changed during provider work.")
@@ -609,85 +633,223 @@ class EmbeddingService:
                                  msg_hash=msg_hash, message=message, profile=profile)
         if vector is not None:
             return "reused"
-        if not self._remaining or profile not in PROFILES or not _has_input(message, PROFILES[profile]):
+        if not self._remaining:
             return "pending"
+        results, _ = self.ensure_embeddings(
+            registry=registry, owner=owner, account=account, binding=binding, profile=profile,
+            candidates=[(msg_hash, message, 0)], strict=True,
+        )
+        return results.get(msg_hash, "pending")
+
+    def ensure_embeddings(self, *, registry, owner, account, binding, profile, candidates,
+                          generation=None, strict=False):
+        """Reuse every verified hit and request one bounded group of distinct misses."""
+        if profile not in PROFILES:
+            return {}, set()
+        profile = PROFILES[profile]
+        results, misses, issues = {}, {}, set()
+        with registry._connect(read_only=True) as db:
+            db.execute("BEGIN")
+            for key, message, priority in candidates:
+                try:
+                    scope, library = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                    if scope is None or (generation is not None and scope.generation != generation):
+                        return {}, set()
+                    if _candidate(db, scope.id, library, profile, message.hash(), message) is not None:
+                        results[key] = "reused"
+                    elif _has_input(message, profile):
+                        text, digest = _input(message, profile)
+                        if not _has_claim(db, scope.id, profile, digest):
+                            misses.setdefault(digest, []).append((key, message, priority, text))
+                        elif self._remaining:
+                            issues.add("embedding_request_uncertain")
+                except ConflictingVectors:
+                    if strict:
+                        raise
+                    issues.add("vector_conflict")
+                except TrainingConflict:
+                    if strict:
+                        raise
+                    issues.add("embedding_cache_invalid")
+        if not misses or not self._remaining:
+            return results, issues
         try:
             with AccountConfigurationService(registry).write_lock(owner, account):
-                return self._generate(registry, owner, account, binding, msg_hash, message, PROFILES[profile])
+                created, issue = self._generate_batch(registry, owner, account, binding, profile,
+                                                      scope, library, misses)
         except ConfigurationError as exc:
-            if exc.code != "configuration_busy":
-                raise
-            return "pending"
+            if exc.code == "configuration_busy":
+                return results, issues
+            raise
+        if issue:
+            issues.add(issue)
+        return results | created, issues
 
-    def _generate(self, registry, owner, account, binding, key, message, profile):
-        """Claim before calling the provider, then validate and commit in a second transaction."""
-        text, digest = _input(message, profile)
+    def _generate_batch(self, registry, owner, account, binding, profile, scope, library, misses):
+        """Reserve capacity and claim each input, then send without a registry writer."""
+        pending = {}
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            scope, library = self._resolve(db, owner, account, binding, key, message, profile.id)
-            if not scope:
-                return "pending"
-            if _candidate(db, scope.id, library, profile, key, message) is not None:
-                return "reused"
-            if _has_claim(db, scope.id, profile, digest):
-                return "pending"
+            # The account write lock covers profile activation, configuration and claim acknowledgement.
+            first = next(iter(misses.values()))[0][1]
+            if self._resolve(db, owner, account, binding, first.hash(), first, profile.id) != (scope, library):
+                return {}, None
             with self._budget_lock:
                 if not self._remaining:
-                    return "pending"
+                    return {}, None
+                reused = {}
+                available = {}
+                for digest, group in misses.items():
+                    for key, message, priority, text in group:
+                        current = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                        if current != (scope, library):
+                            return {}, None
+                        if _candidate(db, scope.id, library, profile, message.hash(), message) is not None:
+                            reused[key] = "reused"
+                        elif not _has_claim(db, scope.id, profile, digest):
+                            available.setdefault(digest, []).append((key, message, priority, text))
+                if not available:
+                    return reused, None
+                choices = []
+                for digest, group in available.items():
+                    priority = min(row[2] for row in group)
+                    # Use UTF-8 bytes as a conservative bound for byte-level tokens.
+                    upper_bound = len(group[0][3].encode("utf-8"))
+                    if 1 <= upper_bound <= 8192:
+                        choices.append((priority, digest, group, upper_bound))
+                size_issue = "embedding_input_too_large" if len(choices) < len(available) else None
+                if not choices:
+                    return reused, size_issue
+                choices.sort(key=lambda item: item[0])
                 call = self._prepare(db, owner, account, profile) if self._prepare else self._embed
-                self._remaining -= 1
-            token = _claim(db, scope.id, profile, (digest,))
+                fresh = choices[0][0] == 0
+                rate = isinstance(call, ProviderCall)
+                token_limit, issue = (provider_budget.capacity(db, call.credential, fresh=fresh)
+                                      if rate else (64_000, None))
+                if issue:
+                    return reused, issue
+                if fresh:
+                    choices = [choice for choice in choices if choice[0] == 0]
+                target = 20 if len(choices) <= 20 else 32 if len(choices) <= 48 else 64
+                total = 0
+                for _, digest, group, upper_bound in choices:
+                    if total + upper_bound <= token_limit:
+                        pending[digest] = group
+                        total += upper_bound
+                        if len(pending) >= min(target, self._remaining):
+                            break
+                if not pending:
+                    return reused, "embedding_rate_wait"
+                token = _claim(db, scope.id, profile, pending)
+                lease = provider_budget.reserve(db, total) if rate else None
+                self._remaining -= len(pending)
+
+        headers, issue = {}, None
         try:
-            matrix = profile.validate_matrix(call(profile, [text]), 1)
+            response = call(profile, [group[0][3] for group in pending.values()])
+            if isinstance(response, ProviderResponse):
+                headers, response = response.headers, response.vectors
+            matrix = profile.validate_matrix(response, len(pending))
+        except ProviderRejected as exc:
+            issue, headers = exc.code, exc.headers
         except Exception:
-            return "pending"
+            issue = "embedding_request_uncertain"
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = self._resolve(db, owner, account, binding, key, message, profile.id)
-            if current != (scope, library) or _input(message, profile) != (text, digest):
-                return "pending"
-            _finish(db, scope.id, profile, (digest,), token, matrix, "index")
-        return "created"
+            if lease:
+                provider_budget.finish(db, lease, call.credential, headers, issue)
+            if issue:
+                if issue != "embedding_request_uncertain":
+                    db.execute("DELETE FROM embedding_claims WHERE scope_id=? AND profile=? AND token=?",
+                               (scope.id, profile.id, token))
+                return reused, issue
+            for digest, group in pending.items():
+                for _, message, _, text in group:
+                    current = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                    if current != (scope, library) or _input(message, profile) != (text, digest):
+                        return {}, "embedding_request_uncertain"
+            _finish(db, scope.id, profile, pending, token, matrix, "index")
+        return reused | {
+            key: "created" if index == 0 else "reused"
+            for group in pending.values()
+            for index, (key, _, _, _) in enumerate(group)
+        }, size_issue
+
+
+def _openai_credential(db, owner, account, profile, key_file):
+    """Verify account access and find a separate provider credential."""
+    _, _, settings, imap_key, sorter, sealed_key = AccountConfigurationService._registered(db, owner, account)
+    operator_key, cipher = CredentialProvider._load_operator_key()
+    credentials = CredentialProvider(cipher)
+    if sorter is not None:
+        receipt, = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id=?",
+                              (account,)).fetchone()
+        credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
+    elif settings is not None and imap_key:
+        mailbox = json.loads(settings)
+        credentials.open(account, (mailbox["host"], mailbox["username"]), imap_key)
+    else:
+        raise TrainingConflict("Use an account whose registry key can be verified.")
+    if key_file:
+        secret = _read_embedding_key(key_file)
+    else:
+        if sorter is None or json.loads(sorter)["openai_model"] != profile.model:
+            raise TrainingConflict("Supply an embedding credential for the selected model.")
+        secret = credentials.open(account, embedding_identity(profile.model), sealed_key)
+    CredentialProvider.check_embedding_separation(operator_key, secret)
+    return secret
+
+
+def reset_provider_stop(registry, owner, account, key_file):
+    """Clear a resolved provider stop for the verified key without touching claims."""
+    with registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        secret = _openai_credential(db, owner, account, None, key_file)
+        provider_budget.clear_stop(db, _digest(secret.encode("utf-8")))
 
 
 def openai_provider(key_file=None):
     """Verify the mounted registry key and account credential before claiming billed work."""
     def prepare(db, owner, account, profile):
-        _, _, settings, imap_key, sorter, sealed_key = AccountConfigurationService._registered(db, owner, account)
-        operator_key, cipher = CredentialProvider._load_operator_key()
-        credentials = CredentialProvider(cipher)
-        if sorter is not None:
-            receipt, = db.execute("SELECT sealed_source FROM account_yaml_imports WHERE account_id=?",
-                                  (account,)).fetchone()
-            credentials.open(account, IMPORT_RECEIPT_IDENTITY, receipt)
-        elif settings is not None and imap_key:
-            mailbox = json.loads(settings)
-            credentials.open(account, (mailbox["host"], mailbox["username"]), imap_key)
-        else:
-            raise TrainingConflict("Use an account whose registry key can be verified.")
-        if key_file:
-            secret = _read_embedding_key(key_file)
-        else:
-            if sorter is None or json.loads(sorter)["openai_model"] != profile.model:
-                raise TrainingConflict("Supply an embedding credential for the selected model.")
-            secret = credentials.open(account, embedding_identity(profile.model), sealed_key)
-        CredentialProvider.check_embedding_separation(operator_key, secret)
-        return lambda selected, texts: _send_embeddings(secret, selected, texts)
+        secret = _openai_credential(db, owner, account, profile, key_file)
+        return ProviderCall(_digest(secret.encode("utf-8")),
+                            lambda selected, texts: _send_embeddings(secret, selected, texts))
 
     return prepare
 
 
 def _send_embeddings(secret, profile, texts):
     """Send only to the canonical endpoint with redirects and retries disabled."""
-    from openai import DefaultHttpxClient, OpenAI
+    from openai import APIStatusError, DefaultHttpxClient, OpenAI
 
     with OpenAI(api_key=secret, base_url=profile.endpoint, max_retries=0,
                 timeout=30, http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False)) as client:
-        response = client.embeddings.create(model=profile.model, input=texts)
-        items = sorted(response.data, key=lambda item: item.index)
-        if response.model != profile.model or [item.index for item in items] != list(range(len(texts))):
-            raise ValueError("The provider did not return the selected model and batch.")
-        return [item.embedding for item in items]
+        try:
+            raw = client.embeddings.with_raw_response.create(model=profile.model, input=texts)
+        except APIStatusError as exc:
+            status = exc.status_code
+            codes = {code for code in (exc.code, exc.type) if isinstance(code, str)}
+            if status == 402 or codes & {"billing_hard_limit_reached", "billing_not_active"}:
+                issue = "embedding_billing_required"
+            elif codes & {"insufficient_quota", "quota_exceeded", "usage_limit_reached"}:
+                issue = "embedding_quota_exhausted"
+            elif status in (401, 403):
+                issue = "embedding_credential_rejected"
+            elif status == 429:
+                issue = "embedding_rate_wait"
+            elif status in (400, 404, 422):
+                issue = "embedding_provider_rejected"
+            else:
+                return ProviderResponse(None, exc.response.headers)
+            raise ProviderRejected(issue, exc.response.headers) from None
+        try:
+            response = raw.parse()
+            items = sorted(response.data, key=lambda item: item.index)
+            if response.model == profile.model and [item.index for item in items] == list(range(len(texts))):
+                return ProviderResponse([item.embedding for item in items], raw.headers)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        return ProviderResponse(None, raw.headers)
 
 
 def _load_evidence(path):
