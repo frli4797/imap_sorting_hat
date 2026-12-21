@@ -148,8 +148,9 @@ The index does not claim that a legacy observation without UIDVALIDITY identifie
 
 ## Train a registry account offline
 
-Train and evaluate an imported account from its saved examples. Training uses the latest indexed
-destination list for the current configuration. It works with an empty inbox.
+Train and evaluate an imported account from its saved examples.
+Training uses the latest indexed destinations for the account's destination and ignore settings.
+It works with an empty inbox.
 The training process uses only the registry. It requires no YAML file, IMAP connection or provider key.
 
 1. [Index the imported account](#index-an-imported-account).
@@ -192,7 +193,7 @@ An account with no saved interval becomes due 30 seconds after each pass starts.
 
 1. [Enable scheduled passes](accounts.md#schedule-automatic-sorting) for one account.
 2. Keep the indexer running for that account.
-3. [Publish a model](#train-a-registry-account-offline) for the current settings.
+3. Check for a compatible model. [Publish a model](#train-a-registry-account-offline) if needed.
 4. Run the daemon as the API service user.
 5. Check the log for `dry_run` and the proposed move count.
 6. Match `model_publication` in the sort log to `publication` in the training report.
@@ -233,9 +234,15 @@ Only separately authorized indexing or recovery can create missing vectors.
 The daemon queues up to 40 messages per folder when their vectors are missing.
 Each visit can retry up to eight queued UIDs within its scan budget.
 Other skipped unread messages stay eligible when a later scan reaches their UID range.
-Keep environment overrides consistent across automatic sorting, indexing and training.
-After a revision change, refresh the index and publish a model for that revision.
-A model from the first account training release also requires republication.
+A compatible model stays available after changes to polling, thresholds, or dry-run.
+The model also stays available when you pause, enable, or change permission for automatic sorting.
+The next eligible pass uses the current controls, including threshold and dry-run environment overrides.
+Credential rotation for the same mailbox also preserves the model and its training schedule.
+
+After a source edit, the next pass discovers the current sources. The indexer refreshes its source list on its next pass.
+After a destination or ignore edit, refresh the index to confirm the effective destinations.
+If the eligible destinations, their UIDVALIDITY values, or the active embedding profile change, publish a compatible model.
+See [how to upgrade existing publications](migration.md#upgrade-existing-account-models).
 
 Up to four accounts can run in parallel. After a delayed pass, the daemon checks
 whether that account is due again.

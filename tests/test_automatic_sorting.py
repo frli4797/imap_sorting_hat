@@ -1129,3 +1129,116 @@ def test_automatic_inbox_destination_uses_discovered_spelling(automatic_fixture,
     assert mailbox.native_moves == [("Review", 1, dispatch_name)]
     assert mailbox.folders[dispatch_name][2].flags == {b"\\Flagged"}
     assert not mailbox.folders["Review"]
+
+
+def test_current_controls_reuse_same_model_without_indexing(automatic_fixture, monkeypatch):
+    """Apply new controls to each eligible pass while preserving the original forest."""
+    import numpy as np
+    from sklearn.ensemble import RandomForestClassifier
+
+    from ish.account_training import AccountTraining
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    enable_live(fixture)
+    trainer = AccountTraining(fixture.registry, "alice", account)
+    publication = trainer.report()["publication"]
+    predict = RandomForestClassifier.predict_proba
+
+    def scores(self, vectors):
+        labels = predict(self, vectors).argmax(axis=1)
+        return np.where(np.arange(len(self.classes_)) == labels[:, None], 0.8, 0.2)
+
+    monkeypatch.setattr(RandomForestClassifier, "predict_proba", scores)
+    monkeypatch.setattr(RandomForestClassifier, "fit", lambda *args: pytest.fail("unexpected refit"))
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.8")
+    assert tick(fixture, 1000, live=True)[account]["proposed"] == 0
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.79")
+    monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.61")
+    assert tick(fixture, 1030, live=True)[account]["proposed"] == 0
+    monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.59")
+
+    # Simulate an updated imported threshold and its registry revision.
+    with fixture.registry._connect() as db:
+        db.execute("""UPDATE account_yaml_imports SET sorter_settings=json_set(
+                      sorter_settings, '$.classification_probability_threshold', 0.85) WHERE account_id=?""", (account,))
+        db.execute("UPDATE account_imap_configuration SET version=version+1 WHERE account_id=?", (account,))
+    monkeypatch.delenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD")
+    assert tick(fixture, 1060, live=True)[account]["proposed"] == 0
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.79")
+
+    settings(fixture, 0, automatic_sorting=False)
+    assert tick(fixture, 1090, live=True) == {}
+    settings(fixture, 0, automatic_sorting=True, password="synthetic-rotation", poll_interval_seconds=60)
+    result = tick(fixture, 1090, live=True)[account]
+    assert (result["status"], result["proposed"], result["model_publication"]) == ("dry_run", 2, publication)
+    assert tick(fixture, 1120, live=True) == {}
+
+    settings(fixture, 0, dry_run=True)
+    assert tick(fixture, 1150, live=True)[account]["status"] == "dry_run"
+    settings(fixture, 0, dry_run=False, automatic_live_moves=True)
+    monkeypatch.setenv("ISH_DRY_RUN", "1")
+    assert tick(fixture, 1210, live=True)[account]["status"] == "dry_run"
+    monkeypatch.delenv("ISH_DRY_RUN")
+    assert not fixture.mailboxes[0].native_moves
+    result = tick(fixture, 1270, live=True)[account]
+    assert result["model_publication"] == publication
+    assert result["outcomes"] == [{"status": "applied", "reason": None}] * 2
+    assert fixture.mailboxes[0].folders["INBOX/Work/A"][3].flags == {b"\\Flagged"}
+    assert trainer.run()["status"] == "not_due"
+    fixture.embeddings.assert_not_called()
+
+
+def test_source_edit_refreshes_discovery_without_invalidating_model(automatic_fixture):
+    """Use a new source from LIST and keep destination generations across indexing."""
+    from ish.account_training import AccountTraining
+    from test_account_indexing import run_pass
+    from test_sorting_preview import message
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    enable_live(fixture)
+    trainer = AccountTraining(fixture.registry, "alice", account)
+    before = trainer.report()
+    mailbox = fixture.mailboxes[0]
+    mailbox.folders["Review"] = {1: message("Invoice")}
+    mailbox.generations["Review"] = 31
+    settings(fixture, 0, source_folders=["Review"])
+    assert trainer.report() == before
+    result = tick(fixture, 1000)[account]
+    assert result["proposed"] == 1 and result["model_publication"] == before["publication"]
+    assert run_pass(fixture.registry, account, mailbox, owner="alice")["status"] == "complete"
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT listed FROM index_folders WHERE name='Review'").fetchone() == (1,)
+    assert trainer.report() == before
+    assert trainer.run()["status"] == "not_due"
+
+    settings(fixture, 0, destination_folders=["INBOX/Work/A"])
+    assert tick(fixture, 1030, live=True)[account]["status"] == "model_incompatible"
+    assert trainer.report()["status"] == "no_compatible_model"
+    assert not mailbox.native_moves
+
+
+def test_compatible_model_cannot_authorize_claim_after_threshold_edit(automatic_fixture, monkeypatch):
+    """Recheck the full operational revision inside the durable UID claim."""
+    from ish.account_training import AccountTraining
+    from ish.move_store import MoveStore
+
+    fixture = automatic_fixture
+    account = fixture.accounts[0].id
+    enable_live(fixture)
+    trainer = AccountTraining(fixture.registry, "alice", account)
+    report = trainer.report()
+    claim = MoveStore.claim
+
+    def edit_before_claim(store, *args, **kwargs):
+        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "1")
+        return claim(store, *args, **kwargs)
+
+    monkeypatch.setattr(MoveStore, "claim", edit_before_claim)
+    result = tick(fixture, 1000, live=True)[account]
+    assert result["outcomes"][0] == {"status": "stale", "reason": "configuration_changed"}
+    assert trainer.report() == report
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone() == (0,)
+    assert not fixture.mailboxes[0].native_moves

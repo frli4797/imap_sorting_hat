@@ -135,7 +135,9 @@ The registry stores the latest model, compatibility metadata and evaluation in o
 The model is scoped to the owner, account and mailbox binding.
 Training releases the read snapshot before fitting. It checks for stale inputs before publication.
 A per-account process lock prevents concurrent fits for that account.
-The manifest records the configuration revision, library scopes and destination UIDVALIDITY values.
+The manifest records the library scopes, embedding activation, eligible destinations, destination UIDVALIDITY values and model runtime.
+Indexed destination eligibility is tied to the mailbox and to destination and ignore settings.
+Polling, thresholds, dry-run, permissions and same-mailbox credential changes preserve the last successful training time.
 Publication waits for a new attempt if a move holds the account lock.
 An unsuccessful fit leaves the previous publication available while its manifest still matches.
 
@@ -226,7 +228,8 @@ UID search and message budgets among arrivals, older mail and retries for missin
 The scan snapshot saves the last folder, latest observed UID, next older UID ceiling and pending retries.
 A UIDVALIDITY change resets the folder's progress. Each pass reports partial coverage.
 
-Each pass checks the published model against the owner, account, mailbox and current revision.
+Each pass checks the owner, account and mailbox against the model manifest.
+The full configuration revision guards in-flight work and each move claim.
 It checks the active profile and generation, library scopes, runtime, feature count and fitted classes.
 Live IMAP discovery must agree with the model's destinations and their UIDVALIDITY values.
 The sorter treats ASCII case variants of `INBOX` as one label.

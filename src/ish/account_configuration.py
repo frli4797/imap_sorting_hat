@@ -478,6 +478,10 @@ class AccountConfigurationService:
                     sealed = existing.sealed_credential
                 settings = json.dumps(values)
                 self._save_automation(db, account, existing, automatic, values)
+            if existing.imported:
+                from .index_library import preserve_legacy_discovery
+
+                preserve_legacy_discovery(db, self.registry, owner, account, existing)
             db.execute(
                 """INSERT INTO account_imap_configuration VALUES (?, 1, ?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET version = version + 1,
@@ -537,6 +541,9 @@ class AccountConfigurationService:
                 ) from None
             model = existing.base_settings["openai_model"]
             sealed = credentials.seal(account, embedding_identity(model), secret)
+            from .index_library import preserve_legacy_discovery
+
+            preserve_legacy_discovery(db, self.registry, owner, account, existing)
             db.execute("UPDATE account_yaml_imports SET sealed_embedding_key = ? WHERE account_id = ?",
                        (sealed, account))
             db.execute("UPDATE account_imap_configuration SET version = version + 1 WHERE account_id = ?",

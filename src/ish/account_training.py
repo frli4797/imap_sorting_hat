@@ -4,16 +4,16 @@ from collections import Counter
 import hashlib
 import io
 import json
-from platform import python_version_tuple
 import sqlite3
 from time import time
 from uuid import uuid4
 
 import joblib
 import numpy as np
-import sklearn
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
+from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
+from .index_library import preserve_legacy_discovery
 from .model_training import balanced_forest
 from .training_corpus import collect, resolve_scope
 
@@ -69,27 +69,6 @@ def _evaluate(vectors, labels, counts):
                                   folders=folders)
 
 
-def _compatibility(scope, owner, account):
-    """Record the exact configuration, profile and library activation for the model."""
-    return dict(version=2, owner=owner, account=account, binding=scope.binding,
-                revision=scope.revision, destinations=list(scope.destinations),
-                generations=scope.generations, index_scope=scope.index,
-                archive=list(scope.archive) if scope.archive else None,
-                profile=scope.selection.profile if scope.selection else None,
-                generation=scope.selection.generation if scope.selection else None,
-                embedding_scope=scope.selection.id if scope.selection else None,
-                sklearn=sklearn.__version__, numpy=np.__version__, joblib=joblib.__version__,
-                python=list(python_version_tuple()[:2]))
-
-
-def _matches(raw, expected):
-    """Treat malformed registry metadata as incompatible."""
-    try:
-        return json.loads(raw) == expected
-    except (ValueError, TypeError):
-        return False
-
-
 class AccountTraining:
     """Run one account's schedule without holding a mailbox or database writer lock."""
 
@@ -114,15 +93,22 @@ class AccountTraining:
                WHERE owner=? AND account=? AND binding=?""", (self.owner, self.account, binding),
         ).fetchone()
 
+    def _compatible_report(self, db, scope):
+        """Read a compatible publication and validate its evaluation metadata."""
+        saved = self._saved(db, scope.binding)
+        if saved:
+            published_at, raw_manifest, raw_report = saved
+            manifest = compatible_manifest(raw_manifest, scope, self.owner, self.account)
+            if manifest is not None:
+                return publication_report(raw_report, manifest, published_at)
+        return None
+
     def report(self):
         """Return the last published report only while its scope is compatible."""
         with self.registry._connect(read_only=True) as db:
             db.execute("BEGIN")
             scope, _, _ = self._scope(db)
-            saved = self._saved(db, scope.binding)
-            if saved and _matches(saved[1], _compatibility(scope, self.owner, self.account)):
-                return json.loads(saved[2])
-            return {"status": "no_compatible_model"}
+            return self._compatible_report(db, scope) or {"status": "no_compatible_model"}
 
     def run(self, *, force=False, interval=DEFAULT_INTERVAL):
         """Train on demand or when due, and keep the prior model on failure."""
@@ -148,11 +134,11 @@ class AccountTraining:
         """Fit outside a write transaction and reject changed training inputs."""
         with self.registry._connect() as db:
             version, scope, index, settings = self._read(db)
-            compatibility = _compatibility(scope, self.owner, self.account)
-            saved = self._saved(db, scope.binding)
-            if not force and saved and _matches(saved[1], compatibility):
-                if self.clock() < saved[0] + interval:
-                    return {"status": "not_due", "next_at": saved[0] + interval}
+            saved = None if force else self._compatible_report(db, scope)
+            if saved:
+                due = saved["published_at"] + interval
+                if self.clock() < due:
+                    return {"status": "not_due", "next_at": due}
 
             vectors, labels, report, digest = collect(db, self.owner, self.account, scope, index, settings)
             db.rollback()
@@ -182,7 +168,7 @@ class AccountTraining:
                 if fresh_digest != digest or any(report[key] != value for key, value in fresh_report.items()):
                     return dict(report, status="stale_inputs")
 
-            report.update(evaluation, compatibility=compatibility, corpus_digest=digest,
+            report.update(evaluation, compatibility=manifest_for(scope, self.owner, self.account), corpus_digest=digest,
                           publication=str(uuid4()), artifact_digest=hashlib.sha256(artifact).hexdigest())
             try:
                 # Coordinate the publication with native move dispatch, leaving the fit independent.
@@ -191,6 +177,7 @@ class AccountTraining:
                     if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != scope:
                         return dict(report, status="stale_inputs")
                     report.update(status="published", published_at=self.clock())
+                    preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
                     self._publish(db, scope.binding, artifact, report)
                     db.commit()
             except (sqlite3.Error, ConfigurationError):

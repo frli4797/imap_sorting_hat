@@ -2,7 +2,6 @@
 
 import hashlib
 import io
-import json
 from dataclasses import dataclass
 
 import joblib
@@ -10,7 +9,7 @@ import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.utils.validation import check_is_fitted
 
-from .account_training import _compatibility, _matches
+from .account_model_compatibility import compatible_manifest, publication_report
 from .embedding_compatibility import PROFILES
 from .model_store import has_destination_classes
 from .preview_runner import PreviewError
@@ -38,43 +37,35 @@ class AutomaticModel:
         raise PreviewError("model_prediction_invalid")
 
 
-def _publication(db, registry, owner, account, revision, *, include_artifact=False):
+def _publication(db, registry, owner, account, revision):
     """Read the scoped publication and compare its manifest to current registry state."""
     scope, _, _ = resolve_scope(db, registry, owner, account)
     if scope.revision != revision:
         raise PreviewError("configuration_changed")
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='account_training_models'").fetchone():
         raise PreviewError("model_missing")
-    columns = "compatibility, report, published_at" + (", model" if include_artifact else "")
     saved = db.execute(
-        f"SELECT {columns} FROM account_training_models WHERE owner=? AND account=? AND binding=?",
+        """SELECT compatibility, report, published_at, model FROM account_training_models
+           WHERE owner=? AND account=? AND binding=?""",
         (owner, account, scope.binding),
     ).fetchone()
     if not saved:
         raise PreviewError("model_missing")
-    expected = _compatibility(scope, owner, account)
-    if (expected["profile"] not in PROFILES or len(scope.destinations) < 2
-            or any(type(value) is not int or not 1 <= value < 2 ** 32 for value in scope.generations.values())
-            or not _matches(saved[0], expected)):
+    manifest = compatible_manifest(saved[0], scope, owner, account)
+    if manifest is None:
         raise PreviewError("model_incompatible")
-    try:
-        report = json.loads(saved[1])
-        publication = report["publication"]
-        if (type(publication) is not str or not publication or report["compatibility"] != expected
-                or report["status"] != "published" or report["published_at"] != saved[2]):
-            raise ValueError
-        if include_artifact and hashlib.sha256(saved[3]).hexdigest() != report["artifact_digest"]:
-            raise ValueError
-    except (ValueError, KeyError, TypeError):
-        raise PreviewError("model_corrupt") from None
-    return scope, publication, saved[3] if include_artifact else None
+    artifact = saved[3]
+    report = publication_report(saved[1], manifest, saved[2])
+    if report is None or type(artifact) is not bytes or hashlib.sha256(artifact).hexdigest() != report["artifact_digest"]:
+        raise PreviewError("model_corrupt")
+    return scope, report["publication"], artifact
 
 
 def load_model(registry, owner, account, revision):
     """Load only the private registry artifact after checking metadata and integrity."""
     with registry._connect(read_only=True) as db:
         db.execute("BEGIN")
-        scope, publication, artifact = _publication(db, registry, owner, account, revision, include_artifact=True)
+        scope, publication, artifact = _publication(db, registry, owner, account, revision)
     try:
         classifier = joblib.load(io.BytesIO(artifact))
     except Exception:

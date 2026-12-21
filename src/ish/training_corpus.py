@@ -9,7 +9,7 @@ import numpy as np
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES
 from .embedding_recovery import _approved, _generated, _has_input, _input, _library, _scope
-from .index_library import examples_in_scope, scoped_id
+from .index_library import discovery_keys, examples_in_scope, scoped_id
 from .message import Message
 from .training_library import TrainingConflict
 
@@ -28,12 +28,13 @@ class TrainingScope:
 
 
 def resolve_scope(db, registry, owner, account):
-    """Use only destinations from the latest index discovery for this revision."""
+    """Use only destinations from the latest index discovery for this destination policy."""
     index, settings = scoped_id(db, registry, owner, account)
     binding = mailbox_binding(settings.values)
     generations = {} if index is None else dict(db.execute(
-        """SELECT name, validity FROM index_folders WHERE scope=? AND revision=?
-           AND eligible=1 AND listed=1 ORDER BY name""", (index, settings.revision),
+        """SELECT name, CASE WHEN disappeared=0 THEN validity END
+           FROM index_folders WHERE scope=? AND revision IN (?, ?)
+           AND eligible=1 AND listed=1 ORDER BY name""", (index, *discovery_keys(settings)),
     ))
     selection = _scope(db, owner, account, binding)
     archive = _library(db, owner, account, binding) if selection and selection.archive_enabled else None

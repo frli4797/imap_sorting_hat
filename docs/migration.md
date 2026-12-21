@@ -402,8 +402,9 @@ moves. The registry cannot detect the standalone daemon or other mail clients.
 8. Stop the dry-run registry sorter.
 9. Start the registry sorter with `--allow-live-moves`.
 10. Turn off dry-run and allow automatic moves for the selected account.
-11. Refresh the index and publish a model for the live configuration.
-12. Check the first move operation, destination and message flags.
+11. Check the first move operation, destination and message flags.
+
+The live sorter reuses the dry-run publication while its model identity stays compatible.
 
 For Compose, use these commands for step 4. Keep the API's registry and key
 mounts. The container uses the same service user and host allowlist as the API.
@@ -416,7 +417,6 @@ docker logs --tail 50 ish-automatic-dry-run
 For step 8, run `docker stop -t 60 ish-automatic-dry-run`.
 
 For step 9, remove `ISH_DRY_RUN` from the daemon's environment after the cutover checks pass.
-Remove it from indexing and training for step 11.
 Keep the API's separate manual approval protection if needed.
 
 ```sh
@@ -630,6 +630,19 @@ standalone sorter can resume with its own YAML and data.
 
 Preserve the current registry and operation history. Use a pre-upgrade snapshot only if
 you can account for every subsequent move and durable claim.
+
+## Upgrade existing account models
+
+Keep the same private registry when upgrading from the first release with registry automatic sorting.
+Check the publication with [the training report](usage.md#train-a-registry-account-offline).
+A compatible publication keeps its identifier and last successful training time.
+
+If the saved discovery predates the current settings or environment, run the [indexer](usage.md#index-an-imported-account).
+The refreshed discovery can restore access to the saved publication when the model identity still matches.
+Publish again if the destinations, UIDVALIDITY values, profile activation, or model runtime differ.
+Also publish again for a model from the first account training release, which lacks the automatic sorter's publication metadata.
+
+The upgrade preserves training history and vectors in the registry.
 
 ## Preserve training history from v0.1.1
 
