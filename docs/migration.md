@@ -783,8 +783,7 @@ ish accounts training-embeddings \
 
 Use the API model name in the profile. Supported models are
 `text-embedding-ada-002` and `text-embedding-3-small` at 1,536 dimensions,
-and `text-embedding-3-large` at 3,072 dimensions. Both inputs use full decoded
-message parts. Preview uses partial fetches and a 6,000-character limit.
+and `text-embedding-3-large` at 3,072 dimensions. Both profiles use decoded message parts.
 
 Use an independent historical record that identifies the canonical endpoint,
 model, input format and each covered vector. Use only records with clear provenance. Revoke the old attestation before you assert a different origin for a record.
@@ -822,9 +821,17 @@ Use the empty source profile for a direct v0.1.1 import.
 | `estimated_reembed` | Distinct inputs for eligible messages that still need vectors. |
 | `uncertain_inputs` | Claimed inputs awaiting review after a request without a committed result. |
 | `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
+| `vector_conflict` | Retained messages whose exact input has different verified vector values. |
 
 Assessment, verification and activation require no network. Activation makes
-verified vectors available for independent training, Preview and automatic sorting.
+verified vectors available for indexing, training, Preview and automatic sorting.
+An approved archive record can supply a vector for another message with the same provider input.
+For example, the body-only profile can match messages with different sender headers.
+
+The registry checks the active profile, mailbox scope, original vector fingerprint and exact input.
+Equivalent vectors can share one input. When verified vectors disagree, check the evidence before further provider work.
+Revoke incorrect attestations, then verify the remaining evidence before you reactivate the archive.
+Run training again to include newly reusable indexed examples in the next publication.
 
 ### Fill gaps from retained content
 

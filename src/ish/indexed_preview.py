@@ -26,12 +26,12 @@ def _page(db, scope, snapshot, after):
     """Page current generations using a cursor that contains only numeric identifiers."""
     if scope is None:
         return [], []
-    has_scans = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_scans'").fetchone()
-    scan_fields = "s.completed_at, s.newest" if has_scans else "NULL, NULL"
-    join = ("LEFT JOIN index_scans s ON s.scope=f.scope AND s.folder=f.name AND s.validity=f.validity"
-            if has_scans else "")
+    has_coverage = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_coverage'").fetchone()
+    coverage_fields = "c.high_water, c.completed_high, c.completed_at" if has_coverage else "NULL, NULL, NULL"
+    join = ("LEFT JOIN index_coverage c ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity"
+            if has_coverage else "")
     folders = db.execute(
-        f"""SELECT f.name, f.validity, f.newest, f.verified, f.revision IN (?, ?), f.disappeared, {scan_fields}
+        f"""SELECT f.name, f.validity, f.newest, f.verified, f.revision IN (?, ?), f.disappeared, {coverage_fields}
             FROM index_folders f {join} WHERE f.scope=? AND f.listed=1 ORDER BY f.name""",
         (*discovery_keys(snapshot), scope),
     ).fetchall()
@@ -114,6 +114,25 @@ def _review(payload):
     }
 
 
+def _coverage(row, live):
+    """Distinguish a completed sweep from lagging arrivals and invalid live metadata."""
+    name, validity, observed, verified, policy, disappeared, high_water, completed_high, completed = row
+    if (disappeared or not policy
+            or (live is not None and (live[0] != validity or live[1] < (high_water or observed)))):
+        status = "stale"
+    elif (not verified or completed is None or observed != high_water or completed_high != high_water
+          or (live is not None and live[1] != high_water)):
+        status = "partial"
+    else:
+        status = "indexed"
+    return {
+        "folder": name,
+        "status": status,
+        "last_success_at": datetime.fromtimestamp(completed, timezone.utc).isoformat() if completed is not None else None,
+        "live_checked": live is not None,
+    }
+
+
 def preview_account(registry, owner, account, *, include_review=False, after=(0, 0, 0)):
     """Read one page without fitting, provider calls, or mailbox writes."""
     deadline = monotonic() + DEADLINE_SECONDS
@@ -163,14 +182,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
             item["review"] = _review(payload)
         decisions.append(item)
     proposed = sum(item["destination"] is not None for item in decisions)
-    coverage = [
-        {"folder": name, "status": "stale" if disappeared or not policy or
-         (name in checked and checked[name] != (validity, newest)) else
-         "partial" if not verified or completed is None or completed_high != newest else "indexed",
-         "last_success_at": datetime.fromtimestamp(completed, timezone.utc).isoformat() if completed else None,
-         "live_checked": name in checked}
-        for name, validity, newest, verified, policy, disappeared, completed, completed_high in folders
-    ]
+    coverage = [_coverage(row, checked.get(row[0])) for row in folders]
     return {
         "counts": dict(examined=len(page), proposed=proposed, skipped=len(page) - proposed),
         "decisions": decisions,

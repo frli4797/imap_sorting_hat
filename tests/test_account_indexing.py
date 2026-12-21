@@ -461,6 +461,11 @@ def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkey
     assert result["status"] == "partial" and result["oversized_pending"] == 1
     assert result["indexed"] == 9
     assert large not in {row.uid for row in indexed_examples(registry, "owner", account) if row.folder == folder}
+    from ish.sorting_preview import preview_account
+
+    page = preview_account(registry, "owner", account)
+    coverage = next(item for item in page["coverage"] if item["folder"] == folder)
+    assert coverage["status"] == "partial" and coverage["last_success_at"] is None
     del mailbox.folders[folder][large]
     assert run_pass(registry, account, mailbox)["oversized_pending"] == 0
 
@@ -715,3 +720,73 @@ def test_correction_refuses_stale_replacement_outside_reconciliation_window(tmp_
     confirm_correction(registry, "owner", account, old.observation_id, fresh.observation_id, 11,
                        connection=index_connection(mailbox))
     assert not mailbox.commands
+
+
+@pytest.mark.parametrize("prior_complete", [False, True])
+def test_preview_coverage_waits_for_contiguous_arrivals(tmp_path, monkeypatch, prior_complete):
+    """Report a hole between the newest indexed message and the arrivals cursor."""
+    from ish.sorting_preview import preview_account
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    message = FakeMailboxMessage("Synthetic", "sender@example.test", "", "Synthetic")
+    mailbox = IndexMailbox({"INBOX": {1: message, 2049: message}})
+    run_pass(registry, account, mailbox)
+    if prior_complete:
+        run_pass(registry, account, mailbox)
+    prior, = preview_account(registry, "owner", account)["coverage"]
+    assert bool(prior["last_success_at"]) == prior_complete
+
+    mailbox.folders["INBOX"].update({5000: message, 9000: message})
+    mailbox.next_uids["INBOX"] = 9001
+    snapshot = deepcopy(mailbox.folders)
+    run_pass(registry, account, mailbox)
+    restarted = type(registry)(registry.path)
+    result = preview_account(restarted, "owner", account)
+    assert result["model_status"] == "model_missing"
+    uids = {row["uid"] for row in result["decisions"]}
+    assert 9000 in uids and 5000 not in uids
+    coverage, = result["coverage"]
+    assert coverage["status"] == "partial" and not coverage["live_checked"]
+    assert coverage["last_success_at"] == prior["last_success_at"]
+
+    for _ in range(10):
+        run_pass(restarted, account, mailbox)
+        result = preview_account(restarted, "owner", account)
+        coverage, = result["coverage"]
+        if coverage["status"] == "indexed":
+            break
+    assert coverage["status"] == "indexed"
+    assert coverage["last_success_at"] != prior["last_success_at"]
+    assert {row["uid"] for row in result["decisions"]} == {1, 2049, 5000, 9000}
+    assert mailbox.folders == snapshot
+
+
+def test_preview_coverage_uses_uidnext_from_final_verification(tmp_path, monkeypatch):
+    """Do not record a complete scan when mail arrives during a verified window."""
+    from ish.sorting_preview import preview_account
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    message = FakeMailboxMessage("Synthetic", "sender@example.test", "", "Synthetic")
+    mailbox = IndexMailbox({"INBOX": {1: message}})
+    run_pass(registry, account, mailbox)
+    before, = preview_account(registry, "owner", account)["coverage"]
+    search = mailbox.search
+
+    def arriving_search(criteria):
+        uids = search(criteria)
+        mailbox.append("INBOX", message)
+        return uids
+
+    monkeypatch.setattr(mailbox, "search", arriving_search)
+    run_pass(registry, account, mailbox)
+    result = preview_account(registry, "owner", account)
+    coverage, = result["coverage"]
+    assert coverage["status"] == "partial" and coverage["last_success_at"] == before["last_success_at"]
+    assert {row["uid"] for row in result["decisions"]} == {1}
+    monkeypatch.setattr(mailbox, "search", search)
+    snapshot = deepcopy(mailbox.folders)
+    run_pass(type(registry)(registry.path), account, mailbox)
+    healed = preview_account(registry, "owner", account)
+    assert {row["uid"] for row in healed["decisions"]} == {1, 2}
+    assert healed["coverage"][0]["status"] == "indexed"
+    assert mailbox.folders == snapshot

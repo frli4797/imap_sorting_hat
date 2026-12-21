@@ -107,6 +107,7 @@ It skips ignored folders. The next pass resumes the saved UID scan.
 Repeated passes check older UID ranges and observe mail that has left the mailbox.
 
 Check the JSON result for `indexed` and `embeddings.pending`. A `complete` pass can have more history to scan.
+Check Preview coverage for the last full scan. An arrival seen by the fast scan can appear before earlier arrivals.
 Without an active embedding profile, the index keeps content pending. Relabeling reuses existing content.
 The index records messages larger than 4 MiB as `oversized_pending`. Indexing continues around those messages.
 If the pass reports a read or identity error, check the account and rerun the pass.
@@ -121,6 +122,8 @@ With `poll`, the provider limit applies to each pass.
 3. Set `COUNT` to an integer from 1 to 16.
 
 If the pass reports `embedding_credential_rejected`, check the key file and its permissions.
+If it reports `vector_conflict`, [review the archive evidence](migration.md#assess-and-activate-recovered-embeddings).
+Conflicting inputs stay pending without a provider request.
 The registry encryption key and provider key must differ. The pass leaves rejected requests pending.
 
 ### Confirm a manual filing or correction
@@ -229,6 +232,7 @@ Only separately authorized indexing or recovery can create missing vectors.
 | `model_changed` or `configuration_changed` | Check current settings. The next pass checks the latest publication. |
 | `model_prediction_invalid` | Keep moves disabled. Check and replace the publication. |
 | `vectors_unavailable` above zero | Check index progress, provider authorization and unresolved embedding claims. |
+| `vector_conflict` above zero | Check verified archive evidence for the affected inputs. |
 | `messages_unavailable` above zero | Check for incomplete reads or parts above the 4 MiB limit. |
 
 The sorter accepts a full message body that exceeds the server's reported size.

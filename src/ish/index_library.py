@@ -51,9 +51,9 @@ _SCHEMA = (
         PRIMARY KEY (scope, folder, validity, uid),
         FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
-    """CREATE TABLE IF NOT EXISTS index_scans (
+    """CREATE TABLE IF NOT EXISTS index_coverage (
         scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL,
-        newest INTEGER NOT NULL, completed_at REAL NOT NULL,
+        high_water INTEGER NOT NULL, completed_high INTEGER, completed_at REAL,
         PRIMARY KEY (scope, folder), FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
     """CREATE TABLE IF NOT EXISTS index_embeddings (

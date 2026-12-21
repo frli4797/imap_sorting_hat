@@ -11,6 +11,8 @@ const reasons = {
   model_incompatible: "Published model is incompatible",
   model_corrupt: "Published model is unavailable",
   vector_unavailable: "Waiting for a verified embedding",
+  vector_conflict: "Verified embeddings disagree",
+  vector_incompatible: "Embedding evidence could not be verified",
   index_stale: "Indexed copy needs verification",
   index_message_too_large: "Message exceeds the indexing limit",
   outside_sources: "Outside automatic sorting sources",

@@ -117,10 +117,18 @@ Send the cursor as the URL-encoded `after` query parameter to continue.
 Pages show up to 50 rows each. They reflect the current index at the time of each request.
 Refresh after indexing or mailbox changes to start from the first page.
 
-A skipped item has a null destination. For a missing vector, the reason is
-`vector_unavailable`. Only the authorized indexer can fill that gap.
+A skipped item has a null destination.
+
+| Vector reason | Meaning |
+| --- | --- |
+| `vector_unavailable` | The input needs a verified embedding. The authorized indexer can fill the gap. |
+| `vector_conflict` | Verified embeddings for the exact input disagree. Review the archive evidence. |
+| `vector_incompatible` | Stored embedding evidence failed verification. |
 An empty page can mean the index is still empty or the cursor reached the end.
-Check coverage before treating the index as complete. Preview pages cover listed folders in their indexed UID generation.
+Check coverage before treating the index as complete.
+Coverage stays partial while either scan cursor trails the verified mailbox range.
+The last complete scan time stays unchanged until both cursors reach that range with no gaps.
+Preview pages cover listed folders in their indexed UID generation.
 Use the training tools to inspect retained examples from earlier generations.
 
 Each proposed move has a `proposal_id`. Keep the preview and proposal IDs for approval.

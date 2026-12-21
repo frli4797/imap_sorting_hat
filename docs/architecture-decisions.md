@@ -103,6 +103,11 @@ Repeated downloads increase latency. Repeated embedding requests also send mail 
 4. Reuse that embedding across folders, label changes, training runs and predictions within the same account and mailbox.
 5. If the vector is missing, let the authorized indexer generate it from stored content.
 
+An approved archive record can supply a vector to another message with the same provider input.
+The lookup checks exact input text and archive evidence under the selected account profile.
+Matching vector values can use different encodings. Conflicting values block predictions and provider requests for that input.
+Keep the messages and their labels distinct.
+
 Coordinate concurrent requests so only one worker fetches missing content or submits the same input.
 An uncertain provider result still requires operator review before retry.
 
@@ -229,6 +234,8 @@ For the same eligible message and account state, both return the same destinatio
 Preview pages through indexed messages and recorded fetch gaps.
 It shows the publication, skipped items and reasons.
 It reports coverage from the index and checks live metadata before it proposes moves.
+A scan is complete when arrivals and history cover the verified high water for the same UID generation.
+A fast-tail observation or an advancing UIDNEXT can leave gaps even when the most recent message is visible.
 Leave missing vectors to the authorized indexer.
 
 Training management and historical label review remain separate work.
