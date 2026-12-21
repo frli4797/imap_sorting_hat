@@ -14,12 +14,10 @@ from .folders import mailbox_name_key
 from .index_library import discovery_keys, scoped_id
 from .message import Message
 from .move_apply import StaleMove, verify_training_folders
-from .move_store import MoveStore
+from .move_store import MAX_SELECTION, MoveStore
 from .preview_review import EXCERPT_CHARACTERS, HEADER_CHARACTERS, _compact
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 from .settings import resolve_classification_thresholds
-
-PAGE_SIZE = 50
 
 
 def _page(db, scope, snapshot, after):
@@ -47,7 +45,7 @@ def _page(db, scope, snapshot, after):
         FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
         WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
         ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
-        (scope, scope, scope, *after, PAGE_SIZE + 1),
+        (scope, scope, scope, *after, MAX_SELECTION + 1),
     ).fetchall()
     return rows, folders
 
@@ -142,7 +140,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
             db.execute("BEGIN")
             scope, snapshot = scoped_id(db, registry, owner, account)
             rows, folders = _page(db, scope, snapshot, after)
-        page = rows[:PAGE_SIZE]
+        page = rows[:MAX_SELECTION]
         revision = snapshot.revision
         thresholds, invalid = resolve_classification_thresholds(snapshot.base_settings | snapshot.values, os.environ)
         if invalid:
@@ -192,7 +190,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         if model_status == "ready" else None,
         "coverage": coverage,
         "limit_reached": False,
-        "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][7], -page[-1][2]], separators=(",", ":")) if len(rows) > PAGE_SIZE else None,
+        "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][7], -page[-1][2]], separators=(",", ":")) if len(rows) > MAX_SELECTION else None,
         "_mailbox_binding": mailbox_binding(snapshot.values),
         "_destination_generations": model.scope.generations if model_status == "ready" else {},
         "_model_publication": model.publication if model_status == "ready" else None,

@@ -52,8 +52,8 @@ Use one versioned profile for recovered training and new messages. The profile
 identifies the provider, endpoint, model, input format and dimension. A body-only
 profile uses exactly the first 8,192 characters of the decoded body.
 Structured standalone input includes headers and uses the same character limit.
-Preview uses partial IMAP fetches and a 6,000-character limit.
-Automatic sorting reads full message parts and uses the published model's active profile.
+Preview and automatic sorting read verified inputs and vectors from the account index.
+Both use the active profile and the latest compatible published account model.
 
 Record approval for each archived vector against its owner, account, mailbox and
 snapshot. Keep approval and generated vectors separate from the import receipt.

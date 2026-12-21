@@ -147,6 +147,7 @@ Check each message's source folder, decision and confidence. Use **All**, **Prop
 or **Skipped** to filter the page. Open **Details** for the sender and excerpt.
 Open **IMAP details** to see the UID and UIDVALIDITY.
 
+Each page shows up to 40 results. You can approve up to 40 proposals from one page.
 Choose **Next page** to continue. For the CLI, pass the previous result's `next_after`
 value to `ish accounts preview "$ACCOUNT_ID" --after`.
 Page changes, refreshes and account changes clear the selection.

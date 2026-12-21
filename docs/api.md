@@ -114,7 +114,8 @@ With a model ready, it checks folder identity, message presence and flags throug
 | `preview_id`, `expires_at` | Preview ID and expiry time in Unix seconds |
 
 Send the cursor as the URL-encoded `after` query parameter to continue.
-Pages show up to 50 rows each. They reflect the current index at the time of each request.
+Pages show up to 40 rows each, which fits the limit for one approval.
+Each request reads the current index.
 Refresh after indexing or mailbox changes to start from the first page.
 
 A skipped item has a null destination.
@@ -154,7 +155,7 @@ contain only move metadata.
 | Resource | Limit |
 | --- | --- |
 | Folder discovery | 1,000 listed folders |
-| Page size | 50 indexed observations and recorded fetch gaps |
+| Page size | 40 indexed observations and recorded fetch gaps |
 | Worker deadline | 20 seconds |
 | Proposal lifetime | 10 minutes |
 

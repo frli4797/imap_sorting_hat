@@ -49,11 +49,12 @@ python -m pytest -q tests
 
 ## Browser regressions
 
-The eight browser tests use temporary registries and local HTTP. They check these tasks.
+The Chromium tests use temporary registries and local HTTP. They check these tasks.
 
 - Select an account.
 - Review email details and switch accounts while a preview runs.
 - Page through pending indexed results at phone, tablet and desktop widths.
+- Review and confirm 40 proposals from one page with 40 or 50 eligible messages.
 - Expand excerpts, confirm selected moves, cancel and recover approvals.
 - Filter and review selections at desktop, tablet and phone widths.
 - Edit, test and discover IMAP settings.
