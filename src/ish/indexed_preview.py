@@ -28,24 +28,37 @@ def _page(db, scope, snapshot, after):
     coverage_fields = "c.high_water, c.completed_high, c.completed_at" if has_coverage else "NULL, NULL, NULL"
     join = ("LEFT JOIN index_coverage c ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity"
             if has_coverage else "")
+    has_unreadable = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_unreadable'").fetchone()
+    verified = (
+        """f.verified AND NOT EXISTS (
+               SELECT 1 FROM index_unreadable u
+               WHERE u.scope=f.scope AND u.folder=f.name AND u.validity=f.validity
+           )""" if has_unreadable else "f.verified"
+    )
     folders = db.execute(
-        f"""SELECT f.name, f.validity, f.newest, f.verified, f.revision IN (?, ?), f.disappeared, {coverage_fields}
+        f"""SELECT f.name, f.validity, f.newest, {verified}, f.revision IN (?, ?), f.disappeared, {coverage_fields}
             FROM index_folders f {join} WHERE f.scope=? AND f.listed=1 ORDER BY f.name""",
         (*discovery_keys(snapshot), scope),
     ).fetchall()
+    unreadable_rows = (
+        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable'
+           FROM index_unreadable WHERE scope=?""" if has_unreadable else ""
+    )
+    gap_scopes = (scope, scope) if has_unreadable else (scope,)
     rows = db.execute(
-        """WITH copies AS (
-            SELECT o.folder, o.validity, o.uid, c.payload, o.absent
+        f"""WITH copies AS (
+            SELECT o.folder, o.validity, o.uid, c.payload, o.absent, NULL AS gap
             FROM index_observations o JOIN index_content c USING (scope, hash)
             WHERE o.scope=?
             UNION ALL
-            SELECT folder, validity, uid, NULL, 0 FROM index_gaps WHERE scope=?
+            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large' FROM index_gaps WHERE scope=?
+            {unreadable_rows}
         )
-        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid
+        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid, c.gap
         FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
         WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
         ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
-        (scope, scope, scope, *after, MAX_SELECTION + 1),
+        (scope, *gap_scopes, scope, *after, MAX_SELECTION + 1),
     ).fetchall()
     return rows, folders
 
@@ -71,7 +84,7 @@ def _live_inputs(config, deadline, model, rows):
             if b"UIDNOTSTICKY" in metadata:
                 raise PreviewError("uidvalidity_unavailable")
             page = by_folder.pop(key)
-            matched = [uid for _, generation, uid, _, _, high, disappeared, _ in page
+            matched = [uid for _, generation, uid, _, _, high, disappeared, _, _ in page
                        if generation == validity and newest >= high and not disappeared]
             time_remaining(deadline)
             flags = imap.get_flags(matched) if matched else {}
@@ -80,14 +93,14 @@ def _live_inputs(config, deadline, model, rows):
             if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
                 raise PreviewError("uidvalidity_unavailable")
             current_folders[key] = (validity, newest)
-            for _, generation, uid, payload, *_ in page:
+            for _, generation, uid, payload, _, _, _, _, gap in page:
                 identity = (key, generation, uid)
                 if uid not in matched:
                     reasons[identity] = "index_stale"
                 elif uid not in flags:
                     reasons[identity] = "message_unavailable"
-                elif payload is None:
-                    reasons[identity] = "index_message_too_large"
+                elif gap is not None:
+                    reasons[identity] = gap
                 elif key not in scan:
                     reasons[identity] = "outside_sources"
                 elif any(flag.upper() == b"\\DELETED" for flag in flags[uid]):
@@ -167,11 +180,11 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         raise PreviewError(exc.code) from None
 
     decisions = []
-    for folder, validity, uid, payload, absent, _, disappeared, _ in page:
+    for folder, validity, uid, payload, absent, _, disappeared, _, gap in page:
         identity = (folder, validity, uid)
         reason = model_status
-        if payload is None:
-            reason = "index_message_too_large"
+        if gap is not None:
+            reason = gap
         elif disappeared or absent >= 2:
             reason = "index_stale"
         item = scored.get(identity, dict(source_folder=folder, uidvalidity=validity, uid=uid,

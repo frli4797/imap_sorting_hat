@@ -98,33 +98,57 @@ ish index --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --ac
 ```
 
 Use `poll` in place of `once` to repeat the pass. Run one polling process for each account.
-The default interval is 30 seconds. The command uses the account's saved poll interval when set.
-It runs independently of automatic sorting. The sorting dry-run setting does not control index writes.
+The default idle interval is 30 seconds. Set the account's poll interval to change it.
+When work remains, the indexer yields briefly and starts the next pass.
+Indexing runs independently of automatic sorting. The sorting dry-run setting does not control index writes.
 For containers, see [Index a registry account in Docker](docker.md#index-a-registry-account-in-docker).
 
 Each pass lists folders again. It checks up to 12 configured sources and destination leaves.
-It skips ignored folders. The next pass resumes the saved UID scan.
-Repeated passes check older UID ranges and observe mail that has left the mailbox.
+The indexer checks arrivals before it scans older ranges. It fetches up to 40 missing messages per body request.
+The reported sizes also limit the batch. Repeated passes check older UID ranges and observe mail that has left the mailbox.
 
-Check the JSON result for `indexed` and `embeddings.pending`. A `complete` pass can have more history to scan.
-Check Preview coverage for the last full scan. An arrival seen by the fast scan can appear before earlier arrivals.
+Check the JSON result for `indexed`, `backlog` and `embeddings.pending`.
+A `complete` pass can have more history to scan.
+Check Preview coverage for the last full scan.
+The fast scan can find an arrival before it finds earlier arrivals.
 Without an active embedding profile, the index keeps content pending. Relabeling reuses existing content.
 The index records messages larger than 4 MiB as `oversized_pending`. Indexing continues around those messages.
 If the pass reports a read or identity error, check the account and rerun the pass.
+The index counts unresolved reads as `unreadable_pending`. It can index other messages while coverage remains partial.
+Preview shows an unreadable message as a skipped row. The account CLI reports `index_message_unreadable`.
+After three failed windows, the index suspends reads for the affected UID.
+After you correct the mailbox problem, replace `once` with `retry-unreadable`.
+Run `once` or `poll` to resume bounded reads.
 
-When the embedding recovery service is available, select a profile before you authorize provider calls.
+#### Authorize embedding requests
 
 **Caution** Provider calls can send decoded mail to OpenAI and incur charges.
-With `poll`, the provider limit applies to each pass.
+The input limit applies to each pass. With `poll`, consecutive passes can submit requests before the idle interval ends.
 
-1. Save the provider key in an operator-owned file with mode `0600`.
-2. Add `--allow-provider --embedding-key-file PATH --embedding-limit COUNT` after `once` or `poll`.
-3. Set `COUNT` to an integer from 1 to 16.
+1. Select an active embedding profile.
+2. Save the provider key in an operator-owned file with mode `0600`.
+3. Add `--allow-provider --embedding-key-file PATH --embedding-limit COUNT` after `once` or `poll`.
+4. Set `COUNT` from 1 to 16 for `once`. Set it from 1 to 64 for `poll`.
 
-If the pass reports `embedding_credential_rejected`, check the key file and its permissions.
-If it reports `vector_conflict`, [review the archive evidence](migration.md#assess-and-activate-recovered-embeddings).
-Conflicting inputs stay pending without a provider request.
-The registry encryption key and provider key must differ. The pass leaves rejected requests pending.
+The registry encryption key and provider key must differ.
+The index reuses verified vectors before it sends distinct inputs. It gives arrivals first priority, then corrections and history.
+It can send a batch as soon as inputs are available.
+It uses spare batch space for corrections and history.
+For long inputs, it counts tokens locally with the packaged tokenizer.
+Indexing and cached sorting continue during a provider wait.
+
+| Result | Operator action |
+| --- | --- |
+| `embedding_rate_wait` | Let the provider wait expire. The registry keeps the wait across restarts. |
+| `embedding_credential_rejected` | Check the key, file permissions and project access. |
+| `embedding_quota_exhausted` or `embedding_billing_required` | Resolve the quota or billing issue in the provider project. |
+| `embedding_provider_rejected` | Check the provider project and the selected model. |
+| `embedding_request_uncertain` | Review provider usage before you [release claims](migration.md#fill-gaps-from-retained-content). |
+| `embedding_input_too_large` | Leave the input pending. The index keeps the profile text intact. |
+| `vector_conflict` or `embedding_cache_invalid` | [Review the archive evidence](migration.md#assess-and-activate-recovered-embeddings). |
+
+After you resolve a provider stop, replace `once` with `reset-provider --embedding-key-file PATH`.
+This clears the stop for that key across the registry. It leaves uncertain input claims in place.
 
 ### Confirm a manual filing or correction
 

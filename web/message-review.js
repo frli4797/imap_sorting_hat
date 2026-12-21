@@ -15,6 +15,7 @@ const reasons = {
   vector_incompatible: "Embedding evidence could not be verified",
   index_stale: "Indexed copy needs verification",
   index_message_too_large: "Message exceeds the indexing limit",
+  index_message_unreadable: "Index could not read this message",
   outside_sources: "Outside automatic sorting sources",
   training_destinations_changed: "Training destinations changed",
   training_generation_changed: "Training folder identity changed",

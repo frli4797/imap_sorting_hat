@@ -18,6 +18,7 @@ dependencies = [
     "PyYAML==6.0.3",
     "requests==2.32.5",
     "scikit-learn==1.7.2",
+    "tiktoken==0.12.0",
 ]
 
 [project.scripts]
@@ -35,6 +36,7 @@ ish = "src/ish"
 "ish.account_web" = "web"
 
 [tool.setuptools.package-data]
+ish = ["embedding_data/*.gz", "embedding_data/*.txt"]
 "ish.account_web" = ["*.html", "*.css", "*.js"]
 
 [tool.pytest.ini_options]

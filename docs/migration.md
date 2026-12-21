@@ -847,7 +847,9 @@ separate operator-owned embedding key file with mode `0600`.
 4. Run `activate` when you accept the verified coverage.
 
 Repeat the command to resume. Each complete batch commits before the next request.
-If a request fails or the process stops, the command keeps the affected inputs claimed.
+If the provider reports a temporary rate limit, wait and run the command again.
+For quota, billing and credential stops, see [Authorize embedding requests](usage.md#authorize-embedding-requests).
+If the outcome is uncertain or the process stops during a request, the inputs stay claimed.
 Later runs skip those inputs. Review provider usage before you allow another request.
 If you accept the possible duplicate charges, run
 `acknowledge-uncertain --binding BINDING` with the same profile and without `--snapshot`.

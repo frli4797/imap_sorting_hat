@@ -91,6 +91,19 @@ def test_indexed_picker_pages_pending_results(tmp_path, monkeypatch):
         mailbox.append("INBOX", FakeMailboxMessage(
             f"Page example {number}", "sender@example.test", "", "Synthetic text",
         ))
+    from ish.account_indexing import MESSAGE_BYTES
+
+    fetch = mailbox.fetch
+
+    def missing_parts(uids, fields):
+        parts = fetch(uids, fields)
+        if mailbox.selected_folder == "INBOX" and fields == ["RFC822.SIZE"] and 54 in uids:
+            parts[54][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
+        if mailbox.selected_folder == "INBOX" and fields != ["RFC822.SIZE"]:
+            parts.pop(55, None)
+        return parts
+
+    monkeypatch.setattr(mailbox, "fetch", missing_parts)
     for _ in range(9):
         run_pass(registry, account, mailbox)
     server = make_server("127.0.0.1", 0, create_app(registry.path, secure_cookie=False), threaded=True)
@@ -107,6 +120,8 @@ def test_indexed_picker_pages_pending_results(tmp_path, monkeypatch):
             page.get_by_role("button", name="Preview sorting").click()
             expect(page.locator("#preview-results > li")).to_have_count(40)
             expect(page.locator("#preview-status")).to_contain_text("Predictions unavailable")
+            expect(page.get_by_text("Index could not read this message", exact=True)).to_be_visible()
+            expect(page.get_by_text("Message exceeds the indexing limit", exact=True)).to_be_visible()
             page.get_by_role("button", name="Next page").click()
             expect(page.locator("#preview-results > li")).to_have_count(24)
             expect(page.get_by_role("button", name="Next page")).to_be_disabled()
@@ -151,3 +166,90 @@ def test_indexed_review_isolates_overlapping_uids_and_rebind(tmp_path, monkeypat
         after = client.post(path, headers=headers, json={}).json
         assert after["model_status"] == "model_missing" and not after["decisions"]
         assert not after["coverage"]
+
+
+def test_preview_pages_unreadable_gaps_and_keeps_legacy_index_readable(tmp_path, monkeypatch):
+    """Expose one skipped row per current UID with a distinct gap reason and no move."""
+    from ish.account_indexing import MESSAGE_BYTES
+    from test_account_indexing import IndexMailbox
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    _, other = register_index_account(tmp_path, monkeypatch, owner="other", username="other@example.test")
+    mailbox = IndexMailbox({"INBOX": {}})
+    for number in range(45):
+        mailbox.append("INBOX", FakeMailboxMessage(f"Message {number}", "sender@example.test", "", "Synthetic"))
+    fetch = mailbox.fetch
+
+    def missing_parts(uids, fields):
+        parts = fetch(uids, fields)
+        if fields == ["RFC822.SIZE"] and 1 in uids:
+            parts[1][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
+        if fields != ["RFC822.SIZE"]:
+            parts.pop(2, None)
+        return parts
+
+    monkeypatch.setattr(mailbox, "fetch", missing_parts)
+    for _ in range(4):
+        run_pass(registry, account, mailbox)
+    other_box = IndexMailbox({"INBOX": {}})
+    for _ in range(2):
+        other_box.append("INBOX", FakeMailboxMessage("Other owner", "owner@example.test", "", "Separate"))
+    run_pass(registry, other, other_box, owner="other")
+    app = create_app(registry.path, preview_runner=preview_account)
+    headers = {"Authorization": f"Bearer {registry.issue_token('owner')}"}
+    other_headers = {"Authorization": f"Bearer {registry.issue_token('other')}"}
+    path = f"/v1/accounts/{account}/sorting-preview"
+
+    def preview(client, after=None):
+        options = {"include_review": "true"}
+        if after:
+            options["after"] = after
+        response = client.post(path, headers=headers, json={}, query_string=options)
+        assert response.status_code == 200
+        return response.json
+
+    with app.test_client() as client:
+        first = preview(client)
+        second = preview(client, first["next_after"])
+        assert [row["uid"] for row in first["decisions"] + second["decisions"]] == list(range(45, 0, -1))
+        assert first["coverage"][0]["status"] == "partial"
+        gap, oversized = second["decisions"][-2:]
+        assert gap == dict(source_folder="INBOX", uidvalidity=1, uid=2, reason="index_message_unreadable",
+                           destination=None, confidence=None)
+        assert oversized["reason"] == "index_message_too_large"
+        assert client.post(path, headers=other_headers, json={}).status_code == 404
+        other_rows = client.post(f"/v1/accounts/{other}/sorting-preview", headers=other_headers, json={}).json["decisions"]
+        assert {row["reason"] for row in other_rows} == {"model_missing"}
+
+        from types import SimpleNamespace
+        from ish import indexed_preview
+        from ish.account_indexing import retry_unreadable
+        from test_account_indexing import index_connection
+
+        model = SimpleNamespace(scope=SimpleNamespace(generations={}), publication="synthetic", report={})
+        score = Mock(return_value=[])
+        with monkeypatch.context() as context:
+            context.setattr(indexed_preview, "load_model", lambda *_: model)
+            context.setattr(indexed_preview, "account_connection", index_connection(mailbox))
+            context.setattr(indexed_preview, "score_sources", score)
+            ready = preview(client, first["next_after"])
+            assert ready["model_status"] == "ready"
+            assert ready["decisions"][-2:] == [gap, oversized]
+            assert {uid for _, _, uid, _ in score.call_args.args[4]} == {3, 4, 5}
+
+        monkeypatch.setattr(mailbox, "fetch", fetch)
+        retry_unreadable(registry, "owner", account)
+        run_pass(registry, account, mailbox)
+        fixed = preview(client, first["next_after"])
+        assert [row["uid"] for row in fixed["decisions"]] == [5, 4, 3, 2, 1]
+        assert fixed["decisions"][-2]["review"]["subject"] == "Message 1"
+        assert fixed["coverage"][0]["status"] == "indexed"
+
+        with registry._connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM index_unreadable").fetchone() == (0,)
+            db.execute("DROP TABLE index_unreadable")
+        # A read-only Preview also works before the next index pass initializes the new table.
+        legacy = preview(client, first["next_after"])
+        assert legacy["decisions"] == fixed["decisions"] and legacy["coverage"] == fixed["coverage"]
+        with registry._connect(read_only=True) as db:
+            assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_unreadable'").fetchone() is None
