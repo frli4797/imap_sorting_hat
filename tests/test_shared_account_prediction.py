@@ -1,5 +1,6 @@
 """Regressions for account Preview's shared index and publication."""
 
+import json
 from unittest.mock import Mock
 
 from fake_imap import FakeMailboxMessage
@@ -28,7 +29,9 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
         headers = {"Authorization": f"Bearer {token}"}
         first = client.post(path, headers=headers, json={}, query_string={"include_review": "true"})
         assert first.status_code == 200 and first.json["model_status"] == "model_missing"
-        second = client.post(path, headers=headers, json={}, query_string={"after": first.json["next_after"]})
+        cursor = first.json["next_after"]
+        assert all(type(part) is int for part in json.loads(cursor))
+        second = client.post(path, headers=headers, json={}, query_string={"after": cursor})
         assert second.status_code == 200 and second.json["next_after"] is None
         rows = first.json["decisions"] + second.json["decisions"]
         assert len(rows) == 64

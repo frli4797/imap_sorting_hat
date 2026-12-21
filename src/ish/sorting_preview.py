@@ -229,7 +229,7 @@ def _preview(imap, config: dict, deadline: float, *, include_review=False) -> di
     }
 
 
-def preview_account(registry, owner: str, account: str, *, include_review=False, after=("", 0)) -> dict:
+def preview_account(registry, owner: str, account: str, *, include_review=False, after=(0, 0, 0)) -> dict:
     """Read an indexed account page at the verified effective revision."""
     from .indexed_preview import preview_account as indexed_preview
 
@@ -261,7 +261,7 @@ def main() -> None:
     try:
         registry_path, owner, account, include_review, *cursor = json.load(sys.stdin)
         result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review,
-                                 after=cursor[0] if cursor else ("", 0))
+                                 after=cursor[0] if cursor else (0, 0, 0))
         envelope = {"result": result}
     except PreviewError as exc:
         envelope = {"error": exc.code}

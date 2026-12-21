@@ -23,7 +23,7 @@ PAGE_SIZE = 50
 
 
 def _page(db, scope, snapshot, after):
-    """Page current generations, including recorded fetch gaps, in folder order."""
+    """Page current generations using a cursor that contains only numeric identifiers."""
     if scope is None:
         return [], []
     has_scans = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_scans'").fetchone()
@@ -43,11 +43,11 @@ def _page(db, scope, snapshot, after):
             UNION ALL
             SELECT folder, validity, uid, NULL, 0 FROM index_gaps WHERE scope=?
         )
-        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared
+        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid
         FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
-        WHERE f.listed=1 AND ((c.folder<>'INBOX'), c.folder, -c.uid) > (?, ?, ?)
-        ORDER BY (c.folder<>'INBOX'), c.folder, c.uid DESC LIMIT ?""",
-        (scope, scope, scope, int(bool(after[0]) and after[0] != "INBOX"), *after, PAGE_SIZE + 1),
+        WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
+        ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
+        (scope, scope, scope, *after, PAGE_SIZE + 1),
     ).fetchall()
     return rows, folders
 
@@ -73,7 +73,7 @@ def _live_inputs(config, deadline, model, rows):
             if b"UIDNOTSTICKY" in metadata:
                 raise PreviewError("uidvalidity_unavailable")
             page = by_folder.pop(key)
-            matched = [uid for _, generation, uid, _, _, high, disappeared in page
+            matched = [uid for _, generation, uid, _, _, high, disappeared, _ in page
                        if generation == validity and newest >= high and not disappeared]
             time_remaining(deadline)
             flags = imap.get_flags(matched) if matched else {}
@@ -82,7 +82,7 @@ def _live_inputs(config, deadline, model, rows):
             if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
                 raise PreviewError("uidvalidity_unavailable")
             current_folders[key] = (validity, newest)
-            for _, generation, uid, payload, _, _, _ in page:
+            for _, generation, uid, payload, *_ in page:
                 identity = (key, generation, uid)
                 if uid not in matched:
                     reasons[identity] = "index_stale"
@@ -114,7 +114,7 @@ def _review(payload):
     }
 
 
-def preview_account(registry, owner, account, *, include_review=False, after=("", 0)):
+def preview_account(registry, owner, account, *, include_review=False, after=(0, 0, 0)):
     """Read one page without fitting, provider calls, or mailbox writes."""
     deadline = monotonic() + DEADLINE_SECONDS
     service = AccountConfigurationService(registry)
@@ -150,7 +150,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(""
         raise PreviewError(exc.code) from None
 
     decisions = []
-    for folder, validity, uid, payload, absent, _, disappeared in page:
+    for folder, validity, uid, payload, absent, _, disappeared, _ in page:
         identity = (folder, validity, uid)
         reason = model_status
         if payload is None:
@@ -180,7 +180,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(""
         if model_status == "ready" else None,
         "coverage": coverage,
         "limit_reached": False,
-        "next_after": json.dumps([page[-1][0], -page[-1][2]], separators=(",", ":")) if len(rows) > PAGE_SIZE else None,
+        "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][7], -page[-1][2]], separators=(",", ":")) if len(rows) > PAGE_SIZE else None,
         "_mailbox_binding": mailbox_binding(snapshot.values),
         "_destination_generations": model.scope.generations if model_status == "ready" else {},
         "_model_publication": model.publication if model_status == "ready" else None,
