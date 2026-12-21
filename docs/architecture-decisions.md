@@ -102,6 +102,16 @@ Each pass loads the latest compatible publication and applies the configured sco
 The indexer handles missing vectors under separate provider authorization.
 Automatic dispatch checks the publication again before it claims each move.
 
+Keep model compatibility independent of the full configuration revision.
+Use current indexed destination names and UIDVALIDITY values with the mailbox, embedding activation, and runtime to check the model.
+Keep the publication and training due time when an operator changes operational controls.
+Resolve sources independently, so changing a source does not require publishing a new model.
+This separation lets operators tune or pause sorting between scheduled fits.
+
+Keep the full revision for settings, probes, previews, approvals and in-flight operations.
+Check the revision and the publication before each automatic move claim.
+Check current LIST and generations before using the model or dispatching a move.
+
 When live sorting is enabled, move each qualifying message as soon as it passes all safety checks.
 
 ### Change historical labels without moving mail

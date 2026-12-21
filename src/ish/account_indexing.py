@@ -11,7 +11,7 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .index_library import initialize_library, scoped_id
+from .index_library import destination_policy, initialize_library, scoped_id
 from .message import Message
 from .preview_runner import PreviewError
 
@@ -85,21 +85,22 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         initialize_library(db)
-        scope, _ = scoped_id(db, registry, owner, account, revision=revision, create=True)
+        scope, snapshot = scoped_id(db, registry, owner, account, revision=revision, create=True)
+        policy = destination_policy(snapshot.values)
         for (name,) in db.execute("SELECT name FROM index_folders WHERE scope=?", (scope,)).fetchall():
             if name not in folders:
                 db.execute(
                     """UPDATE index_folders SET listed=0, verified=0, revision=?,
                        disappeared=MAX(disappeared, ?),
-                       eligible=CASE WHEN ? OR revision<>? THEN 0 ELSE eligible END
+                       eligible=CASE WHEN ? OR revision NOT IN (?, ?) THEN 0 ELSE eligible END
                        WHERE scope=? AND name=?""",
-                    (revision, name not in seen, name in seen, revision, scope, name),
+                    (policy, name not in seen, name in seen, policy, revision, scope, name),
                 )
         db.executemany(
             """INSERT INTO index_folders (scope, name, revision, eligible, listed) VALUES (?, ?, ?, ?, 1)
                ON CONFLICT(scope, name) DO UPDATE SET revision=excluded.revision,
                eligible=excluded.eligible, listed=1""",
-            ((scope, name, revision, name in eligible) for name in folders),
+            ((scope, name, policy, name in eligible) for name in folders),
         )
         order = db.execute(
             """SELECT name FROM index_folders WHERE scope=? AND listed=1

@@ -139,9 +139,9 @@ docker run --rm --network none --user "${API_UID}:${API_GID}" \
   --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once
 ```
 
-If indexing sets `ISH_DRY_RUN` or classification threshold variables, pass the same values to this container.
-These values contribute to the account configuration revision.
 Use `poll` to run on a schedule. Keep the registry mount on restart.
+Set dry-run and threshold overrides in the automatic sorter to control its passes.
+These overrides do not change the trainer's schedule.
 See [Train a registry account offline](usage.md#train-a-registry-account-offline) for commands and results.
 
 ## Upgrade registry automatic sorting
@@ -152,14 +152,14 @@ Stop the old automatic sorter before you replace its image.
 1. [Back up the registry and key](migration.md#1-find-the-existing-mounts-and-back-up).
 2. Use the same approved image digest for the API, indexer, trainer and automatic sorter.
 3. Keep the existing registry directory, file name, service user and key mount.
-4. [Refresh each account's index](usage.md#index-an-imported-account).
-5. [Publish a model for each enabled account](#train-a-registry-account-in-docker).
+4. [Check each enabled account for a compatible publication](migration.md#upgrade-existing-account-models).
+5. [Publish a model](#train-a-registry-account-in-docker) if the account requires one.
 6. [Run and check a dry pass](usage.md#run-registry-automatic-sorting).
 7. Follow the [live cutover checks](migration.md#switch-to-registry-automatic-sorting) before enabling moves.
 
-Use identical dry-run and threshold environment overrides for indexing, training and automatic sorting.
-Keep the sorter without the live command-line opt-in during verification.
-Keep legacy model and scan files for rollback. The upgraded sorter reads new registry publications.
+Keep the sorter in dry-run mode during verification.
+Keep legacy model and scan files for rollback.
+The upgraded sorter can reuse a compatible registry publication.
 
 ## Simulation with Docker Compose
 

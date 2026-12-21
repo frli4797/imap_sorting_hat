@@ -1,6 +1,7 @@
 """Registry storage for indexed mail, independent of imported snapshot evidence."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 from time import monotonic
 
@@ -8,7 +9,7 @@ from imapclient.exceptions import IMAPClientError
 
 from .account_configuration import AccountConfigurationService
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
-from .folders import mailbox_name_key
+from .folders import configured_folder_from_entry, mailbox_name_key
 from .message import Message
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 
@@ -80,6 +81,31 @@ def scoped_id(db, registry, owner, account, *, revision=None, create=False):
     return (scope[0] if scope else None), snapshot
 
 
+def destination_policy(values):
+    """Identify the settings that can change the eligible destinations in a LIST."""
+    policy = []
+    for field in ("destination_folders", "ignore_folders"):
+        selections = map(configured_folder_from_entry, values[field])
+        policy.append(sorted({(mailbox_name_key(item.name), item.include_subfolders) for item in selections}))
+    return "destinations-v1:" + hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+
+
+def discovery_keys(snapshot):
+    """Accept an independent policy stamp or a provably current pre-upgrade discovery."""
+    return destination_policy(snapshot.values), snapshot.revision
+
+
+def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=None):
+    """Retag a known current discovery before its full revision becomes obsolete."""
+    if scope is None:
+        scope, _ = scoped_id(db, registry, owner, account, revision=snapshot.revision)
+    if scope is not None:
+        db.execute(
+            "UPDATE index_folders SET revision=? WHERE scope=? AND revision=?",
+            (destination_policy(snapshot.values), scope, snapshot.revision),
+        )
+
+
 @dataclass(frozen=True)
 class IndexedExample:
     """An observed copy with current label eligibility and provenance."""
@@ -128,7 +154,7 @@ def examples_in_scope(db, scope, snapshot, owner, account):
            JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
            LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
            LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
-           WHERE o.scope=? AND f.revision=? ORDER BY o.id""", (scope, snapshot.revision),
+           WHERE o.scope=? AND f.revision IN (?, ?) ORDER BY o.id""", (scope, *discovery_keys(snapshot)),
     ):
         if retired:
             state = "retired"
@@ -166,8 +192,8 @@ def _correction_evidence(db, scope, snapshot, owner, account, previous, replacem
     for row in db.execute(
         """SELECT o.id, o.hash, o.folder, o.validity, o.uid, o.first_seen, o.absent, f.eligible
            FROM index_observations o JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
-           AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision=?
-           WHERE o.scope=? AND o.id IN (?, ?)""", (snapshot.revision, scope, previous, replacement),
+           AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision IN (?, ?)
+           WHERE o.scope=? AND o.id IN (?, ?)""", (*discovery_keys(snapshot), scope, previous, replacement),
     ):
         rows[row[0]] = row[1:]
     old, new = rows.get(previous), rows.get(replacement)
