@@ -8,11 +8,26 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 4. Unify the message library
 
-Review the [implementation draft](https://github.com/frli4797/imap_sorting_hat/pull/65).
-Keep indexed labels on mailbox observations and retain imported labels independently of archive activation.
-Evaluate proposed folder corrections from ordinary index passes.
-Use two complete passes to check absence and confirm the replacement.
-Measure where bounded scans leave too little evidence.
+Implement the approved design in [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
+Have the Enterprise Architect review the revised implementation and tests before merge.
+Keep labels on [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
+Preserve filing decisions without reconstructing each message's movements.
+
+- Assess each destination independently. Exclude known or possible ISH placements across registrations of the same mailbox.
+- Propose a [correction](architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
+  Keep proposals read-only. Preserve independently eligible labels when a link is uncertain.
+  If ISH first sees the destination after the first verified source absence, skip the correction.
+  Test that both eligible labels survive a restart without a new proposal.
+- Reuse observations and folder progress from ordinary polls. Justify any extra storage.
+  Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
+- Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
+  Verify that a later independent filing can supply a label after an ISH move.
+- Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
+  Compare the revision with its base and explain what changed since the first draft.
+  Account for fields and update rules that replace the five proposed tables.
+  Compare database writes and poll time for sparse and dense folders.
+  Preserve current training examples, publication, schedule and queue behavior. Add no mailbox or provider calls.
+  Keep imported history out of paid indexing without separate authorization.
 
 ### Simplify embeddings and training before production migration
 

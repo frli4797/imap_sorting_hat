@@ -53,6 +53,7 @@ def test_genuine_arrival_requires_two_passes_and_survives_restart(scenario):
     assert rows[source, 1].state == new.state == "ambiguous"
     assert rows[source, 1].library_label == source
     assert new.library_label == destination
+    assert sum(copy.library_label is not None for copy in rows.values()) == 10
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM index_corrections").fetchone() == (0,)
     clock[0] += 181
@@ -60,63 +61,76 @@ def test_genuine_arrival_requires_two_passes_and_survives_restart(scenario):
     assert proposals(registry, account, clock) == []
 
 
-@pytest.mark.parametrize("event", ["copy_then_delete", "competing_arrival", "competing_source",
-                                  "generation_reset", "partial_pass", "initial_discovery"])
-def test_insufficient_or_ambiguous_evidence_is_withheld(scenario, monkeypatch, event):
-    from ish import account_indexing
-
-    registry, account, mailbox, clock = scenario
-    source, destination, competitor = DESTINATIONS[:3]
-    original = mailbox.folders[source][1]
-    if event == "competing_source":
-        extra = mailbox.append(competitor, original)
-    if event != "initial_discovery":
-        run_pass(registry, account, mailbox)
-    clock[0] += 60
-    mailbox.append(destination, original)
-    if event == "competing_arrival":
-        mailbox.append(competitor, original)
-    if event == "competing_source":
-        mailbox.folders[competitor].pop(extra)
-    if event == "generation_reset":
-        mailbox.validities[destination] += 1
-    if event == "partial_pass":
-        with monkeypatch.context() as patch:
-            patch.setattr(account_indexing, "FOLDERS_PER_PASS", 9)
-            mailbox.folders[source].pop(1)
-            run_pass(registry, account, mailbox)
-    elif event != "copy_then_delete":
-        mailbox.folders[source].pop(1)
-        run_pass(registry, account, mailbox)
-    else:
-        run_pass(registry, account, mailbox)
-        mailbox.folders[source].pop(1)
-    for _ in range(3):
-        clock[0] += 60
-        run_pass(registry, account, mailbox)
-        assert proposals(registry, account, clock) == []
-
-
-def test_departure_before_arrival_still_requires_a_later_verification(scenario):
+def test_seen_copy_then_deletion_preserves_both_labels(scenario):
     registry, account, mailbox, clock = scenario
     source, destination = DESTINATIONS[:2]
     run_pass(registry, account, mailbox)
-    old = observations(registry, account)[source, 1]
+    clock[0] += 60
+    new_uid = mailbox.append(destination, mailbox.folders[source][1])
+    run_pass(registry, account, mailbox)
+    mailbox.folders[source].pop(1)
+    for _ in range(2):
+        clock[0] += 60
+        run_pass(registry, account, mailbox)
+    rows = observations(registry, account)
+    assert rows[source, 1].library_label == source
+    assert rows[destination, new_uid].library_label == destination
+    assert proposals(registry, account, clock) == []
+
+
+@pytest.mark.parametrize("initial", [True, False], ids=["initial_discovery", "generation_reset"])
+def test_discovery_cannot_supply_a_genuine_arrival(scenario, initial):
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    if not initial:
+        run_pass(registry, account, mailbox)
+        mailbox.validities[destination] += 1
+    clock[0] += 60
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    for _ in range(2):
+        run_pass(registry, account, mailbox)
+        clock[0] += 60
+    assert observations(registry, account)[destination, replacement].library_label == destination
+    assert proposals(registry, account, clock) == []
+
+
+def test_departure_before_arrival_preserves_both_labels_across_restart(scenario):
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
     clock[0] += 60
     original = mailbox.folders[source].pop(1)
     run_pass(registry, account, mailbox)
     clock[0] += 60
     new_uid = mailbox.append(destination, original)
+    for _ in range(3):
+        run_pass(registry, account, mailbox)
+        assert proposals(registry, account, clock) == []
+        registry = type(registry)(registry.path)
+        clock[0] += 60
+    rows = observations(registry, account)
+    assert rows[source, 1].library_label == source
+    assert rows[destination, new_uid].library_label == destination
+
+
+def test_inbox_filing_gets_independent_label_without_link(scenario):
+    registry, account, mailbox, clock = scenario
+    destination = DESTINATIONS[0]
+    uid = mailbox.append("INBOX", mailbox.folders[destination].pop(1))
     run_pass(registry, account, mailbox)
+    clock[0] += 30
+    replacement = mailbox.append(destination, mailbox.folders["INBOX"].pop(uid))
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    run_pass(registry, account, mailbox)
+    rows = observations(registry, account)
+    assert rows["INBOX", uid].library_label is None
+    assert rows[destination, replacement].library_label == destination
     assert proposals(registry, account, clock) == []
-    clock[0] += 60
-    run_pass(registry, account, mailbox)
-    new = observations(registry, account)[destination, new_uid]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
 
 
 @pytest.mark.parametrize("kind", ["13_folders", "sparse_history"])
-def test_normal_rotation_withholds_incomplete_scope_evidence(scenario, kind):
+def test_normal_rotation_verifies_relevant_uids_despite_unrelated_history(scenario, kind):
     from ish.account_configuration import AccountConfigurationService
     from ish.account_indexing import FOLDERS_PER_PASS, UID_WINDOW
 
@@ -133,23 +147,27 @@ def test_normal_rotation_withholds_incomplete_scope_evidence(scenario, kind):
         assert 1 + len(DESTINATIONS) + len(extra) == FOLDERS_PER_PASS + 1
     else:
         folder = DESTINATIONS[-1]
-        mailbox.folders[folder][UID_WINDOW + 1] = mailbox.folders[folder][1]
-        mailbox.next_uids[folder] = UID_WINDOW + 2
-    for _ in range(3):
+        sparse_uid = UID_WINDOW * 6 + 1
+        mailbox.folders[folder][sparse_uid] = mailbox.folders[folder][1]
+        mailbox.next_uids[folder] = sparse_uid + 1
+    for _ in range(8):
         run_pass(registry, account, mailbox)
-        clock[0] += 30
+        clock[0] += 20
     new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
+    observed_proposals = set()
     for _ in range(5):
         run_pass(registry, account, mailbox)
-        assert proposals(registry, account, clock) == []
-        clock[0] += 60
+        observed_proposals.update(proposals(registry, account, clock))
+        clock[0] += 30
     rows = observations(registry, account)
+    assert observed_proposals == {(rows[source, 1].observation_id, rows[destination, new_uid].observation_id)}
     assert rows[source, 1].absent_checks == 2 and rows[destination, new_uid].absent_checks == 0
+    assert sum(copy.library_label is not None for copy in rows.values()) == (10 if kind == "13_folders" else 11)
     if kind == "13_folders":
         selected = {command[1] for command in mailbox.commands if command[0] == "EXAMINE"}
         assert set(extra).issubset(selected)
     else:
-        assert (folder, UID_WINDOW + 1) in rows
+        assert (folder, sparse_uid) in rows
         assert (folder, 1) in rows
 
 
@@ -173,23 +191,30 @@ def move_item(registry, account, source, destination, uid):
     return store, operation, item
 
 
+def simulate_placement(registry, account, mailbox, source, destination, phase):
+    """Record the simulated move in dispatch order without calling IMAP."""
+    store, operation, item = move_item(registry, account, source, destination, 1)
+    if phase != "pending":
+        assert store.claim(operation, item)
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    if phase == "applied":
+        assert store.record(operation, item, "acknowledged", destination_uid=replacement)
+        assert store.record(operation, item, phase, destination_uid=replacement)
+    elif phase == "outcome_unknown":
+        assert store.record(operation, item, phase)
+    if phase != "pending":
+        store.finish(operation)
+    return replacement, operation
+
+
 @pytest.mark.parametrize("phase", ["pending", "outcome_unknown", "applied"])
-def test_ish_placements_are_withheld_but_known_placement_can_be_corrected(scenario, phase):
+def test_ish_placements_are_withheld_and_later_filings_own_their_labels(scenario, phase):
     registry, account, mailbox, clock = scenario
     source, destination, correction = DESTINATIONS[:3]
     run_pass(registry, account, mailbox)
     old = observations(registry, account)[source, 1]
     clock[0] += 1
-    store, operation, item = move_item(registry, account, source, destination, 1)
-    new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
-    if phase != "pending":
-        assert store.claim(operation, item)
-        if phase == "applied":
-            assert store.record(operation, item, "acknowledged", destination_uid=new_uid)
-            assert store.record(operation, item, "applied", destination_uid=new_uid)
-        else:
-            assert store.record(operation, item, phase)
-        store.finish(operation)
+    new_uid, _ = simulate_placement(registry, account, mailbox, source, destination, phase)
     for _ in range(2):
         clock[0] += 3
         run_pass(registry, account, mailbox)
@@ -203,7 +228,8 @@ def test_ish_placements_are_withheld_but_known_placement_can_be_corrected(scenar
             clock[0] += 60
             run_pass(registry, account, mailbox)
         corrected = observations(registry, account)[correction, corrected_uid]
-        assert proposals(registry, account, clock) == [(placed.observation_id, corrected.observation_id)]
+        assert corrected.library_label == correction
+        assert proposals(registry, account, clock) == []
 
 
 def test_explicit_correction_remains_scoped_to_its_observations(scenario):
@@ -223,7 +249,6 @@ def test_explicit_correction_remains_scoped_to_its_observations(scenario):
     run_pass(registry, account, mailbox)
     rows = observations(registry, account)
     old, new, separate = rows[source, 1], rows[destination, replacement], rows[other, unrelated]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
     confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, clock[0],
                        connection=index_connection(mailbox))
     assert proposals(registry, account, clock) == []
@@ -308,7 +333,8 @@ def test_library_preserves_retained_history_and_labels_across_archive_deactivati
     assert list(message_library(reopened, "owner", account)) == active
 
 
-def test_established_label_survives_destination_policy_change(scenario):
+@pytest.mark.parametrize("legacy", [False, True], ids=["stored_label", "pre_upgrade_observation"])
+def test_established_label_survives_destination_policy_change(scenario, legacy):
     from ish.account_configuration import AccountConfigurationService
     from ish.message_library import message_library
 
@@ -316,6 +342,9 @@ def test_established_label_survives_destination_policy_change(scenario):
     run_pass(registry, account, mailbox)
     folder = DESTINATIONS[0]
     old = observations(registry, account)[folder, 1]
+    if legacy:
+        with registry._connect() as db:
+            db.execute("UPDATE index_observations SET filing_eligible=NULL WHERE id=?", (old.observation_id,))
     configuration = AccountConfigurationService(registry)
     current = configuration.resolve("owner", account)
     configuration.update("owner", account, current.revision, dict(destination_folders=list(DESTINATIONS[1:])))
@@ -374,3 +403,284 @@ def test_copy_first_seen_in_arrival_pass_has_no_verified_source_baseline(scenari
     assert copied[source, source_uid].absent_checks == 2
     assert copied[destination, replacement].absent_checks == 0
     assert proposals(registry, account, clock) == []
+
+
+def test_competing_departures_remain_ambiguous_when_one_ages_out(scenario):
+    registry, account, mailbox, clock = scenario
+    first, destination, second = DESTINATIONS[:3]
+    second_uid = mailbox.append(second, mailbox.folders[first][1])
+    run_pass(registry, account, mailbox)
+    clock[0] += 60
+    original = mailbox.folders[first].pop(1)
+    run_pass(registry, account, mailbox)
+    clock[0] += 60
+    mailbox.folders[second].pop(second_uid)
+    new_uid = mailbox.append(destination, original)
+    run_pass(registry, account, mailbox)
+    clock[0] += 60
+    run_pass(registry, account, mailbox)
+    assert proposals(registry, account, clock) == []
+    clock[0] += 150
+    registry = type(registry)(registry.path)
+    run_pass(registry, account, mailbox)
+    assert proposals(registry, account, clock) == []
+    rows = observations(registry, account)
+    assert rows[first, 1].library_label == first
+    assert rows[second, second_uid].library_label == second
+    assert rows[destination, new_uid].library_label == destination
+
+
+@pytest.mark.parametrize("had_proposal", [False, True])
+def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(scenario, monkeypatch, had_proposal):
+    registry, account, mailbox, clock = scenario
+    source, destination, later = DESTINATIONS[:3]
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    mailbox.append(destination, mailbox.folders[source].pop(1))
+    run_pass(registry, account, mailbox)
+    if had_proposal:
+        clock[0] += 30
+        run_pass(registry, account, mailbox)
+        assert len(proposals(registry, account, clock)) == 1
+
+    def fail_list():
+        raise OSError("Synthetic LIST failure")
+
+    clock[0] += 30
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "list_folders", fail_list)
+        assert run_pass(registry, account, mailbox)["status"] == "discovery_failed"
+    assert proposals(registry, account, clock) == []
+    registry = type(registry)(registry.path)
+    clock[0] += 30
+    run_pass(registry, account, mailbox)
+    assert proposals(registry, account, clock) == []
+
+    old = observations(registry, account)[destination, 1]
+    clock[0] += 30
+    replacement = mailbox.append(later, mailbox.folders[destination].pop(1))
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    run_pass(registry, account, mailbox)
+    new = observations(registry, account)[later, replacement]
+    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
+
+
+@pytest.mark.parametrize(("phase", "historical"), [("applied", False), ("applied", True), ("outcome_unknown", False)])
+def test_other_account_on_same_mailbox_withholds_ish_placement(scenario, tmp_path, monkeypatch, phase, historical):
+    from ish.account_configuration import AccountConfigurationService
+
+    registry, account, mailbox, clock = scenario
+    _, shared = register_index_account(tmp_path, monkeypatch, owner="other", username="initial@example.test")
+    _, distinct = register_index_account(tmp_path, monkeypatch, username="distinct@example.test")
+    configuration = AccountConfigurationService(registry)
+    current = configuration.resolve("other", shared)
+    configuration.update("other", shared, current.revision, dict(username="mail@example.test", password="synthetic"))
+    source, destination, correction = DESTINATIONS[:3]
+    for owner, selected in (("owner", account), ("other", shared), ("owner", distinct)):
+        run_pass(registry, selected, mailbox, owner=owner)
+
+    clock[0] += 10
+    replacement, operation = simulate_placement(registry, account, mailbox, source, destination, phase)
+    if historical:
+        with registry._connect() as db:
+            binding, = db.execute("SELECT binding FROM sorting_dispatches WHERE operation_id=?", (operation,)).fetchone()
+            alias = "historical-synthetic-binding"
+            db.execute("INSERT INTO sorting_binding_aliases VALUES (?, ?)", (alias, binding))
+            db.execute("UPDATE sorting_operations SET binding=? WHERE id=?", (alias, operation))
+            db.execute("UPDATE sorting_dispatches SET binding=? WHERE operation_id=?", (alias, operation))
+
+    from ish.message_library import message_library
+    from ish.observation_evidence import proposed_corrections
+
+    for _ in range(2):
+        clock[0] += 30
+        for owner, selected in (("owner", account), ("other", shared), ("owner", distinct)):
+            run_pass(registry, selected, mailbox, owner=owner)
+    entries = {(row.observation.folder, row.observation.uid): row for row in message_library(registry, "other", shared)}
+    placed = entries[destination, replacement]
+    assert placed.label is None
+    assert proposed_corrections(registry, "other", shared, now=clock[0], window=300) == []
+    assert observations(registry, distinct)[destination, replacement].library_label == destination
+    assert len(proposals(registry, distinct, clock)) == 1
+
+    if phase == "applied":
+        following = mailbox.append(correction, mailbox.folders[destination].pop(replacement))
+        for _ in range(2):
+            clock[0] += 30
+            run_pass(registry, shared, mailbox, owner="other")
+        revised = next(row for row in message_library(registry, "other", shared)
+                       if row.observation.folder == correction and row.observation.uid == following)
+        assert revised.label == correction
+        assert proposed_corrections(registry, "other", shared, now=clock[0], window=300) == []
+
+
+@pytest.mark.parametrize("phase", ["pending", "sending", "outcome_unknown"])
+def test_unresolved_source_blocks_proposal_to_an_unrelated_folder(scenario, phase):
+    registry, account, mailbox, clock = scenario
+    source, ish_destination, alternate = DESTINATIONS[:3]
+    run_pass(registry, account, mailbox)
+    clock[0] += 1
+    store, operation, item = move_item(registry, account, source, ish_destination, 1)
+    if phase != "pending":
+        assert store.claim(operation, item)
+    if phase == "outcome_unknown":
+        assert store.record(operation, item, "outcome_unknown")
+        store.finish(operation)
+    replacement = mailbox.append(alternate, mailbox.folders[source].pop(1))
+    for _ in range(2):
+        clock[0] += 3
+        run_pass(registry, account, mailbox)
+        registry = type(registry)(registry.path)
+    rows = observations(registry, account)
+    assert rows[source, 1].absent_checks == 2
+    assert rows[alternate, replacement].absent_checks == 0
+    assert proposals(registry, account, clock) == []
+    assert rows[source, 1].library_label is None
+
+
+def test_content_without_indexed_observation_never_enters_ordinary_queue(scenario):
+    from unittest.mock import Mock
+
+    from fake_imap import FakeMailboxMessage
+    from ish.embedding_recovery import (
+        EmbeddingService, activate_new_messages, current_training_binding, training_profile_selection,
+    )
+    from ish.imap import parse_message
+    from ish.index_library import scoped_id, store_content
+    from test_account_indexing import IndexMailbox
+    from test_embedding_recovery import PROFILE
+
+    registry, account, _, clock = scenario
+    mailbox = IndexMailbox({"INBOX": {}})
+    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)
+    provider = Mock(return_value=[[0.125] * 1536])
+    fixture = FakeMailboxMessage("Synthetic history", "author@example.test", "", "Synthetic archived text")
+
+    def index(*, authorized):
+        clock[0] += 10
+        reopened = type(registry)(registry.path)
+        service = EmbeddingService(embed=provider, allow_provider=authorized, limit=1)
+        return run_pass(reopened, account, mailbox, select_profile=training_profile_selection,
+                        ensure_embeddings=service.ensure_embeddings)
+
+    assert index(authorized=False)["embeddings"]["pending"] == 0
+    with registry._connect() as db:
+        scope, _ = scoped_id(db, registry, "owner", account)
+        key = store_content(db, scope, parse_message(fixture.raw_parts()))
+        assert db.execute("SELECT COUNT(*) FROM index_observations WHERE scope=? AND hash=?", (scope, key)).fetchone() == (0,)
+    counts = [index(authorized=authorized)["embeddings"]["pending"] for authorized in (False, True)]
+    provider.assert_not_called()
+    assert counts == [0, 0]
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM training_embedding_audit WHERE action='claim'").fetchone() == (0,)
+
+    mailbox.append("INBOX", fixture)
+    assert index(authorized=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert index(authorized=True)["embeddings"]["pending"] == 0
+    provider.assert_called_once()
+
+
+def test_reversed_order_waits_for_replacement_check_after_second_absence(scenario):
+    registry, account, mailbox, clock = scenario
+    destination, source = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
+    old = observations(registry, account)[source, 1]
+    clock[0] += 30
+    new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    run_pass(registry, account, mailbox)
+    assert observations(registry, account)[source, 1].absent_checks == 2
+    assert proposals(registry, account, clock) == []
+    clock[0] += 30
+    run_pass(registry, account, mailbox)
+    new = observations(registry, account)[destination, new_uid]
+    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
+
+
+def test_competing_arrival_in_last_folder_vetoes_pending_retirement(scenario):
+    from ish.account_configuration import AccountConfigurationService
+
+    registry, account, mailbox, clock = scenario
+    extras = ["Z1", "Z2", "Z3"]
+    for folder in extras:
+        mailbox.folders[folder] = {}
+        mailbox.validities[folder] = mailbox.next_uids[folder] = 1
+    configuration = AccountConfigurationService(registry)
+    current = configuration.resolve("owner", account)
+    configuration.update("owner", account, current.revision, dict(destination_folders=[*DESTINATIONS, *extras]))
+    for _ in range(2):
+        run_pass(registry, account, mailbox)
+        clock[0] += 30
+    source, destination = DESTINATIONS[:2]
+    original = mailbox.folders[source].pop(1)
+    first = mailbox.append(destination, original)
+    second = mailbox.append(extras[-1], original)
+
+    mailbox.commands.clear()
+    run_pass(registry, account, mailbox)
+    assert ("EXAMINE", extras[-1]) not in mailbox.commands
+    assert (extras[-1], second) not in observations(registry, account)
+    assert proposals(registry, account, clock) == []
+    for _ in range(3):
+        clock[0] += 30
+        run_pass(registry, account, mailbox)
+        assert proposals(registry, account, clock) == []
+    rows = observations(registry, account)
+    assert rows[source, 1].absent_checks == 2
+    assert rows[destination, first].library_label == destination
+    assert rows[extras[-1], second].library_label == extras[-1]
+
+
+def test_embedding_cooldown_does_not_break_verified_mailbox_evidence(scenario):
+    from ish.embedding_recovery import activate_new_messages, current_training_binding, training_profile_selection
+    from test_embedding_recovery import PROFILE
+
+    registry, account, mailbox, clock = scenario
+    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)
+
+    def verify_mailbox():
+        result = run_pass(
+            registry, account, mailbox, select_profile=training_profile_selection,
+            ensure_embeddings=lambda **_: ({}, {"embedding_rate_wait"}),
+        )
+        assert result["issues"] == ["embedding_rate_wait"]
+
+    source, destination = DESTINATIONS[:2]
+    verify_mailbox()
+    clock[0] += 30
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    verify_mailbox()
+    clock[0] += 30
+    verify_mailbox()
+    rows = observations(registry, account)
+    assert proposals(registry, account, clock) == [(rows[source, 1].observation_id,
+                                                   rows[destination, replacement].observation_id)]
+
+
+@pytest.mark.parametrize("recent_hit", [True, False], ids=["verified_prior_range", "first_seen_only"])
+def test_source_and_replacement_can_be_verified_on_different_passes(scenario, recent_hit):
+    from ish.account_indexing import UID_WINDOW
+    from fake_imap import FakeMailboxMessage
+
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    mailbox.folders[source][UID_WINDOW + 1] = FakeMailboxMessage("High UID", "sender", "", "Separate text")
+    mailbox.next_uids[source] = UID_WINDOW + 2
+    for _ in range(2 if recent_hit else 3):
+        run_pass(registry, account, mailbox)
+        clock[0] += 30
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    run_pass(registry, account, mailbox)
+    assert proposals(registry, account, clock) == []
+    seen = set()
+    for _ in range(4):
+        clock[0] += 30
+        run_pass(registry, account, mailbox)
+        seen.update(proposals(registry, account, clock))
+    rows = observations(registry, account)
+    old, new = rows[source, 1], rows[destination, replacement]
+    assert old.absent_checks == 2 and new.absent_checks == 0
+    assert (old.library_label, new.library_label) == (source, destination)
+    assert seen == ({(old.observation_id, new.observation_id)} if recent_hit else set())

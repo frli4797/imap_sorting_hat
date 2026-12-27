@@ -11,7 +11,7 @@ from .account_configuration import AccountConfigurationService
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .folders import configured_folder_from_entry, mailbox_name_key
 from .message import Message
-from .move_store import PREVIEW_SECONDS
+from .move_store import DISPATCH_MAILBOX_BINDINGS, PREVIEW_SECONDS
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 
 _SCHEMA = (
@@ -47,14 +47,6 @@ _SCHEMA = (
         replacement INTEGER NOT NULL REFERENCES index_observations(id),
         confirmed REAL NOT NULL, PRIMARY KEY (scope, previous), UNIQUE (scope, replacement)
     )""",
-    """CREATE TABLE IF NOT EXISTS index_label_baselines (
-        scope INTEGER PRIMARY KEY REFERENCES index_scopes(id),
-        last_observation INTEGER NOT NULL, destinations TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS index_observation_labels (
-        observation INTEGER PRIMARY KEY REFERENCES index_observations(id),
-        folder TEXT NOT NULL
-    )""",
     """CREATE TABLE IF NOT EXISTS index_gaps (
         scope INTEGER NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL,
         PRIMARY KEY (scope, folder, validity, uid),
@@ -83,23 +75,29 @@ _SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS index_embeddings_by_status
        ON index_embeddings(scope, profile, generation, completed, attempted, hash)""",
-    """CREATE TABLE IF NOT EXISTS index_evidence_scans (
-        scope INTEGER PRIMARY KEY REFERENCES index_scopes(id),
-        attempt INTEGER NOT NULL, verified INTEGER, chain INTEGER, revision TEXT,
-        coverage TEXT
-    )""",
-    """CREATE TABLE IF NOT EXISTS index_departure_evidence (
-        observation INTEGER PRIMARY KEY REFERENCES index_observations(id),
-        chain INTEGER NOT NULL, last_present REAL NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS index_arrival_evidence (
-        scope INTEGER NOT NULL REFERENCES index_scopes(id),
-        replacement INTEGER PRIMARY KEY REFERENCES index_observations(id),
-        detected INTEGER NOT NULL, chain INTEGER NOT NULL, first_seen REAL NOT NULL
-    )""",
-    """CREATE INDEX IF NOT EXISTS index_arrival_evidence_by_scope
-       ON index_arrival_evidence(scope, chain, first_seen)""",
+
 )
+
+
+# Index tables are optional on existing registries. Upgrade them on the index path.
+_OBSERVATION_COLUMNS = {
+    "index_scopes": (
+        "proof_pass INTEGER NOT NULL DEFAULT 0",
+        "proof_complete INTEGER NOT NULL DEFAULT 0",
+        "proof_epoch INTEGER NOT NULL DEFAULT 0",
+        "proof_revision TEXT",
+    ),
+    "index_folders": (
+        "positive_window TEXT",
+        "arrival_baseline REAL",
+        "arrival_frontier REAL",
+    ),
+    "index_observations": (
+        "filing_eligible INTEGER",
+        "retirement_source INTEGER REFERENCES index_observations(id)",
+        "retirement_proof TEXT",
+    ),
+}
 
 
 def encode_index_content(message):
@@ -128,6 +126,16 @@ def initialize_library(db):
     """Add index tables only when the explicit indexing command is used."""
     for statement in _SCHEMA:
         db.execute(statement)
+    for table, definitions in _OBSERVATION_COLUMNS.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        for definition in definitions:
+            if definition.split()[0] not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS index_pending_retirements
+           ON index_observations(scope, json_extract(retirement_proof, '$.epoch'), retirement_source)
+           WHERE retirement_source IS NOT NULL""",
+    )
 
 
 def store_content(db, scope, message):
@@ -149,33 +157,16 @@ def store_observation(db, scope, folder, validity, uid, message, now):
     folder = mailbox_name_key(folder)
     key = store_content(db, scope, message)
     inserted = db.execute(
-        """INSERT OR IGNORE INTO index_observations (scope, folder, validity, uid, hash, first_seen)
-           VALUES (?, ?, ?, ?, ?, ?)""", (scope, folder, validity, uid, key, now),
+        """INSERT OR IGNORE INTO index_observations (scope, folder, validity, uid, hash, first_seen, filing_eligible)
+           SELECT scope, name, ?, ?, ?, ?, eligible FROM index_folders WHERE scope=? AND name=?""",
+        (validity, uid, key, now, scope, folder),
     )
-    if inserted.rowcount:
-        db.execute(
-            """INSERT INTO index_observation_labels
-               SELECT ?, name FROM index_folders WHERE scope=? AND name=? AND eligible=1""",
-            (inserted.lastrowid, scope, folder),
-        )
-    elif db.execute(
+    if not inserted.rowcount and db.execute(
         "SELECT hash FROM index_observations WHERE scope=? AND folder=? AND validity=? AND uid=?",
         (scope, folder, validity, uid),
     ).fetchone() != (key,):
         raise PreviewError("index_content_conflict")
-    return key
-
-
-def preserve_observation_labels(db, scope):
-    """Preserve pre-upgrade filing labels without rewriting retained observations."""
-    db.execute(
-        """INSERT OR IGNORE INTO index_label_baselines
-           SELECT ?, COALESCE((SELECT MAX(id) FROM index_observations), 0),
-                  json_group_array(name)
-           FROM index_folders WHERE scope=? AND eligible=1
-           HAVING NOT EXISTS (SELECT 1 FROM index_label_baselines WHERE scope=?)""",
-        (scope, scope, scope),
-    )
+    return key, inserted.lastrowid if inserted.rowcount else None
 
 
 def scoped_id(db, registry, owner, account, *, revision=None, create=False):
@@ -244,44 +235,54 @@ _MOVE_ITEMS = """FROM sorting_previews AS v
     )"""
 
 
-def observed_move_receipts(db, owner, account, binding):
-    """Return scoped links backed by native MOVE acknowledgments."""
-    for source, validity, uid, destination, target_validity, target_uid in db.execute(
-        f"""SELECT p.source_folder, p.uidvalidity, p.uid,
-                   p.destination, p.destination_uidvalidity, i.destination_uid {_MOVE_ITEMS}
+def _move_receipts(db, owner, account, binding):
+    """Return canonical destination copy IDs acknowledged by ISH in this account."""
+    return {(mailbox_name_key(folder), validity, uid) for folder, validity, uid in db.execute(
+        f"""SELECT p.destination, p.destination_uidvalidity, i.destination_uid {_MOVE_ITEMS}
             AND i.destination_uid IS NOT NULL AND i.status IN ('acknowledged', 'applied', 'flags_unverified')""",
         (owner, account, binding, binding),
+    )}
+
+
+def move_label_guards(db, scope, account, binding):
+    """Return only this scope's observation IDs affected by a mailbox move."""
+    resolved_sources, resolved_targets, unresolved = set(), set(), set()
+    guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
+    for observation, guard in db.execute(
+        f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS (
+                SELECT CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END AS source,
+                       p.uidvalidity AS source_validity, p.uid AS source_uid,
+                       CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END AS target,
+                       p.destination_uidvalidity AS target_validity, i.destination_uid AS target_uid,
+                       v.expires_at-:preview_seconds AS proposed
+                FROM sorting_items i JOIN sorting_operations op ON op.id=i.operation_id
+                JOIN sorting_previews v ON v.id=op.preview_id
+                JOIN sorting_proposals p ON p.preview_id=v.id AND p.id=i.proposal_id
+                LEFT JOIN sorting_dispatches d ON d.operation_id=op.id
+                  AND d.source_key=CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END
+                  AND d.uidvalidity=p.uidvalidity AND d.uid=p.uid
+                WHERE (i.status='pending' AND op.status='running' AND op.binding IN (SELECT * FROM bindings))
+                   OR ((d.binding IN (SELECT * FROM bindings) OR
+                          (d.binding IS NOT NULL AND op.account_id=:account AND v.configuration_revision IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding=d.binding)))
+                       AND i.status IN ('sending', 'outcome_unknown', 'acknowledged', 'applied', 'flags_unverified'))
+            )
+            SELECT src.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_source' END
+            FROM moves m JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
+              AND src.validity=m.source_validity AND src.uid=m.source_uid
+            UNION ALL
+            SELECT target.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_target' END
+            FROM moves m JOIN index_observations target ON target.scope=:scope AND target.folder=m.target
+              AND target.validity=m.target_validity
+            LEFT JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
+              AND src.validity=m.source_validity AND src.uid=m.source_uid
+            WHERE target.uid=m.target_uid OR (
+                m.target_uid IS NULL AND target.first_seen>=m.proposed AND (src.id IS NULL OR src.hash=target.hash)
+            )""",
+        dict(scope=scope, binding=binding, account=account, preview_seconds=PREVIEW_SECONDS),
     ):
-        yield (mailbox_name_key(source), validity, uid), (mailbox_name_key(destination), target_validity, target_uid)
-
-
-def _move_receipts(db, owner, account, binding):
-    """Return canonical destination copy IDs acknowledged by ISH."""
-    return {destination for _, destination in observed_move_receipts(db, owner, account, binding)}
-
-
-def unresolved_move_destinations(db, scope, owner, account, binding):
-    """Return possible ISH placements and what is known about their source."""
-    return tuple(
-        (mailbox_name_key(destination), validity, key, created)
-        for destination, validity, key, created in db.execute(
-            f"""SELECT p.destination, p.destination_uidvalidity, (
-                    SELECT src.hash FROM index_observations src WHERE src.scope=?
-                    AND src.folder=CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END
-                    AND src.validity=p.uidvalidity AND src.uid=p.uid
-                ), v.expires_at - ? {_MOVE_ITEMS}
-                AND i.destination_uid IS NULL AND (i.status IN ('sending', 'outcome_unknown')
-                    OR (i.status='pending' AND o.status='running'))""",
-            (scope, PREVIEW_SECONDS, owner, account, binding, binding),
-        )
-    )
-
-
-def possible_ish_destination(moves, folder, validity, key, first_seen):
-    """Withhold new copies that an unresolved scoped move could explain."""
-    return any(target == folder and generation == validity and first_seen >= created
-               and (source_key is None or source_key == key)
-               for target, generation, source_key, created in moves)
+        guards[guard].add(observation)
+    return resolved_sources, resolved_targets, unresolved
 
 
 def moved_messages(db, scope, name, validity, first, last):
@@ -312,32 +313,29 @@ def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_la
     """Read live-copy labels and retain old observations without changing import rows."""
     binding = mailbox_binding(snapshot.values)
     receipts = _move_receipts(db, owner, account, binding)
-    unresolved = unresolved_move_destinations(db, scope, owner, account, binding) if include_library_labels else ()
+    withheld = set()
+    if include_library_labels:
+        _, move_targets, unresolved = move_label_guards(db, scope, account, binding)
+        withheld = move_targets | unresolved
     labels_available = include_library_labels and db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name='index_observation_labels'",
+        "SELECT 1 FROM pragma_table_info('index_observations') WHERE name='filing_eligible'",
     ).fetchone()
-    baseline = db.execute(
-        "SELECT last_observation, destinations FROM index_label_baselines WHERE scope=?", (scope,),
-    ).fetchone() if labels_available else None
-    cutoff, folders = (baseline[0], set(json.loads(baseline[1]))) if baseline else (0, set())
-    stored_label = "l.folder" if labels_available else "NULL"
-    labels_join = "LEFT JOIN index_observation_labels l ON l.observation=o.id" if labels_available else ""
+    stored_label = "COALESCE(o.filing_eligible, f.eligible)" if labels_available else "f.eligible"
     policy_clause = "" if include_library_labels else "AND f.revision IN (?, ?)"
     params = (scope,) if include_library_labels else (scope, *discovery_keys(snapshot))
     for (observation, folder, validity, uid, payload, absent, eligible, retired, corrected,
-         ambiguous, key, first_seen, owned) in db.execute(
+         ambiguous, owned) in db.execute(
         f"""SELECT o.id, o.folder, o.validity, o.uid, c.payload, o.absent, f.eligible,
                   outgoing.previous IS NOT NULL, incoming.replacement IS NOT NULL,
                   EXISTS (SELECT 1 FROM index_observations peer
                           WHERE peer.scope=o.scope AND peer.hash=o.hash AND peer.id<>o.id
                           AND NOT EXISTS (SELECT 1 FROM index_corrections retired
                                           WHERE retired.scope=peer.scope AND retired.previous=peer.id)),
-                  o.hash, o.first_seen, {stored_label}
+                  {stored_label}
            FROM index_observations o JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
            JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
            LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
            LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
-           {labels_join}
            WHERE o.scope=? {policy_clause} ORDER BY o.id""", params,
     ):
         if retired:
@@ -351,14 +349,8 @@ def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_la
         else:
             state = "observed"
         label = folder if eligible and state in ("observed", "manual_correction") else None
-        library_label = None
-        if include_library_labels and state == "manual_correction":
-            library_label = folder
-        elif include_library_labels and state not in ("retired", "ish_move") and not possible_ish_destination(
-            unresolved, folder, validity, key, first_seen,
-        ):
-            legacy = folder in folders if baseline else eligible
-            library_label = owned or (folder if legacy and (not baseline or observation <= cutoff) else None)
+        independently_eligible = owned and state not in ("retired", "ish_move") and observation not in withheld
+        library_label = folder if include_library_labels and (corrected or independently_eligible) and not retired else None
         yield IndexedExample(
             observation, folder, validity, uid, Message(uid, *json.loads(payload)), absent, state, label, library_label,
         )

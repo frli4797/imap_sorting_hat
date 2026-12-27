@@ -25,7 +25,7 @@ class LibraryExample:
 
 
 def examples_in_library(db, owner, account, scope, settings, archive, *, operating=False):
-    """Read both sources and support current training rules during the transition."""
+    """Keep the training projection until step 6 adopts observation-owned labels."""
     if archive:
         for key, sender, to, subject, body, folder, state in db.execute(
             """SELECT c.msg_hash, c.from_addr, c.to_addr, c.subject, c.body, l.folder, l.state

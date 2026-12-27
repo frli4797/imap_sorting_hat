@@ -17,6 +17,8 @@ EXPIRED_PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
 APPLY_SECONDS = 30
 MAX_SELECTION = 40
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+DISPATCH_MAILBOX_BINDINGS = """SELECT :binding UNION ALL
+    SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding=:binding"""
 
 
 class MoveRequestError(Exception):
@@ -303,22 +305,20 @@ class MoveStore:
         """Check canonical, historical and unresolved v1 claims before dispatch."""
         source_key = mailbox_name_key(folder)
         return db.execute(
-            """SELECT 1 FROM sorting_dispatches
-               WHERE binding IN (
-                   SELECT ? UNION ALL
-                   SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding = ?
-               ) AND source_key = ? AND uidvalidity = ? AND uid = ?
+            f"""SELECT 1 FROM sorting_dispatches
+               WHERE binding IN ({DISPATCH_MAILBOX_BINDINGS})
+                 AND source_key=:source AND uidvalidity=:validity AND uid=:uid
                UNION ALL
                SELECT 1 FROM sorting_operations o
                JOIN sorting_previews p ON p.id = o.preview_id
                JOIN sorting_dispatches d ON d.operation_id = o.id
-               WHERE o.account_id = ? AND p.configuration_revision IS NULL
-                 AND d.source_key = ? AND d.uidvalidity = ? AND d.uid = ?
+               WHERE o.account_id=:account AND p.configuration_revision IS NULL
+                 AND d.source_key=:source AND d.uidvalidity=:validity AND d.uid=:uid
                  AND NOT EXISTS (
                      SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding = d.binding
                  )
                LIMIT 1""",
-            (binding, binding, source_key, validity, uid, account, source_key, validity, uid),
+            dict(binding=binding, source=source_key, validity=validity, uid=uid, account=account),
         ).fetchone()
 
     @staticmethod

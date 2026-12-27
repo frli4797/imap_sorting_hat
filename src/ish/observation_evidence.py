@@ -1,155 +1,168 @@
-"""Evaluate external folder changes from ordinary read-only index windows."""
+"""Evaluate label retirement from verified index windows."""
 
 import json
-from dataclasses import dataclass
 
 from .account_mailbox import mailbox_binding
-from .index_library import (
-    matches_index_content_key, observed_move_receipts, possible_ish_destination, scoped_id,
-    unresolved_move_destinations,
-)
+from .index_library import matches_index_content_key, move_label_guards, scoped_id
 from .message import Message
 
 
-@dataclass(frozen=True)
-class FolderEvidence:
-    """One bounded reconciliation that saw the entire current UID range."""
-
-    validity: int
-    high: int
-    checked_at: float
-    departures: tuple[int, ...]
-
-
-def start_scan(db, scope):
-    """Make earlier evidence unavailable while a new index pass is in progress."""
-    db.execute(
-        """INSERT INTO index_evidence_scans (scope, attempt) VALUES (?, 1)
-           ON CONFLICT(scope) DO UPDATE SET attempt=attempt+1""", (scope,),
-    )
-
-
-def finish_scan(db, scope, revision, folders):
-    """Keep sparse transition evidence across consecutive complete passes."""
-    attempt, verified, chain, old_revision, old_coverage = db.execute(
-        "SELECT attempt, verified, chain, revision, coverage FROM index_evidence_scans WHERE scope=?", (scope,),
-    ).fetchone()
-    previous = json.loads(old_coverage) if old_coverage is not None else {}
-    coverage = {name: (item.validity, item.high, item.checked_at) for name, item in folders.items()}
-    adjacent = (verified == attempt - 1 and old_revision == revision and previous.keys() == coverage.keys()
-                and all(previous[name][0] == item.validity and previous[name][1] <= item.high
-                        and previous[name][2] <= item.checked_at for name, item in folders.items()))
-    if adjacent:
-        db.executemany(
-            """INSERT INTO index_departure_evidence
-               SELECT id, ?, ? FROM index_observations WHERE id=? AND uid<=? AND first_seen<=?
-               ON CONFLICT(observation) DO UPDATE
-               SET chain=excluded.chain, last_present=excluded.last_present""",
-            ((chain, previous[name][2], observation, previous[name][1], previous[name][2])
-             for name, item in folders.items() for observation in item.departures),
-        )
-        for name, item in folders.items():
+def start_scan(registry, owner, account, revision):
+    """Hide earlier proof before any network read and break interrupted chains."""
+    with registry._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        scope, _ = scoped_id(db, registry, owner, account, revision=revision)
+        if scope is not None and db.execute(
+            "SELECT 1 FROM pragma_table_info('index_scopes') WHERE name='proof_pass'",
+        ).fetchone():
             db.execute(
-                """INSERT OR IGNORE INTO index_arrival_evidence
-                   SELECT o.scope, o.id, ?, ?, o.first_seen FROM index_observations o
-                   JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
-                   WHERE o.scope=? AND o.folder=? AND o.validity=? AND o.uid BETWEEN ? AND ?
-                     AND o.first_seen>? AND o.absent=0 AND f.eligible=1
-                     AND EXISTS (
-                         SELECT 1 FROM index_observations src
-                         JOIN index_departure_evidence d ON d.observation=src.id AND d.chain=?
-                         WHERE src.scope=o.scope AND src.hash=o.hash AND src.folder<>o.folder
-                           AND src.absent>0 AND d.last_present<o.first_seen
-                     )""",
-                (attempt, chain, scope, name, item.validity, previous[name][1] + 1, item.high,
-                 previous[name][2], chain),
+                """UPDATE index_scopes SET proof_pass=proof_pass+1,
+                   proof_epoch=CASE WHEN proof_complete<>proof_pass THEN proof_pass+1 ELSE proof_epoch END
+                   WHERE id=?""", (scope,),
             )
+
+
+def discover_scan(db, scope, revision, folders_changed):
+    """Begin proof for a new scope and invalidate earlier discovery identities."""
     db.execute(
-        """UPDATE index_evidence_scans SET verified=?, chain=?, revision=?, coverage=? WHERE scope=?""",
-        (attempt, chain if adjacent else attempt, revision, json.dumps(coverage), scope),
+        """UPDATE index_scopes SET proof_pass=MAX(1, proof_pass), proof_revision=?,
+           proof_epoch=CASE WHEN proof_revision IS NOT ? OR ? THEN MAX(1, proof_pass) ELSE proof_epoch END
+           WHERE id=?""", (revision, revision, folders_changed, scope),
     )
 
 
-def _peers(db, scope, key, chain, replacement):
-    """Find exact-content candidates by scoped index key and current generation."""
-    return db.execute(
-        """SELECT o.id, o.folder, o.validity, o.uid, o.first_seen, o.absent, d.last_present
-           FROM index_observations o
-           JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder AND f.validity=o.validity
-           LEFT JOIN index_departure_evidence d ON d.observation=o.id AND d.chain=?
-           WHERE o.scope=? AND o.hash=? AND o.id<>? AND f.listed=1 AND f.verified=1""",
-        (chain, scope, key, replacement),
-    ).fetchall()
+def reset_generation(db, scope, folder):
+    """Discard prior UID evidence when a previously seen generation changes."""
+    db.execute(
+        """UPDATE index_folders SET positive_window=NULL, arrival_baseline=NULL, arrival_frontier=NULL
+           WHERE scope=? AND name=?""", (scope, folder),
+    )
+    db.execute("UPDATE index_scopes SET proof_epoch=proof_pass WHERE id=?", (scope,))
 
 
-def _proposal(db, scope, chain, row, moved_sources, moved_destinations, unresolved, since):
-    """Require one departure, one arrival and no manual or ISH explanation."""
-    replacement, folder, validity, uid, seen, key, payload = row
-    if ((folder, validity, uid) in moved_destinations
-            or possible_ish_destination(unresolved, folder, validity, key, seen)):
-        return None
-    try:
-        message = Message(uid, *json.loads(payload))
-        if not matches_index_content_key(key, message):
-            return None
-    except (ValueError, TypeError, RecursionError):
-        return None
-    peers = _peers(db, scope, key, chain, replacement)
-    departures = [peer for peer in peers if peer[1] != folder and peer[5] > 0
-                  and peer[6] is not None and since <= peer[6] < seen and peer[1:4] not in moved_sources]
-    if len(departures) != 1:
-        return None
-    previous, old_folder, old_validity, _, old_seen, absent, last_present = departures[0]
-    if (absent < 2 or possible_ish_destination(unresolved, old_folder, old_validity, key, old_seen)
-            or any(peer[0] != previous and peer[4] > last_present for peer in peers)):
-        return None
-    if db.execute(
-        """SELECT 1 FROM index_corrections WHERE scope=?
-           AND (previous IN (?, ?) OR replacement IN (?, ?))""",
-        (scope, previous, replacement, previous, replacement),
+def record_arrival(db, scope, observation, now):
+    """Capture a possible retirement only at a genuine arrival's first observation."""
+    db.execute(
+        """WITH match AS (
+               SELECT a.id, s.proof_epoch, s.proof_pass, json_extract(f.positive_window, '$.at') AS present
+               FROM index_observations b JOIN index_scopes s ON s.id=b.scope
+               JOIN index_folders dest ON dest.scope=b.scope AND dest.name=b.folder
+               JOIN index_observations a ON a.scope=b.scope AND a.hash=b.hash AND a.folder<>b.folder
+               JOIN index_folders f ON f.scope=a.scope AND f.name=a.folder AND f.validity=a.validity
+               WHERE b.id=:observation AND b.scope=:scope AND b.filing_eligible=1
+                 AND dest.validity=b.validity AND dest.arrival_baseline IS NOT NULL
+                 AND f.listed=1 AND f.eligible=1 AND COALESCE(a.filing_eligible, f.eligible)=1 AND a.absent=0
+                 AND json_extract(f.positive_window, '$.epoch')=s.proof_epoch
+                 AND a.uid BETWEEN json_extract(f.positive_window, '$.first')
+                               AND json_extract(f.positive_window, '$.last')
+                 AND a.first_seen<=present AND present<:now
+                 AND NOT EXISTS (SELECT 1 FROM index_observations peer
+                                 WHERE peer.scope=b.scope AND peer.hash=b.hash AND peer.id NOT IN (a.id,b.id))
+           )
+           UPDATE index_observations SET (retirement_source, retirement_proof)=(
+               SELECT id, json_object('epoch', proof_epoch, 'arrival_pass', proof_pass, 'present', present) FROM match
+           ) WHERE id=:observation AND EXISTS (SELECT 1 FROM match)""",
+        dict(scope=scope, observation=observation, now=now),
+    )
+
+
+def record_window(db, scope, folder, validity, first, last, uids, *, caught_up, now):
+    """Remember one real search range and update only copies in pending proof."""
+    attempt, epoch = db.execute("SELECT proof_pass, proof_epoch FROM index_scopes WHERE id=?", (scope,)).fetchone()
+    if caught_up:
+        stamp = json.dumps(dict(epoch=epoch, first=first, last=last, at=now))
+        db.execute(
+            """UPDATE index_folders SET positive_window=?, arrival_frontier=?,
+               arrival_baseline=COALESCE(arrival_baseline, (
+                   SELECT ? FROM index_coverage c WHERE c.scope=index_folders.scope
+                     AND c.folder=index_folders.name AND c.validity=index_folders.validity
+                     AND c.completed_high IS NOT NULL
+               )) WHERE scope=? AND name=?""", (stamp, now, now, scope, folder),
+        )
+    if not db.execute(
+        """SELECT 1 FROM index_observations WHERE scope=? AND retirement_source IS NOT NULL
+           AND json_extract(retirement_proof, '$.epoch')=? LIMIT 1""", (scope, epoch),
     ).fetchone():
-        return None
-    return previous, replacement
+        return
+    params = dict(scope=scope, folder=folder, validity=validity, first=first, last=last,
+                  present=json.dumps(list(uids)), attempt=attempt, epoch=epoch, checked=now)
+    # Seeing the source after the arrival permanently rules out this pair.
+    db.execute(
+        """UPDATE index_observations SET retirement_source=NULL, retirement_proof=NULL
+           WHERE scope=:scope AND json_extract(retirement_proof, '$.epoch')=:epoch AND retirement_source IN (
+               SELECT id FROM index_observations WHERE scope=:scope AND folder=:folder
+                 AND validity=:validity AND uid IN (SELECT value FROM json_each(:present))
+           )""", params,
+    )
+    db.execute(
+        """WITH seen(uid) AS (SELECT value FROM json_each(:present))
+           UPDATE index_observations SET
+             retirement_source=CASE WHEN uid IN seen THEN retirement_source END,
+             retirement_proof=CASE WHEN uid IN seen THEN json_set(retirement_proof, '$.confirmed', :checked) END
+           WHERE scope=:scope AND folder=:folder AND validity=:validity AND uid BETWEEN :first AND :last
+             AND retirement_source IS NOT NULL AND json_extract(retirement_proof, '$.epoch')=:epoch
+             AND (uid NOT IN seen OR (
+                   json_extract(retirement_proof, '$.confirmed') IS NULL
+                   AND json_extract(retirement_proof, '$.arrival_pass')<:attempt
+                   AND EXISTS (SELECT 1 FROM index_observations a
+                               WHERE a.id=index_observations.retirement_source AND a.absent>=2)
+             ))""",
+        params,
+    )
 
 
 def proposed_corrections(registry, owner, account, *, now, window):
-    """Read proposals for a supplied evaluation window without applying any label."""
+    """Propose retiring an eligible label without changing the observation or training."""
     if window <= 0:
         raise ValueError("Supply a positive correction evaluation window.")
     with registry._connect(read_only=True) as db:
         db.execute("BEGIN")
         scope, snapshot = scoped_id(db, registry, owner, account)
         if scope is None or not db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE name='index_evidence_scans'",
+            "SELECT 1 FROM pragma_table_info('index_scopes') WHERE name='proof_pass'",
         ).fetchone():
             return []
-        scan = db.execute(
-            """SELECT verified, chain, coverage FROM index_evidence_scans
-               WHERE scope=? AND attempt=verified AND revision=?""", (scope, snapshot.revision),
-        ).fetchone()
-        if scan is None:
-            return []
-        verified, chain, coverage = scan
-        if any(checked_at > now for _, _, checked_at in json.loads(coverage).values()):
-            return []
-        since = now - window
-        arrivals = db.execute(
-            """SELECT o.id, o.folder, o.validity, o.uid, o.first_seen, o.hash, c.payload
-               FROM index_arrival_evidence a JOIN index_observations o ON o.id=a.replacement
-               JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder AND f.validity=o.validity
-               JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
-               WHERE a.scope=? AND a.chain=? AND a.detected<? AND a.first_seen BETWEEN ? AND ?
-                 AND f.eligible=1 AND f.listed=1 AND f.verified=1 AND o.absent=0
-                 AND NOT EXISTS (SELECT 1 FROM index_departure_evidence d
-                                 WHERE d.observation=o.id AND d.chain=a.chain)
-               ORDER BY o.id""", (scope, chain, verified, since, now),
+        rows = db.execute(
+            """SELECT a.id, b.id, b.hash, c.payload FROM index_observations b
+               JOIN index_scopes s ON s.id=b.scope
+               JOIN index_observations a ON a.scope=b.scope AND a.id=b.retirement_source
+               JOIN index_content c ON c.scope=b.scope AND c.hash=b.hash
+               JOIN index_folders old ON old.scope=a.scope AND old.name=a.folder AND old.validity=a.validity
+               JOIN index_folders new ON new.scope=b.scope AND new.name=b.folder AND new.validity=b.validity
+               WHERE b.scope=:scope AND b.retirement_source IS NOT NULL
+                 AND s.proof_pass=s.proof_complete AND s.proof_revision=:revision
+                 AND s.proof_epoch=json_extract(b.retirement_proof, '$.epoch')
+                 AND json_extract(b.retirement_proof, '$.confirmed') BETWEEN b.first_seen AND :now
+                 AND json_extract(b.retirement_proof, '$.present')>=:since
+                 AND b.first_seen<=:now AND a.absent>=2 AND b.absent=0
+                 AND old.listed=1 AND old.eligible=1 AND new.listed=1 AND new.eligible=1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM index_folders f LEFT JOIN index_coverage c
+                       ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
+                     WHERE f.scope=b.scope AND f.listed=1 AND (
+                         f.arrival_baseline IS NULL OR f.arrival_baseline>b.first_seen
+                         OR f.arrival_frontier IS NULL OR f.arrival_frontier NOT BETWEEN b.first_seen AND :now
+                         OR c.high_water IS NULL OR c.high_water<>f.newest
+                     )
+                 )
+                 AND NOT EXISTS (SELECT 1 FROM index_observations peer
+                                 WHERE peer.scope=b.scope AND peer.hash=b.hash AND peer.id NOT IN (a.id,b.id))
+                 AND NOT EXISTS (SELECT 1 FROM index_corrections x WHERE x.scope=b.scope
+                                 AND (x.previous IN (a.id,b.id) OR x.replacement IN (a.id,b.id)))
+               ORDER BY b.id""",
+            dict(scope=scope, revision=snapshot.revision, now=now, since=now-window),
         ).fetchall()
-        if not arrivals:
+        if not rows:
             return []
-        binding = mailbox_binding(snapshot.values)
-        moves = tuple(observed_move_receipts(db, owner, account, binding))
-        sources = {source for source, _ in moves}
-        destinations = {target for _, target in moves}
-        unresolved = unresolved_move_destinations(db, scope, owner, account, binding)
-        proposals = (_proposal(db, scope, chain, row, sources, destinations, unresolved, since) for row in arrivals)
-        return [proposal for proposal in proposals if proposal is not None]
+        sources, targets, unresolved = move_label_guards(db, scope, account, mailbox_binding(snapshot.values))
+        blocked = sources | targets | unresolved
+        proposals = []
+        for previous, replacement, key, payload in rows:
+            if previous in blocked or replacement in blocked:
+                continue
+            try:
+                if matches_index_content_key(key, Message(None, *json.loads(payload))):
+                    proposals.append((previous, replacement))
+            except (TypeError, ValueError, RecursionError):
+                continue
+        return proposals
