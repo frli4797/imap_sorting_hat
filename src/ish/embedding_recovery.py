@@ -24,7 +24,7 @@ from .message import Message
 from . import provider_budget
 from .embedding_tokens import MAX_INPUT_TOKENS, input_token_bound
 from .provider_budget import ProviderCall, ProviderRejected, ProviderResponse
-from .training_library import TrainingConflict, _identity, _library_exists
+from .training_library import TrainingConflict, _identity, archive_library
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS training_embedding_scopes (
@@ -179,16 +179,6 @@ def _scope(db, owner, account, binding, *, create=False):
     return None
 
 
-def _library(db, owner, account, binding):
-    """Resolve the optional immutable archive for a verified mailbox."""
-    if _library_exists(db):
-        return db.execute(
-            """SELECT id, source_digest FROM training_libraries
-               WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
-        ).fetchone()
-    return None
-
-
 def _select(db, scope, profile, *, archive, evidence_changed=False):
     """Advance the generation only when the effective selection changes."""
     if not evidence_changed and (scope.profile, scope.archive_enabled) == (profile, archive):
@@ -235,7 +225,7 @@ class EmbeddingRecovery:
         with self.registry._connect(read_only=not write) as db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             binding = _identity(db, self.owner, self.account)
-            archive = _library(db, self.owner, self.account, binding)
+            archive = archive_library(db, self.owner, self.account, binding)
             if archive and archive[1] == self.snapshot:
                 scope = _scope(db, self.owner, self.account, binding, create=write)
                 yield db, archive[0], binding, scope
@@ -556,7 +546,7 @@ def update_mailbox_embeddings(registry, owner, account, binding, profile, action
                 _log(db, scope.id, selected, action, {"released": count})
             return {"released": count}
         revoke = action == "revoke"
-        archive = _library(db, owner, account, binding)
+        archive = archive_library(db, owner, account, binding)
         if scope:
             _deactivate(db, scope, selected, archive[0] if archive else None, revoke)
         return {"status": "revoked" if revoke else "inactive"}
@@ -590,7 +580,7 @@ class EmbeddingService:
         scope = _scope(db, owner, account, binding)
         if not scope or scope.profile != profile:
             return None, None
-        archive = _library(db, owner, account, binding)
+        archive = archive_library(db, owner, account, binding)
         return scope, archive[0] if archive else None
 
     @staticmethod

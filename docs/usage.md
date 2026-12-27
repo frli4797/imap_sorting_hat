@@ -161,6 +161,8 @@ This clears the stop for that key across the registry. It leaves uncertain input
 Confirm a change only when you can identify the exact two copies and verify that a person moved the mail.
 Equal content or a missing UID alone can also result from copying and deletion.
 The index keeps those cases ambiguous until you confirm the change.
+Ordinary index passes also record evidence for offline evaluation of possible corrections.
+Use confirmation to change the current training label.
 
 1. Run `observations` in place of `once`.
 2. Find the previous and replacement observation IDs.

@@ -6,6 +6,13 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### PR 4. Unify the message library
+
+Keep indexed labels on mailbox observations and retain imported labels independently of archive activation.
+Evaluate proposed folder corrections from ordinary index passes.
+Use two complete passes to check absence and confirm the replacement.
+Measure where bounded scans leave too little evidence.
+
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.

@@ -108,6 +108,16 @@ def _library_exists(db):
     ).fetchone() is not None
 
 
+def archive_library(db, owner, account, binding):
+    """Resolve the retained import for a verified mailbox independently of activation."""
+    if _library_exists(db):
+        return db.execute(
+            """SELECT id, source_digest FROM training_libraries
+               WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
+        ).fetchone()
+    return None
+
+
 @contextmanager
 def _cache_snapshot(source, registry_path):
     """Read an offline rollback-journal backup with one SQLite read snapshot."""
