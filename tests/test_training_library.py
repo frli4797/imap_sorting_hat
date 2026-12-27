@@ -80,7 +80,7 @@ def test_direct_v011_upgrade_preserves_all_rows_and_rolls_back(tmp_path, capsys)
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     account = register(registry, tmp_path, "owner", "primary")
     source = tmp_path / "cache.sqlite"
-    synthetic_live_uids = legacy_cache(source, count=110, historic=34)
+    synthetic_live_uids = legacy_cache(source, count=16_000, historic=3400)
     original = source.read_bytes()
     registry_before = registry.path.read_bytes()
     backup = tmp_path / "registry-backup.sqlite"
@@ -88,8 +88,8 @@ def test_direct_v011_upgrade_preserves_all_rows_and_rolls_back(tmp_path, capsys)
 
     assert command(registry, account, source, "--dry-run") == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["records"]["content"] == dict(source=111, imported=111, reused=0, unresolved=1)
-    assert plan["preserved_examples"] == 110
+    assert plan["records"]["content"] == dict(source=16_001, imported=16_001, reused=0, unresolved=1)
+    assert plan["preserved_examples"] == 16_000
     assert plan["immediately_usable_examples"] == 0
     assert registry.path.read_bytes() == registry_before
 
@@ -106,23 +106,23 @@ def test_direct_v011_upgrade_preserves_all_rows_and_rolls_back(tmp_path, capsys)
              "SELECT msg_hash, data FROM training_embeddings ORDER BY msg_hash"),
         ):
             assert old.execute(original_query).fetchall() == db.execute(imported_query).fetchall()
-        assert db.execute("SELECT COUNT(*) FROM training_embeddings WHERE profile = ''").fetchone() == (110,)
+        assert db.execute("SELECT COUNT(*) FROM training_embeddings WHERE profile = ''").fetchone() == (15_843,)
         evidence = db.execute("SELECT folder, uid, uidvalidity, evidence FROM training_observations").fetchall()
         historical_hashes = {key for uid, key in old.execute("SELECT uid, msg_hash FROM folder_messages")
                              if uid not in synthetic_live_uids}
         assert len({folder for folder, *_ in evidence}) == 9
-        assert sum(uid not in synthetic_live_uids for _, uid, _, _ in evidence) == 34
+        assert sum(uid not in synthetic_live_uids for _, uid, _, _ in evidence) == 3400
         assert all(validity is None and kind == "historical" for _, _, validity, kind in evidence)
 
     retained = list(retained_examples(registry, "owner", account, EMBEDDING_INPUT_PROFILE))
-    assert len(retained) == 111
-    assert sum(example.state == "imported" for example in retained) == 110
+    assert len(retained) == 16_001
+    assert sum(example.state == "imported" for example in retained) == 16_000
     assert all(example.vector is None for example in retained)
     assert historical_hashes <= {example.message.hash() for example in retained}
 
     assert command(AccountRegistry(registry.path), account, source) == 0
     repeat = json.loads(capsys.readouterr().out)
-    assert repeat["records"]["content"]["reused"] == 111
+    assert repeat["records"]["content"]["reused"] == 16_001
     shutil.copy2(backup, registry.path)  # Restore before allowing any registry writers.
     assert registry.path.read_bytes() == registry_before
     assert command(registry, account, source) == 0

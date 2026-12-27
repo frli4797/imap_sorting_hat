@@ -20,6 +20,73 @@ def simulate(fixture):
     return simulate_sorting(config, monotonic() + DEADLINE_SECONDS)
 
 
+@pytest.mark.usefixtures("simulation_embeddings")
+def test_simulation_refreshes_destination_hierarchy(registry_fixture):
+    """Use a new leaf when the previous destination becomes its parent."""
+    fixture = registry_fixture
+    mailbox = fixture.mailboxes[0]
+    before = simulate(fixture)
+    first = next(row for row in before["decisions"] if row["uid"] == 1)
+    assert first["destination"] == "INBOX/Work/A"
+
+    leaf = "INBOX/Work/A/New"
+    mailbox.folders[leaf] = {1: message("Invoice"), 2: message("Invoice")}
+    snapshot = deepcopy(mailbox.folders)
+    after = simulate(fixture)
+    updated = next(row for row in after["decisions"] if row["uid"] == 1)
+    assert updated["destination"] == leaf
+    assert set(after["_destination_generations"]) == {leaf, "INBOX/Work/B"}
+    assert fixture.clients["alice.example.test"].list_folders.call_count == 2
+    assert mailbox.folders == snapshot
+
+
+def test_simulation_distinguishes_empty_sources_and_mailbox_errors(registry_fixture):
+    """Separate an empty unread scan from missing or unverifiable mailbox metadata."""
+    fixture = registry_fixture
+    mailbox = fixture.mailboxes[0]
+    for item in mailbox.folders["INBOX"].values():
+        item.flags.add(b"\\Seen")
+    assert simulate(fixture)["decisions"] == []
+    assert mailbox.selections == [("INBOX", True)]
+
+    mailbox.generation = 0
+    with pytest.raises(PreviewError, match="uidvalidity_unavailable"):
+        simulate(fixture)
+    mailbox.generation = 31
+    mailbox.folders["Renamed"] = mailbox.folders.pop("INBOX")
+    with pytest.raises(PreviewError, match="sources_unavailable"):
+        simulate(fixture)
+
+    fixture.clients["alice.example.test"].list_folders.return_value = []
+    with pytest.raises(PreviewError, match="discovery_failed"):
+        simulate(fixture)
+    fixture.embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize(("override", "reasons"), [
+    ({}, {1: "confident", 2: "confident"}),
+    ({"ISH_CLASSIFICATION_PROBABILITY_THRESHOLD": "0.9"}, {1: "confident", 2: "low_confidence"}),
+    ({"ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD": "0.6"}, {1: "confident", 2: "ambiguous"}),
+], ids=("yaml", "probability", "runner_up_gap"))
+@pytest.mark.usefixtures("simulation_embeddings")
+def test_simulation_applies_environment_thresholds(registry_fixture, monkeypatch, override, reasons):
+    """Apply each override to the same distinct high and borderline predictions."""
+    from ish import sorting_preview
+
+    for key, value in override.items():
+        monkeypatch.setenv(key, value)
+    classifier = Mock(classes_=["INBOX/Work/A", "INBOX/Work/B"])
+    # The simulation visits UID 2 before UID 1.
+    classifier.predict_proba.return_value = [[0.75, 0.25], [0.96, 0.04]]
+    monkeypatch.setattr(sorting_preview, "fit_classifier", Mock(return_value=classifier))
+    rows = {row["uid"]: row for row in simulate(registry_fixture)["decisions"]}
+    assert {uid: row["confidence"] for uid, row in rows.items()} == {1: 0.96, 2: 0.75}
+    assert {uid: row["reason"] for uid, row in rows.items()} == reasons
+    assert {uid for uid, row in rows.items() if row["destination"]} == {
+        uid for uid, reason in reasons.items() if reason == "confident"
+    }
+
+
 @pytest.mark.parametrize("per_destination", [2, 4], ids=["sparse", "calibrated"])
 @pytest.mark.usefixtures("simulation_embeddings")
 def test_sorter_and_simulation_fit_and_predict_identically(registry_fixture, monkeypatch, tmp_path, per_destination):

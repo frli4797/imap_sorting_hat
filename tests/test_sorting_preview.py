@@ -66,6 +66,35 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
     assert {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()} == disk
 
 
+def test_indexed_review_truncates_display_text_without_changing_decisions(imported_moves):
+    """Apply the documented display limits to full stored text for a scored message."""
+    fixture = imported_moves
+    mailbox = fixture.mailboxes[0]
+    message = mailbox.folders["INBOX"][1]
+    message.from_addr = "S" * 260 + " <sender@example.test>"
+    message.subject = "Invoice " + "T" * 260
+    message.body = "B" * 500
+    prepare_model(fixture, 0, source_only=True)
+
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    with fixture.app.test_client() as client:
+        default = request_preview(client, account, token)
+        reviewed = request_preview(client, account, token, include_review=True)
+    assert default.status_code == reviewed.status_code == 200
+    assert default.json["model_publication"] == reviewed.json["model_publication"]
+    plain = next(row for row in default.json["decisions"] if row["uid"] == 1)
+    displayed = next(row for row in reviewed.json["decisions"] if row["uid"] == 1)
+    assert plain["destination"] == "INBOX/Work/A" and plain["reason"] == "confident"
+    assert "review" not in plain
+    assert {field: value for field, value in displayed.items() if field not in ("review", "proposal_id")} == {
+        field: value for field, value in plain.items() if field != "proposal_id"
+    }
+    text = displayed["review"]
+    assert text["sender"] == message.from_addr[:239] + "…"
+    assert text["subject"] == message.subject[:239] + "…"
+    assert text["excerpt"] == f"Subject: {message.subject}. {message.body}"[:319] + "…"
+
+
 def test_preview_denials_do_not_open_account_resources(registry_fixture):
     fixture = registry_fixture
     alice, bob = fixture.accounts
