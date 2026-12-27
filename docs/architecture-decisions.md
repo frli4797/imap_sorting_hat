@@ -7,11 +7,22 @@ First recorded 2026-12-14. Updated 2026-12-27.
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
 
+## Architecture review roles
+
+| Role | Responsibility |
+| --- | --- |
+| Human maintainer | Decide whether to change architectural principles or priorities and whether to grant exceptions. |
+| Enterprise Architect | Review proposals and implementation against these decisions. Discuss gaps and trade-offs with the maintainer. Record agreed principles and send recommendations to the Architect. Leave code and tests unchanged. |
+| Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Review delivery against the decisions. |
+| Developer | Implement the agreed scope. Update tests and guides. Raise conflicts before changing behavior. |
+
+Reviewers should identify the affected decision, show evidence of the gap and recommend the smallest change that resolves it.
+Routine implementation choices within the agreed design remain with the Architect and developers.
+
 ## Discuss departures with the human maintainer
 
-Architect and developer agents must follow the agreed principles and their [priority order](#resolve-design-trade-offs).
+All agents must follow the agreed principles and their [priority order](#resolve-design-trade-offs).
 This applies to design proposals, implementation and documentation.
-Agents can choose implementation details that respect these decisions.
 
 If a change would depart from an agreed decision, pause the affected work.
 
@@ -21,6 +32,21 @@ If a change would depart from an agreed decision, pause the affected work.
 4. Record the agreed change, its scope and rationale here. Update the roadmap if priorities change.
 
 An agent cannot authorize an exception by editing this record or approving another agent's proposal.
+
+## Simplify code and tests together
+
+Competing implementations can drift apart. A test can pass while production follows a different path.
+
+- Use one implementation for each shared rule. Justify new abstractions with a current need and a measurable benefit.
+- Identify which data determines the result. For example, a completed job cannot prove its cached vector is still available.
+- Remove replaced paths and obsolete tests together. Never keep a production path solely for tests.
+- If compatibility requires a temporary path, document its remaining users and removal condition.
+- Exercise production decisions with small synthetic fixtures. Replace external services with test doubles.
+- Keep large fixtures for capacity checks. Combine duplicate scenarios only when the remaining tests cover every distinct failure.
+- Preserve coverage for account isolation, historical data, move authorization, uncertain outcomes and provider charges.
+
+An independent simulation can serve a different purpose. Keep its tests separate from indexed Preview.
+Discuss any proposal to withdraw supported behavior with the maintainer before removing it.
 
 ## Preserve training history for each account
 

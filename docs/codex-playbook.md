@@ -1,6 +1,7 @@
 # Codex Playbook
 
-Use these prompt patterns when you want faster, more reliable Codex sessions on this repo.
+Choose the [agent role](architecture-decisions.md#architecture-review-roles) for the task.
+Use implementation prompts with developers. Ask the Enterprise Architect for a review and recommendations.
 
 ## Good Default Framing
 
@@ -14,6 +15,15 @@ When asking for work, include:
 - the intended branch or PR type if you want GitHub naming to follow a repo convention
 
 ## Prompt Recipes
+
+### Request an Enterprise Architect review
+
+```text
+Compare the proposed change with the accepted decisions and roadmap.
+Identify unnecessary code, duplicate tests and risks to supported behavior.
+Discuss departures with the maintainer. Recommend a PR sequence to the Architect.
+Leave code and tests unchanged.
+```
 
 ### Explore before editing
 
@@ -83,7 +93,7 @@ feature, fix, refactor, docs, test, or chore change.
 - [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
 - Ask for focused tests first, then the full suite if the change grows.
 - The [repository rules](../AGENTS.md) apply even when the prompt omits them.
-- Architect and developer agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
+- All agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
 - Ask explicitly for a branch and PR type if you want Codex to keep GitHub hygiene tight.
 
 ## Example High-Quality Request

@@ -17,7 +17,10 @@ The standalone `ish` sorter:
 
 ## High-Signal Rules
 
-- Architect and developer agents must follow the [architecture decisions](docs/architecture-decisions.md#discuss-departures-with-the-human-maintainer).
+- Follow the [architecture review roles](docs/architecture-decisions.md#architecture-review-roles).
+  The Enterprise Architect reviews decisions with the human maintainer and hands recommendations to the Architect.
+  The Enterprise Architect may edit only documentation and agent guidance. Leave code and tests unchanged in this role.
+- All agents must follow the [architecture decisions](docs/architecture-decisions.md#discuss-departures-with-the-human-maintainer).
   Discuss any proposed departure from an agreed principle or priority with the human maintainer.
   Wait for explicit agreement before making that change.
   Pause only the affected work. Continue work that follows the decisions.
@@ -124,6 +127,8 @@ For longer-lived context, see:
 
 ## Change Guidance
 
+- Apply the [simplification principles](docs/architecture-decisions.md#simplify-code-and-tests-together) to implementation and tests.
+  Explain what each new abstraction solves. Specify when to remove any temporary compatibility path.
 - When practical, pair code changes with unit tests or non-regression tests that cover the new behavior or the bug being fixed.
 - If a code change is not paired with tests, explain why the test was skipped or why it was not practical.
 - Add concise docstrings for new or changed public and private classes, functions, and methods when they carry behavior, workflow, or domain meaning. Prefer comments that explain purpose and intent for human readers over line-by-line narration.
