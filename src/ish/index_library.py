@@ -249,15 +249,19 @@ def move_label_guards(db, scope, account, binding):
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
     guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
     # An unresolved target has no destination UID to match, even after a reset.
+    # A same-mailbox dispatch can rule out a target by decoded fields when the
+    # current registration has no source. Keep that comparison inside SQLite.
     for observation, guard in db.execute(
         f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS (
                 SELECT CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END AS source,
                        p.uidvalidity AS source_validity, p.uid AS source_uid,
                        CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END AS target,
                        p.destination_uidvalidity AS target_validity, i.destination_uid AS target_uid,
+                       v.owner_id AS dispatch_owner, op.account_id AS dispatch_account,
+                       d.binding IN (SELECT * FROM bindings) AS bound_dispatch,
                        v.expires_at-:preview_seconds AS proposed
                 FROM sorting_items i JOIN sorting_operations op ON op.id=i.operation_id
-                JOIN sorting_previews v ON v.id=op.preview_id
+                JOIN sorting_previews v ON v.id=op.preview_id AND v.account_id=op.account_id
                 JOIN sorting_proposals p ON p.preview_id=v.id AND p.id=i.proposal_id
                 LEFT JOIN sorting_dispatches d ON d.operation_id=op.id
                   AND d.source_key=CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END
@@ -278,7 +282,30 @@ def move_label_guards(db, scope, account, binding):
             LEFT JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
             WHERE target.uid=m.target_uid OR (
-                m.target_uid IS NULL AND target.first_seen>=m.proposed AND (src.id IS NULL OR src.hash=target.hash)
+                m.target_uid IS NULL AND target.first_seen>=m.proposed AND CASE
+                    WHEN src.id IS NOT NULL THEN src.hash=target.hash
+                    WHEN m.bound_dispatch THEN NOT EXISTS (
+                        SELECT 1 FROM index_scopes dispatched
+                        JOIN index_observations original ON original.scope=dispatched.id AND original.folder=m.source
+                          AND original.validity=m.source_validity AND original.uid=m.source_uid
+                        JOIN index_content sent ON sent.scope=dispatched.id AND sent.hash=original.hash
+                        JOIN index_content own ON own.scope=target.scope AND own.hash=target.hash
+                        WHERE dispatched.owner=m.dispatch_owner AND dispatched.account=m.dispatch_account
+                          AND dispatched.binding=:binding AND CASE
+                            WHEN json_valid(sent.payload) AND json_valid(own.payload) THEN
+                              json_array_length(sent.payload)=4 AND json_array_length(own.payload)=4
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM json_each(sent.payload) WHERE type NOT IN ('text', 'null')
+                                  UNION ALL
+                                  SELECT 1 FROM json_each(own.payload) WHERE type NOT IN ('text', 'null')
+                              )
+                              AND EXISTS (
+                                  SELECT key, value FROM json_each(sent.payload)
+                                  EXCEPT SELECT key, value FROM json_each(own.payload)
+                              )
+                            ELSE 0 END
+                    )
+                    ELSE 1 END
             )""",
         dict(scope=scope, binding=binding, account=account, preview_seconds=PREVIEW_SECONDS),
     ):

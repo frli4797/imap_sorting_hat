@@ -238,8 +238,14 @@ def move_item(registry, account, source, destination, uid):
     return store, operation, item
 
 
-@pytest.mark.parametrize("reset", [False, True], ids=["acknowledged", "unknown_after_generation_change"])
-def test_native_placement_label_after_destination_generation_change(scenario, tmp_path, monkeypatch, reset):
+@pytest.mark.parametrize(
+    ("reset", "shared_before", "source_indexed"),
+    [(False, True, True), (True, True, True), (True, False, True), (True, False, False)],
+    ids=["acknowledged", "unknown_reset", "late_registration", "missing_source"],
+)
+def test_native_placement_label_after_destination_generation_change(
+    scenario, tmp_path, monkeypatch, reset, shared_before, source_indexed,
+):
     from fake_imap import FakeMailboxMessage
     from ish.account_configuration import AccountConfigurationService
     from ish.message_library import message_library
@@ -248,17 +254,19 @@ def test_native_placement_label_after_destination_generation_change(scenario, tm
     from test_account_indexing import index_connection
 
     registry, account, original, clock = scenario
-    _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
     destination, later = DESTINATIONS[:2]
-    original.append("INBOX", FakeMailboxMessage("Synthetic move", "sender", "", "Synthetic"))
+    original.append("INBOX", FakeMailboxMessage("Synthetic move", "sender", "recipient", "Synthetic"))
     mailbox = ApprovalMailbox(PreviewMailbox(original.folders, 1))
     monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
     monkeypatch.delenv("ISH_DRY_RUN", raising=False)
     service = AccountConfigurationService(registry)
     config = service.resolve("owner", account)
     service.update("owner", account, config.revision, dict(dry_run=False))
-    run_pass(registry, account, mailbox)
-    run_pass(registry, shared, mailbox, owner="other")
+    if source_indexed:
+        run_pass(registry, account, mailbox)
+    if shared_before:
+        _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+        run_pass(registry, shared, mailbox, owner="other")
     clock[0] += 30
     store, operation, _ = move_item(registry, account, "INBOX", destination, 1)
 
@@ -272,21 +280,44 @@ def test_native_placement_label_after_destination_generation_change(scenario, tm
     receipt, = store.get_operation("owner", account, "test")["items"]
     assert receipt["status"] == ("outcome_unknown" if reset else "applied")
     assert receipt["destination_uid"] == (None if reset else 2)
+    if not shared_before:
+        _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
 
     def labels(owner, selected):
         reopened = type(registry)(registry.path)
         return {(row.observation.folder, row.observation.uidvalidity, row.message.uid): row.label
                 for row in message_library(reopened, owner, selected)}
 
-    mailbox.folders[destination][3] = FakeMailboxMessage("Unrelated", "sender", "", "Other synthetic text")
+    # Descending history can index this colliding copy before the moved one.
+    mailbox.folders[destination][3] = FakeMailboxMessage("Synthetic move", "sende", "rrecipient", "Synthetic")
     generation = mailbox.generations[destination]
-    for _ in range(2):
+    expected_unrelated_label = destination if source_indexed else None
+    for late in (False, True):
+        if late:
+            clock[0] += 30 * 24 * 60 * 60
+            mailbox.folders[destination][4] = FakeMailboxMessage("Late arrival", "sender", "", "Unrelated")
         restart_poll(registry, account, mailbox, clock)
         restart_poll(registry, shared, mailbox, clock, owner="other")
         for owner, selected in (("owner", account), ("other", shared)):
             owned = labels(owner, selected)
             assert owned[destination, generation, 2] is None
-            assert owned[destination, generation, 3] == destination
+            assert owned[destination, generation, 1] == expected_unrelated_label
+            assert owned[destination, generation, 3] == expected_unrelated_label
+            if late:
+                assert owned[destination, generation, 4] == expected_unrelated_label
+    if source_indexed and not shared_before:
+        assert ("INBOX", 1, 1) not in labels("other", shared)
+        with registry._connect(read_only=True) as db:
+            dispatched, = db.execute(
+                """SELECT o.hash FROM index_observations o JOIN index_scopes s ON s.id=o.scope
+                   WHERE s.account=? AND o.folder='INBOX' AND o.uid=1""", (account,),
+            ).fetchone()
+            local, = db.execute(
+                """SELECT o.hash FROM index_observations o JOIN index_scopes s ON s.id=o.scope
+                   WHERE s.account=? AND o.folder=? AND o.validity=? AND o.uid=2""",
+                (shared, destination, generation),
+            ).fetchone()
+        assert local != dispatched
     mailbox.folders[later][2] = mailbox.folders[destination].pop(2)
     restart_poll(registry, account, mailbox, clock)
     assert labels("owner", account)[later, 1, 2] == later
