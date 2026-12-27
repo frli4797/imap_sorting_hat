@@ -281,7 +281,12 @@ Revoke a prior origin approval before assigning another origin. Changing profile
 
 ### Change historical labels without moving mail
 
-**Future workflow.** A user files examples in a new GitHub folder.
+**Planned behavior.** Let users correct one retained message or review a group, even after the mail leaves IMAP.
+Show the current label, its source and the proposed replacement.
+Changing a label leaves the message content and embedding intact.
+Show whether each correction is pending, excluded, used for training or held out for evaluation.
+
+**Example.** A user files examples in a new GitHub folder.
 Another 3,400 GitHub messages may exist only in the library.
 Refreshing the IMAP index alone cannot correct their old labels.
 
@@ -378,6 +383,35 @@ The API binds managed passwords to the account, host and login. Clients can set 
 password but cannot retrieve it. Revision checks protect saves and login tests. A
 settings change invalidates earlier proposals and preserves operation history.
 [#34](https://github.com/frli4797/imap_sorting_hat/pull/34)
+
+## Use the web UI for setup, review and correction
+
+**Decision.** Users should be able to set up an account, check how ISH sorts mail and correct mistakes.
+Routine sorting and scheduled training must continue with the browser closed.
+Prioritize problems that need a decision, such as a failed login or an uncertain move.
+
+**Available today.** An operator registers each account. The [web picker](accounts.md) lets owners switch accounts, test logins and configure folders.
+Owners can schedule sorting for imported accounts.
+Preview shows proposed destinations, confidence when available and reasons for skips. Users can approve selected proposals.
+
+**Planned behavior.** Keep the selected account visible. Scope each action, result and statistic to that account.
+Use the [account API](#separate-frontend-source-and-keep-one-deployment) for authorization and execution.
+
+| User task | What the UI must make clear |
+| --- | --- |
+| Set up and manage accounts | Guide users from connection and folder selection through indexing, first training and Preview. Explain what remains before automatic moves can start. Keep provider authorization separate from permission to move mail. |
+| Introduce or retire a destination | A training label identifies a destination folder. Show how many examples a change affects and whether retraining is required. Retiring a destination blocks new moves to it and preserves its history. |
+| Review and correct sorting | Show the prediction, confidence, decision reason and actual move outcome separately. Let users correct the training label or request a new move to an eligible folder. |
+| Maintain the model | Offer retraining and embedding regeneration as separate actions. Training uses stored vectors. Before regeneration, show the affected messages, external data transfer and possible charges. |
+| Review results | Show the time period and counts behind each metric. Separate [model evaluation](#evaluate-automatic-sorting-separately-from-classification) from observed moves, skips and user corrections. A successful move alone cannot establish accuracy. |
+
+Changing the destination list never creates or deletes an IMAP folder.
+Exclude retired labels from future training until the user selects an eligible replacement or restores the destination.
+Never silently relabel old messages. Use the [historical review workflow](#change-historical-labels-without-moving-mail).
+Any requested mailbox correction requires [separate approval and fresh checks](#separate-prediction-from-permission-to-move).
+
+Manual indexing, retraining and regeneration use the same [priorities](#sort-new-mail-before-background-work) as scheduled work.
+Let users leave the page and return to check progress, failures and the last successful publication.
 
 ## Separate frontend source and keep one deployment
 

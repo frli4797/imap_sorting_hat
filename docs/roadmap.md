@@ -87,15 +87,25 @@ Use these checks for each future registry schema change.
 
 ### After production migration
 
-1. **Manage folders and training.** Let users select folders, refresh the index
-   and retrain from the web interface. Show current and historical example counts by folder.
-   Show excluded labels, fitting and evaluation inputs, and corrections awaiting training.
-2. **Review historical labels.** Let users [review groups and undo label changes](architecture-decisions.md#change-historical-labels-without-moving-mail)
-   even when the messages have left IMAP.
-3. **File older mail.** Simulate sorting read or previously filed messages.
-   Require separate approval for mailbox moves.
-4. **Show sorting history by account.** Show when the sorter ran and which
-   moves succeeded. Flag results that need a manual check.
+Extend the [web UI for setup, review and correction](architecture-decisions.md#use-the-web-ui-for-setup-review-and-correction).
+Build on the [existing account controls and Preview](accounts.md).
+
+1. **Guide onboarding.** Walk users through connecting an account, choosing folders and authorizing provider use.
+   Show initial indexing and training progress. Provide a dry run before users enable live moves.
+2. **Manage email accounts.** Let owners add accounts and review connection status, schedules and permissions together.
+   Show which accounts need attention and how to resume sorting safely.
+3. **Introduce and retire destination folders.** Show affected training labels and message counts before applying a change.
+   Verify that retiring a destination invalidates earlier proposals. Show when new destinations become available for prediction.
+4. **Review and correct sorting.** Show confidence and the original decision alongside the actual outcome.
+   Let users choose the correct destination for a skipped or misfiled message. Require separate approval for a mailbox move.
+   Support simulation for read or previously filed mail.
+5. **Correct historical labels.** Let users [review individual messages or groups and undo changes](architecture-decisions.md#change-historical-labels-without-moving-mail), including mail retained only in ISH.
+   Show which corrections the latest model used and why it excluded others.
+6. **Manage background work.** Provide separate controls to refresh the index, retrain and regenerate embeddings.
+   Show the scope and potential charges before confirmation. Report progress and failures after the browser reopens.
+7. **Review statistics and sorting history.** Show runs, moves, skips, corrections and uncertain outcomes by account and folder.
+   Show evaluation precision, recall and automatic coverage separately. Compare current and historical example counts.
+   Identify excluded labels and the examples used for training and evaluation.
 
 ## Later
 
