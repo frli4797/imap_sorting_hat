@@ -226,6 +226,7 @@ def test_changed_generation_rejects_successful_response(tmp_path, monkeypatch):
 
 def test_indexing_and_cached_vector_reads_continue_during_cooldown(tmp_path, monkeypatch, clock):
     from fake_imap import FakeMailboxMessage
+    from indexed_vectors import stored_generated_vector
     from test_account_indexing import run_pass, synthetic_mailbox
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -245,7 +246,10 @@ def test_indexing_and_cached_vector_reads_continue_during_cooldown(tmp_path, mon
                       ensure_embeddings=service(lambda *_: pytest.fail("sent during cooldown")).ensure_embeddings)
     assert result["issues"] == ["embedding_rate_wait"] and result["indexed"] == 1
     key, message, _ = user_input
-    cached = EmbeddingService().vector_for(**scope, msg_hash=key, message=message)
+    assert service(lambda *_: pytest.fail("sent a cached input during cooldown")).ensure_embeddings(
+        **scope, candidates=[user_input],
+    ) == ({key: "reused"}, set())
+    cached = stored_generated_vector(**scope, message=message)
     assert cached is not None and cached[0] == 0.125
 
 

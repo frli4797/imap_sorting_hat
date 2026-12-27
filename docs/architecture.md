@@ -233,7 +233,7 @@ The registry checks the owner, mailbox binding and configuration revision inside
 That transaction stores content, observations and progress together.
 The indexer releases all registry transactions before external calls.
 
-The indexer groups distinct embedding inputs within one account and profile.
+The indexer uses the same queue for one input or many within one account and profile.
 It checks verified vectors first. It offers remaining arrivals before corrections and history.
 If capacity remains, one request can include inputs from several priorities.
 It counts long inputs with a packaged tokenizer and sends the original profile text.

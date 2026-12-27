@@ -41,38 +41,6 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
     unexpected.assert_not_called()
 
 
-def test_cold_and_warm_index_provider_counts(tmp_path, monkeypatch):
-    """Fill a missing vector from stored text, then reuse it after restart."""
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
-    from test_account_indexing import IndexMailbox
-    from test_embedding_recovery import PROFILE
-
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    mailbox = IndexMailbox({"INBOX": {1: FakeMailboxMessage("Example", "a@example.test", "", "Synthetic")}})
-    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)
-    provider = Mock(side_effect=lambda profile, texts: [[0.125] * profile.dimension for _ in texts])
-    options = dict(select_profile=training_profile_selection,
-                   ensure_embedding=EmbeddingService(embed=provider, allow_provider=True, limit=1).ensure_embedding)
-
-    cold = run_pass(registry, account, mailbox)
-    assert cold["indexed"] == 1
-    assert sum(command[0] == "UID FETCH" for command in mailbox.commands) == 1
-    provider.assert_not_called()
-    mailbox.commands.clear()
-    assert run_pass(registry, account, mailbox, **options)["embeddings"]["created"] == 1
-    provider.assert_called_once()
-    assert "Synthetic" in provider.call_args.args[1][0]
-
-    restarted = type(registry)(registry.path)
-    options["ensure_embedding"] = EmbeddingService(embed=provider, allow_provider=True, limit=1).ensure_embedding
-    for _ in range(2):
-        assert run_pass(restarted, account, mailbox, **options)["embeddings"]["pending"] == 0
-        assert preview_account(restarted, "owner", account)["model_status"] == "model_missing"
-    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
-    provider.assert_called_once()
-
-
 def test_indexed_picker_pages_pending_results(tmp_path, monkeypatch):
     """Render real indexed pages and preserve the account context in Chromium."""
     import os

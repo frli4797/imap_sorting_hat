@@ -77,11 +77,9 @@ def measure(size, directory, patch):
         start = time.perf_counter()
         passes = reused = idle_delays = yields = 0
         while True:
-            service = EmbeddingService(embed=embed, allow_provider=True,
-                                       limit=16 if args.baseline else 64)
-            adapter = (dict(ensure_embedding=service.ensure_embedding) if args.baseline
-                       else dict(ensure_embeddings=service.ensure_embeddings))
-            result = run_pass(registry, account, mailbox, select_profile=training_profile_selection, **adapter)
+            service = EmbeddingService(embed=embed, allow_provider=True, limit=64)
+            result = run_pass(registry, account, mailbox, select_profile=training_profile_selection,
+                              ensure_embeddings=service.ensure_embeddings)
             assert result["status"] == "complete", result
             passes += 1
             added = result["indexed"]
@@ -95,7 +93,7 @@ def measure(size, directory, patch):
             if observations >= target and (not complete or not result["embeddings"]["pending"]):
                 break
             assert passes < size
-            if args.baseline or not result.get("backlog"):
+            if not result.get("backlog"):
                 idle_delays += 1
             else:
                 yields += 1
@@ -119,7 +117,6 @@ def measure(size, directory, patch):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true", help="Use the PR #58 limit and cadence")
     parser.add_argument("--sizes", nargs="+", type=int, default=[2_000, 16_000])
     args = parser.parse_args()
     for size in args.sizes:

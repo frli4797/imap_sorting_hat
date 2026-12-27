@@ -80,9 +80,9 @@ def archived_account(tmp_path, monkeypatch, capsys, *, second=None):
 
 def embedding_options(provider):
     """Use the production queue and claims with a counted provider stub."""
-    return dict(select_profile=training_profile_selection, ensure_embedding=EmbeddingService(
+    return dict(select_profile=training_profile_selection, ensure_embeddings=EmbeddingService(
         embed=provider, allow_provider=True, limit=1,
-    ).ensure_embedding)
+    ).ensure_embeddings)
 
 
 def counts_of_claims(registry):
@@ -150,7 +150,6 @@ def test_archive_aliases_reach_index_training_and_prediction(tmp_path, monkeypat
 def test_archive_conflict_is_visible_and_blocks_paid_fallback(tmp_path, monkeypatch, capsys):
     """Reject disagreeing vectors for both direct and cross-message lookup."""
     from ish.automatic_sorting import run_account
-    from ish.embedding_recovery import ConflictingVectors
     from ish.sorting_preview import preview_account
 
     registry, account, binding, recovery, mailbox = archived_account(tmp_path, monkeypatch, capsys, second=1)
@@ -161,11 +160,10 @@ def test_archive_conflict_is_visible_and_blocks_paid_fallback(tmp_path, monkeypa
     assert recovery.assess()["vector_conflict"] == 2
     for message in (parse_message(mailbox.folders["INBOX"][1].raw_parts()),
                     parse_message(incoming_mail(sender="original@example.test").raw_parts())):
-        with pytest.raises(ConflictingVectors):
-            EmbeddingService(embed=provider, allow_provider=True, limit=1).ensure_embedding(
-                registry=registry, owner="owner", account=account, binding=binding,
-                msg_hash=message.hash(), message=message, profile=PROFILE,
-            )
+        assert EmbeddingService(embed=provider, allow_provider=True, limit=1).ensure_embeddings(
+            registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
+            candidates=[(message.hash(), message, 0)],
+        ) == ({}, {"vector_conflict"})
     report = AccountTraining(registry, "owner", account).run(force=True)
     assert report["status"] == "published" and report["excluded"]["vector_conflict"] == 1
     mailbox.commands.clear()
@@ -214,22 +212,26 @@ def test_archive_reuse_stays_in_active_profile_and_mailbox(tmp_path, monkeypatch
 
     registry, account, binding, recovery, _ = archived_account(tmp_path, monkeypatch, capsys)
     message = parse_message(incoming_mail().raw_parts())
-    reader = EmbeddingService()
+    key = message.hash()
 
-    def lookup(owner="owner", selected_account=account, selected_binding=binding, profile=PROFILE):
-        """Read the same alias through the specified authorization scope."""
-        return reader.vector_for(registry=registry, owner=owner, account=selected_account, binding=selected_binding,
-                                 msg_hash=message.hash(), message=message, profile=profile)
+    def reused(owner="owner", selected_account=account, selected_binding=binding, profile=PROFILE):
+        """Look up the alias through the offline indexing service."""
+        results, issues = EmbeddingService().ensure_embeddings(
+            registry=registry, owner=owner, account=selected_account, binding=selected_binding,
+            profile=profile, candidates=[(key, message, 0)],
+        )
+        assert not issues
+        return results.get(key) == "reused"
 
-    assert lookup() is not None
+    assert reused()
     other_profile = PROFILE.replace("body-only-8192", "structured-message-v1")
-    assert lookup(profile=other_profile) is None
+    assert not reused(profile=other_profile)
     activate_new_messages(registry, "owner", account, binding, other_profile)
-    assert lookup(profile=other_profile) is None and lookup() is None
+    assert not reused(profile=other_profile) and not reused()
     activate_new_messages(registry, "owner", account, binding, PROFILE)
-    assert lookup() is None
+    assert not reused()
     recovery.activate()
-    assert lookup() is not None
+    assert reused()
 
     configuration = AccountConfigurationService(registry)
     for owner in ("owner", "other"):
@@ -240,7 +242,7 @@ def test_archive_reuse_stays_in_active_profile_and_mailbox(tmp_path, monkeypatch
         })
         assert current_training_binding(registry, owner, second) == binding
         activate_new_messages(registry, owner, second, binding, PROFILE)
-        assert lookup(owner, second) is None
+        assert not reused(owner, second)
 
     snapshot = configuration.resolve("owner", account)
     configuration.update("owner", account, snapshot.revision, {
@@ -248,16 +250,16 @@ def test_archive_reuse_stays_in_active_profile_and_mailbox(tmp_path, monkeypatch
     })
     rebound = current_training_binding(registry, "owner", account)
     activate_new_messages(registry, "owner", account, rebound, PROFILE)
-    assert lookup() is None and lookup(selected_binding=rebound) is None
+    assert not reused() and not reused(selected_binding=rebound)
 
     snapshot = configuration.resolve("owner", account)
     configuration.update("owner", account, snapshot.revision, {
         "username": "mail@example.test", "password": "synthetic",
     })
-    assert lookup() is not None
+    assert reused()
     recovery.deactivate(revoke=True)
     activate_new_messages(registry, "owner", account, binding, PROFILE)
-    assert lookup() is None
+    assert not reused()
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM archive_embedding_attestations").fetchone() == (0,)
     assert counts_of_claims(registry) == (0, 0)
@@ -266,8 +268,7 @@ def test_archive_reuse_stays_in_active_profile_and_mailbox(tmp_path, monkeypatch
 @pytest.mark.parametrize("damage", ["wrong_input", "different_generated", "same_generated", "locked_recheck"])
 def test_claim_checks_compare_actual_input_and_verified_vector_values(tmp_path, monkeypatch, capsys, damage):
     """Treat a digest match as a lookup hint and recheck before opening a claim."""
-    from ish.embedding_recovery import ConflictingVectors
-    from ish.training_library import TrainingConflict
+    from contextlib import contextmanager
 
     registry, account, binding, _, _ = archived_account(tmp_path, monkeypatch, capsys)
     message = parse_message(incoming_mail().raw_parts())
@@ -285,17 +286,35 @@ def test_claim_checks_compare_actual_input_and_verified_vector_values(tmp_path, 
                        (scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
     provider = Mock()
     service = EmbeddingService(embed=provider, allow_provider=True, limit=1)
-    args = dict(registry=registry, owner="owner", account=account, binding=binding,
-                msg_hash=message.hash(), message=message, profile=PROFILE)
+    key = message.hash()
+    args = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
+                candidates=[(key, message, 0)])
     if damage == "locked_recheck":
-        monkeypatch.setattr(service, "vector_for", lambda **_: None)
-    if damage == "wrong_input":
-        with pytest.raises(TrainingConflict, match="exact input"):
-            service.ensure_embedding(**args)
-    elif damage == "different_generated":
-        with pytest.raises(ConflictingVectors):
-            service.ensure_embedding(**args)
-    else:
-        assert service.ensure_embedding(**args) == "reused"
+        write_lock = AccountConfigurationService.write_lock
+        hidden_digest = "0" * len(digest)
+
+        @contextmanager
+        def restore_attestation(configuration, owner, account):
+            """Make the archive hit visible before the locked claim check."""
+            with write_lock(configuration, owner, account):
+                with registry._connect() as db:
+                    restored = db.execute(
+                        "UPDATE archive_embedding_attestations SET input_digest=? WHERE input_digest=?",
+                        (digest, hidden_digest),
+                    )
+                    assert restored.rowcount == 1
+                yield
+
+        with registry._connect() as db:
+            db.execute("UPDATE archive_embedding_attestations SET input_digest=? WHERE input_digest=?",
+                       (hidden_digest, digest))
+        monkeypatch.setattr(AccountConfigurationService, "write_lock", restore_attestation)
+    expected = {
+        "wrong_input": ({}, {"embedding_cache_invalid"}),
+        "different_generated": ({}, {"vector_conflict"}),
+        "same_generated": ({key: "reused"}, set()),
+        "locked_recheck": ({key: "reused"}, set()),
+    }
+    assert service.ensure_embeddings(**args) == expected[damage]
     provider.assert_not_called()
     assert counts_of_claims(registry) == (0, 0)

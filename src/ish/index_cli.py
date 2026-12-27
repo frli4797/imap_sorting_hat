@@ -110,7 +110,7 @@ def _worker():
     logging.disable(logging.CRITICAL)
     path, owner, account, key_file, limit = json.load(sys.stdin)
     try:
-        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit, batch=True)
+        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
         result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embeddings=ensure)
     except PreviewError as exc:
         result = {"status": exc.code}

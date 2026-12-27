@@ -1061,10 +1061,11 @@ def test_full_structured_input_waits_for_verified_vector(automatic_fixture):
         return [[0] * profile.dimension]
 
     service = EmbeddingService(embed=embed, allow_provider=True, limit=1)
+    key = parsed.hash()
     args = dict(registry=fixture.registry, owner="alice", account=account, binding=published["binding"],
-                msg_hash=parsed.hash(), message=parsed, profile=profile.id)
-    assert service.ensure_embedding(**args) == "created"
-    assert service.ensure_embedding(**args) == "reused"
+                candidates=[(key, parsed, 0)], profile=profile.id)
+    assert service.ensure_embeddings(**args) == ({key: "created"}, set())
+    assert service.ensure_embeddings(**args) == ({key: "reused"}, set())
     assert len(calls) == 1
     assert tick(fixture, 1030)[account]["proposed"] == 1
     assert mailbox.folders == before
