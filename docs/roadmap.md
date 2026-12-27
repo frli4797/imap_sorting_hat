@@ -11,9 +11,9 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
 Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-backup) as a baseline for these remaining choices.
 
-- Define evidence for linking imported and indexed observations of the same message.
-  Test [identical content](architecture-decisions.md#handle-identical-messages-and-vectors) across repeat scans, moves, copies and independent deliveries.
-  Verify that correcting one delivery leaves the other labels intact.
+- Use [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) as training examples. Accept occasional duplicates.
+  Agree on the time limit for [inferring corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes).
+  Check how often normal indexing can verify both folders within that limit.
 - Apply the [decision to exclude v0.1.1 embeddings](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
   Identify any account, model or pending request that depends on the current archive workflow.
 - Identify the authoritative records for later corrections and unresolved provider or move claims.
@@ -47,30 +47,41 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 ### Simplify the implementation before production migration
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after #61–63. The step numbers indicate the proposed PR order.
-Keep PR 4 on hold until the maintainer and Architect agree on its scope, delivery evidence and correction rules.
+PR 4 awaits approval to start.
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 4. Unify the message library | Separate delivery identity and labels from archive activation. Test that correcting one delivery leaves identical deliveries unchanged. Keep the current training set and provider permissions unchanged. |
+| 4. Unify the message library | Reuse existing observation IDs. Separate labels from archive activation. Evaluate proposed corrections without applying them to current training. |
 | 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
 | 5. Simplify embedding management | Switch all readers and writers to one registry cache and generation path. Remove legacy vector lookup, verification, activation and separate regeneration. Preserve claims and permission boundaries. |
-| 6. Train on distinct messages | Count each eligible delivery once. Keep identical inputs together across training, threshold selection and final evaluation. Agree on minimum evidence per folder before publication. |
+| 6. Train on eligible observations | Enable automatic corrections. Count each eligible observation once. Remove exclusions based solely on shared content and the limit of one example per input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 
-**Transition between steps 4 and 5.** Removing the archive activation check alone can let previously inactive labels exclude indexed messages.
-Verify that training and prediction use the same registry vectors before enabling the new training set.
-Test that existing indexing permission cannot send imported history to a provider.
-Reject stale models and approvals. Verify that restarts cannot repeat uncertain requests or moves.
+**Checks for the transition**
+
+- **PR 4.** Record when ISH last saw the source and whether both copies were present together.
+  Use the previous verified UID range to distinguish a new arrival from older mail.
+  Test repeated scans, copies followed by deletion, competing matches, incomplete reads, folder resets and explicit edits.
+  Distinguish an uncertain ISH move from a later external correction of a known ISH move.
+  Verify unchanged training examples, publication, schedule and request counts. Add no background mailbox or provider calls.
+- **PR 5.** Change vector sources while preserving the existing label rules.
+  Verify that training and prediction use the same registry vectors.
+  Test that existing indexing permission cannot send imported history to a provider.
+  Reject stale models and approvals. Verify that restarts cannot repeat uncertain requests or moves.
+- **PR 6.** Replace the old label rules and their obsolete tests together.
+  Verify that a correction affects only the linked observations and survives a restart without duplication.
+  Keep identical inputs together across training, threshold selection and final evaluation.
+  Agree on minimum evidence per folder before publication.
 
 ### Verify unattended sorting after the redesign
 
 Keep the [shared prediction service](architecture-decisions.md#share-account-data-between-preview-and-automatic-sorting) from #58 and [bounded indexing](architecture.md#registry-indexing) from #59.
 
 1. [Rebuild embeddings and models](architecture-decisions.md#rebuild-embeddings-and-models-from-message-history) from retained messages and labels under one active profile per account.
-2. Count each distinct eligible message once before sampling. Verify label corrections and prevent overlap between training and evaluation.
+2. Count each eligible observation once before sampling. Verify label corrections and prevent overlap between training and evaluation.
 3. Test one arrival during initial indexing, catch-up, embedding replacement and training. Verify prompt prediction without waiting for a full batch.
 4. Resume background work after restarts and temporary failures. Verify that new mail and older work both progress.
 5. Train when enough examples exist. Verify retraining at least every 24 hours without arrivals. Test recovery after a failed fit.

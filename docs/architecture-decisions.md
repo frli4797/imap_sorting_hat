@@ -76,7 +76,7 @@ Require a measured benefit before adding complexity. A small gain in overall acc
 | --- | --- | --- |
 | [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
 | [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Rebuild from retained content under one active profile. | Final input format, token limit and dimensions. |
-| [Training](#count-distinct-labelled-messages-during-training) | Count distinct eligible messages. Group identical inputs for evaluation. | Identity checks across imports and minimum evidence for the first model. |
+| [Training](#count-distinct-labelled-messages-during-training) | Count eligible observations. Group identical inputs for evaluation. | Minimum evidence for the first model and for small folders. |
 | [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
 | [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Evaluate errors and coverage separately. Preserve move checks. | Production precision target and thresholds. |
 
@@ -86,8 +86,8 @@ Require a measured benefit before adding complexity. A small gain in overall acc
 | --- | --- |
 | Message | Preserve the available decoded text and selected headers even after the message leaves IMAP. |
 | Mailbox observation | Record where ISH saw the message. Scope each UID to its folder and UIDVALIDITY within the mailbox. |
-| Filing history | Preserve observed folders, imported associations, confirmed corrections and ISH moves with their origins. |
-| Training label | Use at most one current eligible destination per message. A confirmed correction supersedes the earlier label and preserves its history. |
+| Filing history | Preserve observed folders, imported associations, ISH moves and corrections. Distinguish inferred corrections from explicit user choices. |
+| Training label | Keep one current label at most for each observation or linked sequence of moves. Preserve previous labels in history. |
 | Embedding | Cache a numerical representation of formatted message text. A folder change alone leaves the embedding valid. |
 | Published model | Store the classifier, compatible input profile and evaluation together. Rebuild them from retained examples when necessary. |
 | Prediction | Suggest a destination for one message. A prediction or an ISH move alone cannot confirm a training label. |
@@ -103,7 +103,7 @@ A rebuild must preserve messages, filing history, corrections and move claims.
 | Message library | Preserve complete available content, observations, filing history and corrections. |
 | Embedding formatter | Select fields, format them consistently and apply the profile's input limit. Leave the stored content intact. |
 | Embedding cache | Return a verified representation for the exact input and profile. Leave identity and label decisions to the library. |
-| Training service | Select distinct eligible messages, evaluate the classifier and publish a compatible model. |
+| Training service | Select eligible examples, evaluate the classifier and publish a compatible model. |
 | Sorting service | Predict a destination and apply confidence checks. Send authorized moves through the [shared move service](#separate-prediction-from-permission-to-move). |
 
 These are responsibilities within ISH. They do not require separate deployments, processes or database tables.
@@ -123,22 +123,58 @@ An incomplete scan cannot establish deletion. Preserve unresolved observations f
 
 ### Handle identical messages and vectors
 
-Keep the evidence needed to distinguish deliveries, copies, moves and corrections.
-Within one owner, account and mailbox binding, apply the following rules.
+**Accepted decision.** Use the mailbox observation as the unit of training for indexed mail.
+Within one owner, account and mailbox binding, identify an observation by folder, `UIDVALIDITY` and UID.
+Do not introduce a separate delivery identity or require proof of independent delivery.
+
+The maintainer estimates that copies account for less than 1% of mail in the original mailbox. Moves are much more common.
+We accept occasional duplicate examples to avoid reconstructing delivery history. This estimate sets no threshold for other accounts.
 
 | Evidence | What to keep | Training effect |
 | --- | --- | --- |
 | A repeat scan finds the same folder, UIDVALIDITY and UID. | Update the existing observation. | No additional example. |
-| A verified move links two observations. | Keep both observations and the move history. | Count the message at most once. Apply the label rules below. |
-| Two independently verified deliveries have identical decoded fields. | Keep separate delivery histories. They can share immutable content. | Each eligible delivery can contribute one example. |
-| Observations match in content but their relationship is uncertain. | Preserve both observations. Leave the relationship unresolved. | Do not infer another example or a correction from the match. |
-| Distinct messages produce the same formatted input. | Keep their complete fields and labels. Reuse a verified registry vector under the same profile. | Preserve each eligible example. |
+| Separate observations have identical content. | Keep each observation. They can share immutable content. | Each eligible observation can contribute once, even if one is a copy. |
+| ISH moves a message. | Link the observations using the move receipt. | Never learn from ISH's own placement. |
+| A [correction](#learn-from-unambiguous-folder-changes) links two observations. | Preserve both observations and the prior decision. | Retire the earlier label. Count the eligible replacement once. |
+| A message disappears without a clear replacement. | Keep its content and filing history. | Absence alone does not cancel an established label. |
+| Distinct observations produce the same formatted input. | Reuse a verified registry vector under the same profile. | Preserve each eligible example, even with different labels. |
 | Different inputs produce equal or similar vectors. | Keep each input association. Never infer identity or compatibility from vector values. | Vector equality has no effect on eligibility. |
 
 Verify every retained content field before sharing stored content. A hash can locate a candidate but cannot establish equality by itself.
-Changing one message's label must leave other deliveries unchanged.
+Never apply a correction to every observation with the same content hash or embedding.
 Keep shared content available while any retained message needs it.
 No storage optimization authorizes deleting a mailbox copy.
+
+### Learn from unambiguous folder changes
+
+**Accepted decision.** Learn automatically when the mailbox shows a single clear move to an eligible folder.
+Record this as an inferred correction. A server rule or a copy followed by deletion between scans can look like a user move.
+
+The [current indexer](architecture.md#registry-indexing) requires operator confirmation.
+It records when it first saw the message and counts absence checks. These facts alone cannot establish when a move occurred.
+
+Apply all of these checks within the same mailbox before replacing a label.
+
+1. Start from a verified mailbox state. Exclude imports, initial discovery, older mail found during catch-up and changes to `UIDVALIDITY`.
+2. Find exactly one disappearance and one new arrival in a different eligible folder.
+   The last verified presence must precede the first verified arrival.
+   Complete the checks within one [time limit](roadmap.md#simplify-embeddings-and-training-before-production-migration) from that last presence. Never extend it on retry.
+3. Match all stored sender, recipient, subject and body fields exactly.
+   Reject competing matches or gaps that could hide a match.
+4. Verify the old UID is absent on two separate successful passes.
+   Confirm the new UID is still present and both folder generations are unchanged. Use read-only checks.
+5. Exclude any move that ISH made or may have made. Withhold its destination label while the outcome remains uncertain.
+
+If ISH saw both copies present together, never infer a correction between them from a later deletion.
+If evidence is incomplete or expires, leave the relationship unresolved.
+Preserve established labels and assess each observation independently. Never override an explicit user correction automatically.
+
+Record each correction once, even after a restart. Use the replacement at the next training run.
+Leave unrelated observations, message content, embeddings and mailbox state unchanged.
+
+For example, ISH moves a message from Inbox to Invoices. That move supplies no training label.
+If the user then moves it from Invoices to Insurance, apply the checks to the second move alone.
+If the checks pass, use Insurance as the training label.
 
 ### Rebuild embeddings and models from message history
 
@@ -197,10 +233,9 @@ The [offline findings](#evidence-from-the-pre-58-backup) do not select a product
 
 ### Count distinct labelled messages during training
 
-**Accepted design.** Each distinct eligible message contributes one example before sampling and evaluation.
-Count an import and its verified indexed copy once. Exclude an unresolved label until the evidence identifies a destination.
-Distinct messages can have different confirmed labels for the same embedding input.
-For a confirmed correction, retire the former label. Use the new folder only if it is an eligible destination.
+**Accepted design.** Count each [eligible observation](#handle-identical-messages-and-vectors) once before sampling and evaluation.
+Count an imported example and its verified indexed counterpart once. Exclude unresolved labels.
+Uncertainty about a copy or independent delivery alone does not invalidate a folder label.
 The [current trainer](architecture.md#independent-account-training) still collapses identical inputs and excludes groups with competing labels.
 
 Keep identical inputs together when splitting training and evaluation data.
@@ -342,7 +377,8 @@ Current settings, matching dimensions and model names cannot establish the histo
 Preserve all available decoded text, selected headers, folder associations, labels, corrections and their origins.
 Include messages without folders and messages that exist only in the cache.
 Keep a record of the source and import result. Report gaps without discarding recoverable history.
-A cross-folder association can mean a copy or a move. Keep its label unresolved until verified.
+If a legacy record has conflicting folder associations, leave its label unresolved.
+Keep migration reconciliation in the converter. Never infer a live correction from an import.
 Historical evidence cannot authorize a live move.
 
 **Current implementation.** The [archive commands](migration.md#assess-and-activate-recovered-embeddings) still support historical vector verification and activation.
@@ -352,7 +388,7 @@ Do not use these commands for the [planned production migration](roadmap.md#rehe
 
 **Planned behavior.** Let users correct one retained message or review a group, even after the mail leaves IMAP.
 Show the current label, its source and the proposed replacement.
-Changing a label leaves the message content and embedding intact.
+A historical label edit requires no IMAP access. It leaves the message content and embedding intact.
 Show whether each correction is pending, excluded, used for training or held out for evaluation.
 
 **Example.** A user files examples in a new GitHub folder.
@@ -476,7 +512,8 @@ Use the [account API](#separate-frontend-source-and-keep-one-deployment) for aut
 
 Changing the destination list never creates or deletes an IMAP folder.
 Exclude retired labels from future training until the user selects an eligible replacement or restores the destination.
-Never silently relabel old messages. Use the [historical review workflow](#change-historical-labels-without-moving-mail).
+Use the [historical review workflow](#change-historical-labels-without-moving-mail) for retrospective edits.
+Show [inferred corrections](#learn-from-unambiguous-folder-changes) separately from explicit edits.
 Any requested mailbox correction requires [separate approval and fresh checks](#separate-prediction-from-permission-to-move).
 
 Manual indexing, retraining and regeneration use the same [priorities](#sort-new-mail-before-background-work) as scheduled work.
