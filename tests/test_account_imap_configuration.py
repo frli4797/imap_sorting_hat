@@ -14,8 +14,7 @@ import pytest
 import yaml
 from werkzeug.serving import make_server
 
-from test_move_approval import approval_fixture, approve, preview, proposals
-from test_sorting_preview import preview_fixture, request_preview
+from registry_fixtures import approve, historical_preview, prepare_model, preview, proposals, request_preview
 
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
@@ -242,15 +241,9 @@ def test_tls_failure_and_folder_discovery_have_no_message_side_effects(imap_sett
 
 
 def test_settings_edits_invalidate_old_preview_but_keep_dispatch_claims_and_replays(
-    approval_fixture, monkeypatch, tmp_path,
+    approval_fixture, monkeypatch,
 ):
-    from cryptography.fernet import Fernet
-
     fixture = approval_fixture
-    key = tmp_path / "key"
-    key.write_bytes(Fernet.generate_key())
-    key.chmod(0o600)
-    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
     account, token = fixture.accounts[0].id, fixture.tokens[0]
 
     with fixture.app.test_client() as client:
@@ -270,27 +263,20 @@ def test_settings_edits_invalidate_old_preview_but_keep_dispatch_claims_and_repl
         assert approve(client, fixture, first, first_selection).json == accepted.json
         fixture.imap_factory.assert_not_called()
 
-        # Registry rollback to YAML creates a new revision and preserves the dispatch ledger.
         rolled_back = request(client, "PATCH", account, token, {
             "revision": managed["revision"], "use_legacy": True,
         })
-        assert rolled_back.json["revision"] != initial["revision"]
+        assert rolled_back.status_code == 409 and rolled_back.json["code"] == "registry_only"
         assert approve(client, fixture, stale, [proposals(stale)[1]], "claim-key").status_code == 409
         assert len(fixture.mailboxes[0].native_moves) == 1
         with fixture.registry._connect() as db:
             assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1
 
 
-def test_running_move_blocks_concurrent_configuration_patch(approval_fixture, monkeypatch, tmp_path):
+def test_running_move_blocks_concurrent_configuration_patch(approval_fixture, monkeypatch):
     from threading import Event
 
-    from cryptography.fernet import Fernet
-
     fixture = approval_fixture
-    key = tmp_path / "key"
-    key.write_bytes(Fernet.generate_key())
-    key.chmod(0o600)
-    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
     account, token = fixture.accounts[0].id, fixture.tokens[0]
     sent, release = Event(), Event()
 
@@ -506,12 +492,12 @@ def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
     ("0:0:0:0:0:ffff:192.0.2.1", "::ffff:c000:201", True),
 ])
 def test_v1_ipv6_uncertain_move_cannot_redispatch(
-    approval_fixture, imap_settings, monkeypatch, historical_host, alias_host, spelling_changed,
+    move_fixture, imap_settings, monkeypatch, historical_host, alias_host, spelling_changed,
 ):
-    from ish import move_apply, sorting_preview
+    from ish import move_apply
     from ish.account_configuration import normalize_host
 
-    fixture = approval_fixture
+    fixture = move_fixture
     path = fixture.root / "alice" / "settings.yaml"
     path.write_text(path.read_text().replace("alice.example.test", f"'{historical_host}'"))
     monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", historical_host)
@@ -540,12 +526,9 @@ def test_v1_ipv6_uncertain_move_cannot_redispatch(
         return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
     with monkeypatch.context() as old:
-        old.setattr(sorting_preview, "mailbox_binding", v1_binding)
         old.setattr(move_apply, "mailbox_binding", v1_binding)
         with fixture.app.test_client() as client:
-            response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
-            assert response.status_code == 200, response.json
-            old_preview = response.json
+            old_preview = historical_preview(fixture, binding_for=v1_binding)
             selected = [proposals(old_preview)[1]]
             result = approve(client, fixture, old_preview, selected).json
             assert result["items"][0]["status"] == "outcome_unknown"
@@ -568,10 +551,10 @@ def test_v1_ipv6_uncertain_move_cannot_redispatch(
                 current = request(client, "GET", account, token).json
                 updated = request(client, "PATCH", account, token, {"revision": current["revision"], **changes})
                 assert updated.status_code == 200
-            fresh = preview(client, fixture)
+            fresh = historical_preview(fixture)
             denied = approve(client, fixture, fresh, [proposals(fresh)[1]], str(uuid4()))
             assert denied.status_code == 409 and denied.json["code"] == "already_dispatched"
-        alias_preview = preview(client, fixture, index=alias_index)
+        alias_preview = historical_preview(fixture, index=alias_index)
         alias_retry = approve(client, fixture, alias_preview, [proposals(alias_preview)[1]], "alias-retry",
                               index=alias_index)
         assert alias_retry.status_code == 409 and alias_retry.json["code"] == "already_dispatched"
@@ -582,10 +565,10 @@ def test_v1_ipv6_uncertain_move_cannot_redispatch(
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == dispatch
 
 
-def test_v1_registry_upgrade_keeps_operation_history_and_claims(approval_fixture):
-    fixture = approval_fixture
+def test_v1_registry_upgrade_keeps_operation_history_and_claims(move_fixture):
+    fixture = move_fixture
     with fixture.app.test_client() as client:
-        before = preview(client, fixture)
+        before = historical_preview(fixture)
         selected = [proposals(before)[1]]
         completed = approve(client, fixture, before, selected).json
         assert completed["items"][0]["status"] == "applied"
@@ -792,15 +775,9 @@ def test_external_legacy_identity_change_cannot_reuse_bound_password(imap_settin
 
 
 def test_managed_preview_and_approval_share_effective_login_and_host_policy(
-    approval_fixture, monkeypatch, tmp_path,
+    approval_fixture, monkeypatch,
 ):
-    from cryptography.fernet import Fernet
-
     fixture = approval_fixture
-    key = tmp_path / "key"
-    key.write_bytes(Fernet.generate_key())
-    key.chmod(0o600)
-    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
     account, token = fixture.accounts[0].id, fixture.tokens[0]
 
     with fixture.app.test_client() as client:
@@ -810,6 +787,7 @@ def test_managed_preview_and_approval_share_effective_login_and_host_policy(
             "password": "managed-move-secret", "dry_run": False,
         })
         assert saved.status_code == 200
+        prepare_model(fixture, 0, source_only=True)
         proposal = preview(client, fixture)
         fake = fixture.clients["alice.example.test"]
         assert fake.login.call_args.args == ("managed-login", "managed-move-secret")

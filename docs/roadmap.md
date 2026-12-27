@@ -46,12 +46,11 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 Use this proposed PR order to apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together).
 Keep open design choices visible during [architecture review](architecture-decisions.md#architecture-review-roles).
 
-1. **Separate Preview and simulation tests.** Exercise indexed Preview in registry tests. Keep independent simulation coverage and one dedicated training capacity test.
-2. **Simplify embedding recovery.** Share provider request handling. Isolate legacy verification. Detect missing vectors after restart even when prior work completed.
+1. **Simplify embedding recovery.** Share provider request handling. Isolate legacy verification. Detect missing vectors after restart even when prior work completed.
    Verify that repeating an unchanged activation preserves a compatible model. Invalidate stale work after revocation or a real profile change.
-3. **Train on distinct messages.** Resolve delivery identity and correction rules with the maintainer. Keep identical inputs together during evaluation.
-4. **Implement the selected embedding profile.** Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size) to select the format and size before rebuilding.
-5. **Prioritize arrivals.** Measure delays during background requests and reduce lock contention. Preserve move checks and provider claims.
+2. **Train on distinct messages.** Resolve delivery identity and correction rules with the maintainer. Keep identical inputs together during evaluation.
+3. **Implement the selected embedding profile.** Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size) to select the format and size before rebuilding.
+4. **Prioritize arrivals.** Measure delays during background requests and reduce lock contention. Preserve move checks and provider claims.
 
 ### Verify unattended sorting after the redesign
 

@@ -39,10 +39,11 @@ def test_unpublished_account_blocks_without_reading_mail(tmp_path, monkeypatch):
     assert run_account(registry, "owner", account, now=100)["status"] == "model_missing"
 
 
-def test_restarted_sorter_uses_large_published_forest(tmp_path, monkeypatch, capsys):
-    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 3400, 12600, configure=enable)
+def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path, monkeypatch, capsys):
+    """Reuse the same small published model for automatic sorting and indexed Preview."""
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 36, 36, configure=enable)
     report = AccountTraining(registry, "owner", account).run(force=True)
-    assert report["status"] == "published" and report["eligible"] == 16_001
+    assert report["status"] == "published" and report["eligible"] == 73
     mailbox = synthetic_mailbox()
     with registry._connect() as db:
         scope, = db.execute("SELECT id FROM training_embedding_scopes").fetchone()

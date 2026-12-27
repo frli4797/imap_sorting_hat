@@ -33,7 +33,7 @@ def imported_library(tmp_path, capsys):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     account = register(registry, tmp_path, "owner", "account")
     source = tmp_path / "cache.sqlite"
-    legacy_cache(source, count=16_000, historic=3400)
+    legacy_cache(source, count=12, historic=3)
     with sqlite3.connect(source) as db:
         records = db.execute(
             "SELECT uid, m.msg_hash, e.data FROM folder_messages m JOIN embeddings e USING (msg_hash) "
@@ -46,6 +46,9 @@ def imported_library(tmp_path, capsys):
         db.execute(
             "UPDATE embeddings SET data=? WHERE msg_hash=(SELECT msg_hash FROM folder_messages WHERE uid=6)",
             (b"\x80\x05",),
+        )
+        db.execute(
+            "DELETE FROM embeddings WHERE msg_hash=(SELECT msg_hash FROM folder_messages WHERE uid=7)"
         )
     assert command(registry, account, source) == 0
     capsys.readouterr()
@@ -63,12 +66,12 @@ def test_recovery_of_already_imported_snapshot(imported_library, tmp_path, capsy
     before = registry.path.read_bytes()
     assert main(args + ["assess"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["retained"] == 16_001
+    assert report["retained"] == 13
     assert report["decodable"] == report["unknown"] == 3
     assert report["verified_compatible"] == 0
-    assert report["estimated_reembed"] == 16_000
-    assert report["missing"] == 158
-    assert report["incompatible_or_damaged"] == 15_840
+    assert report["estimated_reembed"] == 12
+    assert report["missing"] == 1
+    assert report["incompatible_or_damaged"] == 9
     assert registry.path.read_bytes() == before
 
     evidence = tmp_path / "evidence.json"

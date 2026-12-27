@@ -8,32 +8,10 @@ from threading import Thread
 import pytest
 from werkzeug.serving import make_server
 
-from test_move_approval import approval_fixture
-from test_registry_worker import import_account, import_fixture
-from test_sorting_preview import preview_fixture
-
-
-@pytest.fixture
-def automatic_fixture(approval_fixture, import_fixture, monkeypatch):
-    fixture, alice_path, _, _ = import_fixture
-    bob_path = fixture.root / "bob" / "settings.yaml"
-    assert import_account(fixture.registry.path, alice_path) == 0
-    assert import_account(fixture.registry.path, bob_path, owner="bob") == 0
-    alice_path.unlink()
-    bob_path.unlink()
-    monkeypatch.delenv("ISH_DRY_RUN", raising=False)
-    return fixture
-
-
-def settings(fixture, index, **changes):
-    """Use the same revisioned controls as the web picker."""
-    with fixture.app.test_client() as client:
-        url = f"/v1/accounts/{fixture.accounts[index].id}/imap"
-        headers = {"Authorization": f"Bearer {fixture.tokens[index]}"}
-        current = client.get(url, headers=headers).json
-        response = client.patch(url, headers=headers, json={**changes, "revision": current["revision"]})
-        assert response.status_code == 200, response.json
-        return response.json
+from registry_fixtures import (
+    ApprovalMailbox, PreviewMailbox, approve, historical_preview, import_account, index_sources, message,
+    prepare_model, preview, proposals, request_preview, settings,
+)
 
 
 def tick(fixture, now, *, live=False):
@@ -43,106 +21,6 @@ def tick(fixture, now, *, live=False):
         account: run_account(fixture.registry, owner, account, now=now, allow_live=live)
         for owner, account in due_accounts(fixture.registry, now)
     }
-
-
-def index_sources(fixture, index):
-    """Seed verified observations of the fixture's current source generation."""
-    from time import monotonic
-
-    from ish.account_configuration import AccountConfigurationService
-    from ish.account_indexing import _discover, _index_folder
-
-    owner = "bob" if index == 1 else "alice"
-    account = fixture.accounts[index].id
-    config = AccountConfigurationService(fixture.registry).resolve(owner, account)
-    host = config.values["host"].rstrip(".").lower()
-    mailbox = {"alice.example.test": fixture.mailboxes[0], "bob.example.test": fixture.mailboxes[1],
-               "other.example.test": getattr(fixture, "other_mailbox", None)}[host]
-    deadline = monotonic() + 20
-    from ish.account_mailbox import discover_folders
-    from ish.folders import mailbox_name_key
-
-    configured = discover_folders(mailbox, config.values, deadline).scan_folders
-    scope, _ = _discover(fixture.registry, owner, account, config.revision, mailbox, config.values, deadline)
-    selections, fetches, searches = len(mailbox.selections), len(mailbox.fetches), len(mailbox.searches)
-    for folder in configured:
-        name = mailbox_name_key(folder)
-        for _ in range(8):
-            for sweep in (False, True):
-                _index_folder(fixture.registry, owner, account, config.revision, mailbox, scope, name, folder,
-                              deadline, sweep=sweep)
-            with fixture.registry._connect(read_only=True) as db:
-                history, = db.execute("SELECT history FROM index_folders WHERE scope=? AND name=?", (scope, name)).fetchone()
-            if not history:
-                break
-    del mailbox.selections[selections:]
-    del mailbox.fetches[fetches:]
-    del mailbox.searches[searches:]
-
-
-def prepare_model(fixture, index, *, include_ambiguous=True):
-    """Publish a real forest with deterministic profile vectors for the safety scenarios."""
-    import hashlib
-
-    import numpy as np
-
-    from ish.account_configuration import AccountConfigurationService
-    from ish.account_mailbox import discover_folders, mailbox_binding
-    from ish.account_training import AccountTraining
-    from ish.embedding_compatibility import PROFILES
-    from ish.embedding_recovery import activate_new_messages, _input
-    from ish.folders import mailbox_name_key
-    from ish.imap import parse_message
-    from ish.index_library import initialize_library, scoped_id
-    from test_sorting_preview import message
-    from time import monotonic
-
-    owner = "bob" if index == 1 else "alice"
-    account = fixture.accounts[index].id
-    config = AccountConfigurationService(fixture.registry).resolve(owner, account)
-    binding = mailbox_binding(config.values)
-    host = config.values["host"].lower()
-    mailbox = {"alice.example.test": fixture.mailboxes[0], "bob.example.test": fixture.mailboxes[1],
-               "other.example.test": getattr(fixture, "other_mailbox", None)}[host]
-    profile = PROFILES["openai/structured-message-v1/text-embedding-ada-002/v1"]
-    activate_new_messages(fixture.registry, owner, account, binding, profile.id)
-    folders = discover_folders(mailbox, config.values, monotonic() + 10).training_folders
-
-    def store_vector(db, scope, parsed, subject, coordinate=0):
-        """Seed a verified vector with the same input digest as the index provider."""
-        raw = np.zeros(profile.dimension, dtype="<f8")
-        raw[:2] = {"Invoice": (0, 0), "Memo": (1, 1), "Ambiguous": (1, 1)}[subject]
-        raw[2] = coordinate
-        _, digest = _input(parsed, profile)
-        data = raw.tobytes()
-        db.execute("INSERT OR REPLACE INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
-                   (scope, profile.id, digest, data, hashlib.sha256(data).hexdigest()))
-
-    with fixture.registry._connect() as db:
-        initialize_library(db)
-        scope, _ = scoped_id(db, fixture.registry, owner, account, create=True)
-        embedding, = db.execute("SELECT id FROM training_embedding_scopes WHERE owner_id=? AND account_id=? AND binding=?",
-                                (owner, account, binding)).fetchone()
-        for subject in ("Invoice", "Memo") + (("Ambiguous",) if include_ambiguous else ()):
-            store_vector(db, embedding, parse_message(message(subject).raw_parts()), subject)
-        for folder in folders:
-            name = mailbox_name_key(folder)
-            validity = mailbox.folder_status(folder, ["UIDVALIDITY"])[b"UIDVALIDITY"]
-            db.execute("INSERT OR REPLACE INTO index_folders (scope, name, revision, eligible, listed, verified, validity) "
-                       "VALUES (?, ?, ?, 1, 1, 1, ?)", (scope, name, config.revision, validity))
-            # The fixture's original folder contents define which labels each owner learns.
-            subject = next(iter(mailbox.folders[folder].values())).subject
-            for sample in range(12):
-                parsed = parse_message(message(subject + f" training fixture {sample}").raw_parts())
-                key = parsed.hash()
-                db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, json.dumps(
-                    [parsed.from_addr, parsed.to_addr, parsed.subject, parsed.body],
-                )))
-                db.execute("INSERT OR IGNORE INTO index_observations VALUES (NULL, ?, ?, ?, ?, ?, 1, 0)",
-                           (scope, name, validity, sample + 10, key))
-                store_vector(db, embedding, parsed, subject, sample / 100)
-    index_sources(fixture, index)
-    assert AccountTraining(fixture.registry, owner, account).run(force=True)["status"] == "published"
 
 
 def test_disabled_and_independent_dry_run_schedules(automatic_fixture):
@@ -164,7 +42,6 @@ def test_disabled_and_independent_dry_run_schedules(automatic_fixture):
 
 def test_scheduled_dry_run_uses_only_indexed_inputs(automatic_fixture, monkeypatch):
     """Distinguish a missing cache observation from a missing vector."""
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     account = fixture.accounts[0].id
@@ -234,8 +111,6 @@ def test_second_mailbox_for_same_owner_has_its_own_schedule_and_state(automatic_
 
     import yaml
 
-    from test_sorting_preview import message
-    from test_move_approval import ApprovalMailbox, PreviewMailbox
 
     fixture = automatic_fixture
     path = fixture.root / "other.yaml"
@@ -340,8 +215,6 @@ def test_changed_destination_generation_blocks_without_refit(automatic_fixture):
 
 def test_uncertain_move_is_never_resent_and_other_messages_continue(automatic_fixture):
     from ish.account_registry import AccountRegistry
-    from test_move_approval import approve, preview, proposals
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -384,7 +257,6 @@ def test_overlapping_passes_and_manual_approval_serialize(automatic_fixture):
     from threading import Event
 
     from ish.automatic_sorting import run_account
-    from test_move_approval import approve, preview, proposals
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -490,13 +362,12 @@ def test_v5_upgrade_keeps_history_and_leaves_automation_off(automatic_fixture, m
     from unittest.mock import Mock
 
     from ish.account_api import create_app
-    from test_move_approval import approve, preview, proposals
 
     fixture = automatic_fixture
     settings(fixture, 0, dry_run=False)
     account = fixture.accounts[0].id
     with fixture.app.test_client() as client:
-        proposal = preview(client, fixture)
+        proposal = historical_preview(fixture)
         applied = approve(client, fixture, proposal, [proposals(proposal)[1]])
         assert applied.json["items"][0]["status"] == "applied"
 
@@ -561,7 +432,6 @@ def test_invalid_threshold_and_uidvalidity_fail_before_dispatch(automatic_fixtur
 
 def test_conflicting_live_schedules_are_rejected_and_can_handoff(automatic_fixture):
     from ish.automatic_sorting import run_account
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -658,7 +528,6 @@ def test_picker_distinguishes_manual_dry_run_from_automatic_moves(automatic_fixt
 @pytest.mark.parametrize("first_queue_full", [False, True])
 def test_automatic_scan_reaches_later_folders_after_restart(automatic_fixture, monkeypatch, first_queue_full):
     from ish.account_registry import AccountRegistry
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -682,7 +551,6 @@ def test_automatic_scan_reaches_later_folders_after_restart(automatic_fixture, m
 
 def test_source_uid_cursor_reaches_older_mail_and_resets_on_uidvalidity_change(automatic_fixture, monkeypatch):
     from ish.account_registry import AccountRegistry
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -787,7 +655,6 @@ def test_default_schedule_is_30_seconds_and_custom_interval_survives_edits(autom
 
 
 def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_fixture):
-    from test_sorting_preview import message, request_preview
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -804,9 +671,11 @@ def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_
     assert tick(fixture, 1060, live=True)[account]["proposed"] == 0
     with fixture.app.test_client() as client:
         for _ in range(2):
-            preview = request_preview(client, account, fixture.tokens[0]).json
-            assert preview["limit_reached"] and preview["counts"]["proposed"] == 0
-            assert "source_coverage_truncated" not in preview
+            result = request_preview(client, account, fixture.tokens[0]).json
+            proposal, = [row for row in result["decisions"] if row["destination"]]
+            assert (proposal["source_folder"], proposal["uid"]) == (sources[-1], 1)
+            assert result["model_status"] == "ready"
+            assert "source_coverage_truncated" not in result
     assert not mailbox.native_moves
     assert tick(fixture, 1090, live=True)[account]["proposed"] == 1
     assert mailbox.native_moves == [(sources[-1], 1, "INBOX/Work/A")]
@@ -814,7 +683,6 @@ def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_
 
 def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixture):
     from ish.account_registry import AccountRegistry
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -837,7 +705,6 @@ def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixtu
 
 def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automatic_fixture, monkeypatch):
     from ish.account_registry import AccountRegistry
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -1034,7 +901,6 @@ def test_full_structured_input_waits_for_verified_vector(automatic_fixture):
     from ish.embedding_compatibility import PROFILES
     from ish.embedding_recovery import EmbeddingService
     from ish.imap import parse_message
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -1075,7 +941,6 @@ def test_full_structured_input_waits_for_verified_vector(automatic_fixture):
 def test_pending_arrival_is_retried_after_vector_creation_and_restart(automatic_fixture):
     """Retry a pending arrival promptly without rewinding a sparse UID sweep."""
     from ish.account_registry import AccountRegistry
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -1107,7 +972,6 @@ def test_pending_arrival_is_retried_after_vector_creation_and_restart(automatic_
 def test_legacy_content_key_cannot_alias_structured_input(automatic_fixture):
     """Two messages with the same concatenated legacy key need their own vectors."""
     from ish.imap import parse_message
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -1126,7 +990,6 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     """Simulate a stopped process after the send claim and before receipt recording."""
     from ish.account_registry import AccountRegistry
     from ish.move_store import MoveStore
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -1170,7 +1033,6 @@ def test_automatic_inbox_destination_uses_discovered_spelling(automatic_fixture,
     from ish.account_training import AccountTraining
     from ish.automatic_state import AutomaticState
     from test_account_indexing import index_connection
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     account = fixture.accounts[0].id
@@ -1275,7 +1137,6 @@ def test_source_edit_refreshes_discovery_without_invalidating_model(automatic_fi
     """Use a new source from LIST and keep destination generations across indexing."""
     from ish.account_training import AccountTraining
     from test_account_indexing import run_pass
-    from test_sorting_preview import message
 
     fixture = automatic_fixture
     account = fixture.accounts[0].id
@@ -1338,7 +1199,6 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
     from ish.account_api import create_app
     from ish.account_training import AccountTraining
     from ish.sorting_preview import preview_account
-    from test_move_approval import approve, preview, proposals
 
     fixture = automatic_fixture
     account = fixture.accounts[0].id

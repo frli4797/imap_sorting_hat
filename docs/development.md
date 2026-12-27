@@ -41,11 +41,13 @@ python -m pytest -q tests
 | Configuration, logging and metrics | `test_settings.py`, `test_metrics.py`, `test_sorter_diagnostics.py` |
 | Storage and Docker upgrades | `test_cache_migration.py`, `test_docker_upgrade.py` |
 | Ownership, picker and managed credentials | `test_account_api.py`, `test_account_imap_configuration.py` |
-| Registry import, credential rotation and worker simulation | `test_registry_worker.py` |
+| Registry import and credential rotation | `test_registry_worker.py` |
+| One-pass simulation | `test_one_pass_simulation.py`, `test_registry_worker.py` |
+| Training capacity before the evaluation split | `test_account_training.py` |
 | Automatic schedules, scan progress and move permissions | `test_automatic_sorting.py` |
 | Published model loading and nine-destination scoring | `test_automatic_account_model.py` |
 | Compose mounts and [staging refresh](docker.md#automated-staging-refresh) | `test_docker_compose.py`, `test_staging_refresh.py` |
-| Preview, approval and retry safety | `test_shared_account_prediction.py`, `test_sorting_preview.py`, `test_move_approval.py` |
+| Indexed Preview, approval and retry safety | `test_shared_account_prediction.py`, `test_sorting_preview.py`, `test_move_approval.py` |
 
 ## Browser regressions
 
@@ -74,7 +76,7 @@ executable.
 
 For the full suite with browser tests, run
 `ISH_TEST_BROWSER=1 python -m pytest -ra tests`. The
-[CI workflow](../.github/workflows/main.yaml) requires all seven browser tests to pass.
+[CI workflow](../.github/workflows/main.yaml) requires all eight browser gates to pass.
 
 ## Check the picker assets
 

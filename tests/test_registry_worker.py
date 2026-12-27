@@ -11,43 +11,54 @@ from cryptography.fernet import Fernet
 
 from ish import account_cli
 from ish.account_api import create_app
-from test_move_approval import approval_fixture
-from test_sorting_preview import message, preview_fixture, request_preview
+from registry_fixtures import (
+    approve, historical_preview, import_account, message, prepare_model, preview, proposals, request_preview, settings,
+)
 
 
-@pytest.fixture
-def import_fixture(preview_fixture, tmp_path, monkeypatch):
-    fixture = preview_fixture
-    key = tmp_path / "key"
-    key.write_bytes(Fernet.generate_key())
-    key.chmod(0o600)
-    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
-    path = fixture.root / "alice" / "settings.yaml"
-    settings = yaml.safe_load(path.read_text())
-    settings.update(
-        ignore_folders=[{"name": "INBOX/Private", "include_subfolders": True}],
-        openai_model="synthetic-model",
-        classification_probability_threshold=0.4,
-        classification_runner_up_gap_threshold=0.1,
-    )
-    path.write_text(yaml.safe_dump(settings))
-    third_path = fixture.root / "alice-secondary.yaml"
-    third_path.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
-    third = fixture.registry.bootstrap("alice", "Secondary", third_path)
-    return fixture, path, third, key
-
-
-def import_account(registry, path, *options, owner="alice"):
-    return account_cli.main([
-        "import-yaml", "--registry", str(registry), "--owner", owner, "--display-name", "Imported",
-        "--config", str(path), *options,
-    ])
-
-
-def test_yaml_cutover_survives_removal_and_simulates_nine_destinations(import_fixture, monkeypatch, capsys):
+def test_imported_indexed_preview_survives_yaml_removal(import_fixture, move_fixture, monkeypatch):
+    """Query the imported account through the API with no YAML or provider access."""
     fixture, path, third, _ = import_fixture
     account, foreign = fixture.accounts
     alice, bob = fixture.tokens
+    assert import_account(fixture.registry.path, path) == 0
+    prepare_model(fixture, 0, source_only=True)
+    path.unlink()
+    unreadable = Mock(side_effect=AssertionError("imported account tried to open YAML"))
+    monkeypatch.setattr("ish.account_configuration.read_legacy", unreadable)
+    from ish.imap_configuration_probe import probe_account
+
+    app = create_app(fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner,
+                     imap_probe_runner=probe_account)
+    with app.test_client() as client:
+        denied = request_preview(client, account.id, bob)
+        unknown = request_preview(client, "unknown", bob)
+        assert denied.status_code == unknown.status_code == 404 and denied.json == unknown.json
+        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {alice}"}).json
+        assert {entry["id"] for entry in accounts} == {account.id, third.id}
+        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {bob}"}).json
+        assert [entry["id"] for entry in accounts] == [foreign.id]
+        result = request_preview(client, account.id, alice)
+        assert result.status_code == 200 and result.json["model_status"] == "ready"
+        assert proposals(result.json).keys() == {1, 2}
+        fixture.embeddings.assert_not_called()
+
+        url = f"/v1/accounts/{account.id}/imap"
+        headers = {"Authorization": f"Bearer {alice}"}
+        settings = client.get(url, headers=headers).json
+        assert settings["dry_run"] and settings["automatic_sorting"] is False
+        edited = client.patch(url, headers=headers, json={"revision": settings["revision"], "dry_run": False})
+        assert edited.status_code == 200 and not edited.json["dry_run"]
+        connected = client.post(url + "/test", headers=headers, json={})
+        assert connected.status_code == 200
+        assert fixture.imap_factory.call_args.kwargs["ssl"] is True
+        assert fixture.imap_factory.call_args.kwargs["ssl_context"].check_hostname is True
+    unreadable.assert_not_called()
+
+
+def test_worker_simulates_nine_destinations_without_proposals(import_fixture, monkeypatch, capsys):
+    fixture, path, _, _ = import_fixture
+    account = fixture.accounts[0]
     mailbox, other = fixture.mailboxes
     leaves = [f"INBOX/Work/{index:02d}" for index in range(9)]
     mailbox.folders = {
@@ -73,34 +84,6 @@ def test_yaml_cutover_survives_removal_and_simulates_nine_destinations(import_fi
     path.unlink()
     unreadable = Mock(side_effect=AssertionError("imported account tried to open YAML"))
     monkeypatch.setattr("ish.account_configuration.read_legacy", unreadable)
-    from ish.imap_configuration_probe import probe_account
-
-    app = create_app(fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner,
-                     imap_probe_runner=probe_account)
-    with app.test_client() as client:
-        denied = request_preview(client, account.id, bob)
-        unknown = request_preview(client, "unknown", bob)
-        assert denied.status_code == unknown.status_code == 404 and denied.json == unknown.json
-        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {alice}"}).json
-        assert {entry["id"] for entry in accounts} == {account.id, third.id}
-        accounts = client.get("/v1/accounts", headers={"Authorization": f"Bearer {bob}"}).json
-        assert [entry["id"] for entry in accounts] == [foreign.id]
-        result = request_preview(client, account.id, alice)
-        assert result.status_code == 200 and result.json["counts"]["training"] == 36
-        assert any(decision["destination"] == leaves[-1] for decision in result.json["decisions"])
-
-        url = f"/v1/accounts/{account.id}/imap"
-        headers = {"Authorization": f"Bearer {alice}"}
-        settings = client.get(url, headers=headers).json
-        assert settings["dry_run"] and settings["automatic_sorting"] is False
-        edited = client.patch(url, headers=headers, json={"revision": settings["revision"], "dry_run": False})
-        assert edited.status_code == 200 and not edited.json["dry_run"]
-        connected = client.post(url + "/test", headers=headers, json={})
-        assert connected.status_code == 200
-        assert fixture.imap_factory.call_args.kwargs["ssl"] is True
-        assert fixture.imap_factory.call_args.kwargs["ssl_context"].check_hostname is True
-    fixture.imap_factory.reset_mock()
-
     from ish import account_worker
     from ish.account_registry import AccountRegistry
 
@@ -118,7 +101,7 @@ def test_yaml_cutover_survives_removal_and_simulates_nine_destinations(import_fi
     assert [mailbox.folders, other.folders] == snapshot
     with worker_registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0] == 0
     unreadable.assert_not_called()
 
 
@@ -279,7 +262,7 @@ def test_failed_seal_leaves_no_partial_registration(import_fixture, tmp_path, mo
     assert "embedding-secret" not in capsys.readouterr().err
 
 
-def test_worker_rechecks_revision_and_fails_closed(import_fixture, monkeypatch, capsys):
+def test_worker_rechecks_revision_and_fails_closed(import_fixture, simulation_embeddings, monkeypatch, capsys):
     from ish.account_configuration import AccountConfigurationService
     from ish.account_worker import simulate_account
     from ish.preview_runner import PreviewError
@@ -290,7 +273,7 @@ def test_worker_rechecks_revision_and_fails_closed(import_fixture, monkeypatch, 
     capsys.readouterr()
     service = AccountConfigurationService(fixture.registry)
     snapshot = service.resolve("alice", account)
-    real_embed = fixture.embeddings.side_effect
+    real_embed = simulation_embeddings.side_effect
 
     def concurrent_update(**args):
         if fixture.embeddings.call_count == 1:
@@ -312,18 +295,17 @@ def test_worker_rechecks_revision_and_fails_closed(import_fixture, monkeypatch, 
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 
-def test_import_preserves_manual_move_history_and_invalidates_old_proposals(approval_fixture, tmp_path, monkeypatch, capsys):
-    from test_move_approval import approve, preview, proposals
+def test_import_preserves_manual_move_history_and_invalidates_old_proposals(move_fixture, tmp_path, monkeypatch, capsys):
 
-    fixture = approval_fixture
+    fixture = move_fixture
     path = fixture.root / "alice" / "settings.yaml"
     key = tmp_path / "key"
     key.write_bytes(Fernet.generate_key())
     key.chmod(0o600)
     monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
     with fixture.app.test_client() as client:
-        completed_preview = preview(client, fixture)
-        stale_preview = preview(client, fixture)
+        completed_preview = historical_preview(fixture)
+        stale_preview = historical_preview(fixture)
         selected = [proposals(completed_preview)[1]]
         completed = approve(client, fixture, completed_preview, selected).json
         assert completed["items"][0]["status"] == "applied"
@@ -340,7 +322,7 @@ def test_import_preserves_manual_move_history_and_invalidates_old_proposals(appr
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1
 
 
-def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, capsys):
+def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, move_fixture, capsys):
     fixture, path, _, _ = import_fixture
     raw = path.read_bytes()
     path.unlink()
@@ -372,6 +354,7 @@ def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, capsys
     path.write_bytes(raw)
     fixture.registry.bootstrap("alice", "Work", path)
     assert account_cli.main(args) == 0
+    prepare_model(move_fixture, 0, source_only=True)
     path.unlink()
     with app.test_client() as client:
         recovered = request_preview(client, fixture.accounts[0].id, fixture.tokens[0])
@@ -422,12 +405,11 @@ def test_repeated_config_rejects_both_accounts_before_writing(import_fixture, tm
     assert import_account(registry, first) == 0
 
 
-def test_embedding_rotation_preserves_history_and_never_uses_yaml(approval_fixture, tmp_path, monkeypatch, capsys):
-    from test_move_approval import approve, preview, proposals
-    from ish import account_configuration, sorting_preview
+def test_embedding_rotation_preserves_history_and_never_uses_yaml(move_fixture, tmp_path, monkeypatch, capsys):
+    from ish import account_configuration
     from ish.account_configuration import AccountConfigurationService, ConfigurationError, CredentialProvider
 
-    fixture = approval_fixture
+    fixture = move_fixture
     key = tmp_path / "operator.key"
     key.write_bytes(Fernet.generate_key())
     key.chmod(0o600)
@@ -456,6 +438,7 @@ def test_embedding_rotation_preserves_history_and_never_uses_yaml(approval_fixtu
         assert client.patch(url, headers=headers, json={
             "revision": before["revision"], "dry_run": False, "password": "later-imap-override",
         }).status_code == 200
+        prepare_model(fixture, 0, source_only=True)
         prepared = preview(client, fixture)
         selection = [proposals(prepared)[1]]
         completed = approve(client, fixture, prepared, selection).json
@@ -487,7 +470,7 @@ def test_embedding_rotation_preserves_history_and_never_uses_yaml(approval_fixtu
         fixture.imap_factory.reset_mock()
         response = request_preview(client, account, fixture.tokens[0])
         assert response.status_code == 200
-        assert sorting_preview.OpenAI.call_args.kwargs["api_key"] == "synthetic-rotated-embedding-token"
+        fixture.embeddings.assert_not_called()
         result = client.get(url, headers=headers)
         assert not result.json["dry_run"] and "synthetic-rotated-embedding-token" not in result.text
     with fixture.registry._connect() as db:
@@ -537,6 +520,7 @@ def _rotate_from_file(registry, account, key_file):
                              "--owner", "alice", "--account", account, "--key-file", str(key_file)])
 
 
+@pytest.mark.usefixtures("simulation_embeddings")
 @pytest.mark.parametrize("line_ending", [None, b"\n", b"\r\n"], ids=["same-file", "copy-lf", "copy-crlf"])
 def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_path, capsys, line_ending):
     from ish import sorting_preview
@@ -558,6 +542,10 @@ def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_pat
 
     with fixture.app.test_client() as client:
         assert request_preview(client, account, fixture.tokens[0]).status_code == 200
+    sorting_preview.OpenAI.assert_not_called()
+    from ish.account_worker import simulate_account
+
+    assert simulate_account(fixture.registry, account)["dry_run"]
     assert sorting_preview.OpenAI.call_args.kwargs["api_key"] == "embedding-secret", "Provider credential changed"
     assert outcome == 1
     current = service.resolve("alice", account)
@@ -566,11 +554,10 @@ def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_pat
     assert key_value.decode() not in output.out + output.err
 
 
-def test_embedding_rotation_rejects_mismounted_operator_key(approval_fixture, tmp_path, monkeypatch, capsys):
-    from test_move_approval import approve, preview, proposals
+def test_embedding_rotation_rejects_mismounted_operator_key(move_fixture, tmp_path, monkeypatch, capsys):
     from ish.account_configuration import AccountConfigurationService, ConfigurationError
 
-    fixture = approval_fixture
+    fixture = move_fixture
     operator_key, wrong_key, candidate = [tmp_path / name for name in ("operator.key", "wrong.key", "replacement.key")]
     for path, secret in ((operator_key, Fernet.generate_key()), (wrong_key, Fernet.generate_key()),
                          (candidate, b"synthetic-new-provider-key\n")):
@@ -587,6 +574,7 @@ def test_embedding_rotation_rejects_mismounted_operator_key(approval_fixture, tm
     with fixture.app.test_client() as client:
         before = client.get(url, headers=headers).json
         assert client.patch(url, headers=headers, json={"revision": before["revision"], "dry_run": False}).status_code == 200
+        prepare_model(fixture, 0, source_only=True)
         proposal = preview(client, fixture)
         selection = [proposals(proposal)[1]]
         completed = approve(client, fixture, proposal, selection).json

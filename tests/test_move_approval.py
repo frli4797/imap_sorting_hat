@@ -1,6 +1,7 @@
 """Offline account move-approval tests with a UID and COPYUID aware mailbox."""
 
 import json
+from contextlib import contextmanager
 import os
 import sqlite3
 import subprocess
@@ -10,126 +11,19 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from threading import Event, Thread
-from types import SimpleNamespace
-from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from werkzeug.serving import make_server
 
-from ish.imap import BODY_KEY, HEADER_KEY
-from test_sorting_preview import PreviewMailbox, message, preview_fixture, request_preview
+from registry_fixtures import (
+    approve, historical_preview, index_sources, message, operation, prepare_model, preview, proposals, settings,
+)
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
 
 AUTH = "Authorization"
-
-
-class ApprovalMailbox(PreviewMailbox):
-    """Model native UID MOVE and preserve the original message and its flags."""
-
-    def __init__(self, source):
-        super().__init__(source.folders, source.generation)
-        self.generations = {folder: source.generation for folder in self.folders}
-        self.high_water = {}
-        self.use_uid = True
-        self.move_capable = True
-        self.native_moves = []
-        self.after_move = lambda uid: None
-        self.ack = None
-        self._imap = SimpleNamespace(response=self._response)
-
-    def _response(self, code):
-        assert code == "COPYUID"
-        response, self.ack = self.ack, None
-        return code, [response]
-
-    def capabilities(self):
-        return [b"IMAP4rev1", b"MOVE", b"UIDPLUS"] if self.move_capable else [b"IMAP4rev1"]
-
-    def select_folder(self, folder, readonly=False):
-        result = super().select_folder(folder, readonly)
-        validity = self.generations[folder]
-        result[b"UIDVALIDITY"] = validity
-        key = (folder, validity)
-        result[b"UIDNEXT"] = self.high_water[key] = max(result[b"UIDNEXT"], self.high_water.get(key, 1))
-        return result
-
-    def folder_status(self, folder, fields):
-        return {b"UIDVALIDITY": self.generations[folder]}
-
-    def fetch(self, uids, data):
-        if data == ["RFC822.SIZE"] or set(data) == {key.replace(b"BODY[", b"BODY.PEEK[", 1) for key in (HEADER_KEY, BODY_KEY)}:
-            assert self.readonly
-            self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
-            parts = {uid: self.folders[self.selected_folder][uid].raw_parts()
-                     for uid in uids if uid in self.folders[self.selected_folder]}
-            if data == ["RFC822.SIZE"]:
-                return {uid: {b"RFC822.SIZE": len(raw[BODY_KEY])}
-                        for uid, raw in parts.items()}
-            return parts
-        if data == ["FLAGS"]:
-            return {
-                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}
-                for uid in uids if uid in self.folders[self.selected_folder]
-            }
-        return super().fetch(uids, data)
-
-    def get_flags(self, uids):
-        return {uid: parts[b"FLAGS"] for uid, parts in self.fetch(uids, ["FLAGS"]).items()}
-
-    def move(self, uids, destination):
-        assert self.use_uid and not self.readonly and len(uids) == 1
-        uid = uids[0]
-        self.native_moves.append((self.selected_folder, uid, destination))
-        destination_uid = max(self.folders[destination], default=0) + 1
-        self.folders[destination][destination_uid] = self.folders[self.selected_folder].pop(uid)
-        self.after_move(uid)
-        self.ack = f"{self.generations[destination]} {uid} {destination_uid}".encode()
-        return b"Completed"
-
-
-@pytest.fixture
-def approval_fixture(preview_fixture, monkeypatch):
-    from ish.move_apply import apply_operation
-
-    fixture = preview_fixture
-    monkeypatch.delenv("ISH_DRY_RUN", raising=False)
-    fixture.mailboxes = [ApprovalMailbox(mailbox) for mailbox in fixture.mailboxes]
-    for host, mailbox in zip(fixture.clients, fixture.mailboxes):
-        mailbox.folders["INBOX"][1].flags = {b"\\Flagged"}
-        mailbox.folders["INBOX"][2] = message("Memo", [b"\\Answered"])
-        fixture.clients[host] = Mock(wraps=mailbox)
-    fixture.apply = Mock(wraps=apply_operation)
-    fixture.app = create_app(
-        fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner, apply_runner=fixture.apply,
-    )
-    return fixture
-
-
-def preview(client, fixture, index=0):
-    """Create persisted proposals using mocked IMAP, embeddings and real fitting."""
-    response = request_preview(client, fixture.accounts[index].id, fixture.tokens[index])
-    assert response.status_code == 200
-    return response.json
-
-
-def proposals(result):
-    return {row["uid"]: row["proposal_id"] for row in result["decisions"] if row["destination"]}
-
-
-def approve(client, fixture, result, selection, key="approval-key", *, index=0, confirm=True):
-    """Submit an explicit ID-only confirmation."""
-    url = f"/v1/accounts/{fixture.accounts[index].id}/previews/{result['preview_id']}/apply"
-    return client.post(url, json={
-        "proposal_ids": selection, "idempotency_key": key, "confirm": confirm,
-    }, headers={AUTH: f"Bearer {fixture.tokens[index]}"})
-
-
-def operation(client, fixture, key="approval-key", *, index=0):
-    url = f"/v1/accounts/{fixture.accounts[index].id}/operations/{key}"
-    return client.get(url, headers={AUTH: f"Bearer {fixture.tokens[index]}"})
 
 
 def test_confirm_one_uid_once_and_preserve_every_other_message(approval_fixture):
@@ -207,8 +101,7 @@ def test_entire_selection_is_validated_before_any_mutation(approval_fixture, cha
         elif change == "no_move":
             mailbox.move_capable = False
         elif change == "account_binding":
-            path = f.root / "alice" / "settings.yaml"
-            path.write_text(path.read_text().replace("username: alice", "username: changed"))
+            settings(f, 0, username="changed", password="synthetic")
         before = deepcopy(mailbox.folders)
         response = approve(client, f, result, [ids[1], ids[2]])
         assert response.status_code == 200
@@ -223,12 +116,14 @@ def test_lost_ack_preserves_partial_success_without_automatic_resend(approval_fi
     f = approval_fixture
     mailbox = f.mailboxes[0]
     mailbox.folders["INBOX"][3] = message("Invoice")
+    mailbox.generations["INBOX"] += 1
 
     def lose_ack(uid):
         if uid == 2:
             raise ConnectionResetError("server moved the UID and disconnected")
 
     mailbox.after_move = lose_ack
+    index_sources(f, 0)
     with f.app.test_client() as client:
         result = preview(client, f)
         ids = proposals(result)
@@ -438,15 +333,12 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
     assert '"INBOX" UID 1 → "INBOX/Work/A"' in cancelled.stderr
     assert not fixture.mailboxes[0].native_moves
 
-    path = fixture.root / "alice" / "settings.yaml"
-    original_config = path.read_text()
-    _enable_dry_run(fixture)
-    blocked = run(*args[:-1], "dry-run-key", answer="yes\n")
-    assert blocked.returncode == 1
-    assert "Dry-run mode blocked the remaining moves." in blocked.stderr
-    assert json.loads(blocked.stdout)["items"][0]["reason"] == "dry_run_enabled"
-    assert not fixture.mailboxes[0].native_moves
-    path.write_text(original_config)
+    with dry_run_environment():
+        blocked = run(*args[:-1], "dry-run-key", answer="yes\n")
+        assert blocked.returncode == 1
+        assert "Dry-run mode blocked the remaining moves." in blocked.stderr
+        assert json.loads(blocked.stdout)["items"][0]["reason"] == "dry_run_enabled"
+        assert not fixture.mailboxes[0].native_moves
 
     applied = run(*args, answer="yes\n")
     assert applied.returncode == 0
@@ -465,6 +357,8 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
     account = fixture.accounts[0].id
     mailbox = fixture.mailboxes[0]
     mailbox.folders["INBOX"][1].body = '<img src="https://tracking.example.test/pixel"> literal preview text'
+    mailbox.generations["INBOX"] += 1
+    prepare_model(fixture, 0, source_only=True)
     snapshot = deepcopy(mailbox.folders)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
@@ -481,13 +375,13 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         checkbox.check()
         invoice = page.locator("#preview-results li").filter(has_text="Invoice")
         expect(invoice.locator(".row-sender")).to_have_text("private@example.test")
-        expect(invoice.locator("time")).to_have_attribute("datetime", "2026-12-19T09:30:00+00:00")
+        expect(invoice.locator("time")).to_have_count(0)
         details = invoice.locator(".row-details")
         expect(details).to_be_hidden()
         invoice.get_by_role("button", name="Details for Invoice").click()
-        expect(details.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        expect(details.get_by_text(mailbox.folders["INBOX"][1].body, exact=False)).to_be_visible()
         expect(invoice.locator("img")).to_have_count(0)
-        identifiers = invoice.get_by_text("UID 1 · UIDVALIDITY 31", exact=True)
+        identifiers = invoice.get_by_text(f"UID 1 · UIDVALIDITY {mailbox.generations['INBOX']}", exact=True)
         expect(identifiers).to_have_count(1)
         expect(identifiers).to_be_hidden()
         invoice.get_by_text("IMAP details").click()
@@ -504,7 +398,7 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         expect(dialog.get_by_text("Memo", exact=True)).to_have_count(0)
         assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
         dialog.get_by_text("Show excerpt").click()
-        expect(dialog.get_by_text(mailbox.folders["INBOX"][1].body, exact=True)).to_be_visible()
+        expect(dialog.get_by_text(mailbox.folders["INBOX"][1].body, exact=False)).to_be_visible()
         assert mailbox.folders == snapshot
         assert page.evaluate("localStorage.length + sessionStorage.length") == 0
         dialog.get_by_role("button", name="Cancel").click()
@@ -517,14 +411,11 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         expect(dialog).to_be_hidden()
         expect(page.locator("#confirm-list")).to_be_empty()
 
-        path = fixture.root / "alice" / "settings.yaml"
-        original_config = path.read_text()
-        _enable_dry_run(fixture)
-        review.click()
-        dialog.get_by_role("button", name="Confirm and move").click()
-        expect(page.locator("#move-status")).to_contain_text("Dry-run mode blocked the remaining moves.")
-        assert not fixture.mailboxes[0].native_moves
-        path.write_text(original_config)
+        with dry_run_environment():
+            review.click()
+            dialog.get_by_role("button", name="Confirm and move").click()
+            expect(page.locator("#move-status")).to_contain_text("Dry-run mode blocked the remaining moves.")
+            assert not fixture.mailboxes[0].native_moves
 
         page.get_by_role("button", name="Refresh preview").click()
         checkbox.check()
@@ -557,15 +448,10 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
 
 
 @pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
-def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, approval_url, monkeypatch, tmp_path):
+def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, approval_url):
     """Keep row details independent of move selection at desktop, tablet and phone widths."""
-    from cryptography.fernet import Fernet
     from playwright.sync_api import expect, sync_playwright
 
-    key = tmp_path / "imap.key"
-    key.write_bytes(Fernet.generate_key())
-    key.chmod(0o600)
-    monkeypatch.setenv("ISH_IMAP_KEY_FILE", str(key))
     fixture = approval_fixture
     mailbox = fixture.mailboxes[0]
     source = mailbox.folders["INBOX"]
@@ -596,6 +482,9 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         source[uid] = message(subject)
         source[uid].from_addr = sender
         source[uid].body = excerpt
+    mailbox.generations["INBOX"] += 1
+    prepare_model(fixture, 0, include_ambiguous=False, source_only=True)
+    settings(fixture, 0, dry_run=True)
     snapshot = deepcopy(mailbox.folders)
     screenshot_dir = os.environ.get("ISH_TEST_SCREENSHOTS")
 
@@ -611,14 +500,14 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         invoice = rows.filter(has_text=source[9].subject)
         memo = rows.filter(has_text=source[2].subject)
         skipped = rows.filter(has_text=source[5].subject)
-        all_messages = page.get_by_role("button", name="All (7)")
+        all_messages = page.get_by_role("button", name="All (8)")
         proposed = page.get_by_role("button", name="Proposed (6)")
-        skips = page.get_by_role("button", name="Skipped (1)")
+        skips = page.get_by_role("button", name="Skipped (2)")
         count = page.locator("#selected-count")
         review = page.get_by_role("button", name="Review selected moves")
         expect(all_messages).to_have_attribute("aria-pressed", "true")
         expect(skipped.get_by_role("checkbox")).to_have_count(0)
-        expect(skipped.get_by_text("Low confidence")).to_be_visible()
+        expect(skipped.get_by_text("Waiting for a verified embedding")).to_be_visible()
         expect(invoice.locator("meter")).to_have_count(1)
         expect(review).to_be_disabled()
         toggle = memo.get_by_role("button", name=f"Details for {source[2].subject}")
@@ -629,7 +518,6 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         expect(memo.get_by_text(source[2].from_addr, exact=True)).to_be_visible()
         expect(memo.get_by_text(destination, exact=True)).to_be_visible()
         expect(memo.get_by_text(f"Move to {destination}", exact=True)).to_be_visible()
-        expect(memo.get_by_text("Received:", exact=False)).to_contain_text("10:30")
         expect(count).to_have_text("0 selected")
         page.keyboard.press("Space")
         expect(toggle).to_have_attribute("aria-expanded", "false")
@@ -727,11 +615,13 @@ def test_revalidation_stops_partially_applied_batch(approval_fixture):
     fixture = approval_fixture
     mailbox = fixture.mailboxes[0]
     mailbox.folders["INBOX"][3] = message("Invoice")
+    mailbox.generations["INBOX"] += 1
 
     def read_next_message(uid):
         if uid == 1:
             mailbox.folders["INBOX"][2].flags.add(b"\\Seen")
 
+    index_sources(fixture, 0)
     mailbox.after_move = read_next_message
     with fixture.app.test_client() as client:
         result = preview(client, fixture)
@@ -761,9 +651,12 @@ def test_worker_failure_before_claim_allows_new_explicit_approval(approval_fixtu
     assert len(fixture.mailboxes[0].native_moves) == 1
 
 
-def _enable_dry_run(fixture):
-    config = fixture.root / "alice" / "settings.yaml"
-    config.write_text(config.read_text() + "\ndry_run: true\n")
+@contextmanager
+def dry_run_environment():
+    """Temporarily enable the daemon-wide dry-run guard for loopback clients."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ISH_DRY_RUN", "1")
+        yield
 
 
 @pytest.mark.parametrize("when", ["before_preview", "after_preview", "environment"])
@@ -772,10 +665,10 @@ def test_dry_run_blocks_apply_before_opening_imap(approval_fixture, monkeypatch,
     mailbox = fixture.mailboxes[0]
     with fixture.app.test_client() as client:
         if when == "before_preview":
-            _enable_dry_run(fixture)
+            settings(fixture, 0, dry_run=True)
         result = preview(client, fixture)
         if when == "after_preview":
-            _enable_dry_run(fixture)
+            settings(fixture, 0, dry_run=True)
         if when == "environment":
             monkeypatch.setenv("ISH_DRY_RUN", "0")  # Presence enables the sorter's dry-run flag.
         before = deepcopy(mailbox.folders)
@@ -786,10 +679,10 @@ def test_dry_run_blocks_apply_before_opening_imap(approval_fixture, monkeypatch,
     assert mailbox.folders == before and not mailbox.native_moves
 
 
-def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture):
+def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture, monkeypatch):
     fixture = approval_fixture
     mailbox = fixture.mailboxes[0]
-    mailbox.after_move = lambda uid: _enable_dry_run(fixture)
+    mailbox.after_move = lambda uid: monkeypatch.setenv("ISH_DRY_RUN", "1")
     with fixture.app.test_client() as client:
         result = preview(client, fixture)
         selected = proposals(result)
@@ -876,11 +769,11 @@ def test_crash_after_ack_preserves_destination_uid_without_resend(approval_fixtu
 
 
 @pytest.mark.parametrize("invalid", ['dry_run: "true"', "dry_run: ["])
-def test_malformed_dry_run_settings_fail_closed_before_imap(approval_fixture, invalid):
-    fixture = approval_fixture
+def test_malformed_dry_run_settings_fail_closed_before_imap(move_fixture, invalid):
+    fixture = move_fixture
     mailbox = fixture.mailboxes[0]
     with fixture.app.test_client() as client:
-        result = preview(client, fixture)
+        result = historical_preview(fixture)
         path = fixture.root / "alice" / "settings.yaml"
         path.write_text(path.read_text() + "\n" + invalid + "\n")
         before = deepcopy(mailbox.folders)
