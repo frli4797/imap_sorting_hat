@@ -7,8 +7,8 @@ import hashlib
 import numpy as np
 
 from .account_mailbox import mailbox_binding
-from .embedding_compatibility import PROFILES
-from .embedding_recovery import ConflictingVectors, _candidate, _has_input, _input, _library, _scope
+from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
+from .embedding_recovery import ConflictingVectors, _candidate, _library, _scope
 from .index_library import discovery_keys, examples_in_scope, scoped_id
 from .message import Message
 from .training_library import TrainingConflict
@@ -118,10 +118,10 @@ def collect(db, owner, account, scope, index, settings):
                 reason = "ambiguous"
             elif profile is None:
                 reason = "inactive_profile"
-            elif example.message.hash() != example.key or not _has_input(example.message, profile):
+            elif example.message.hash() != example.key or not has_embedding_input(example.message, profile):
                 reason = "incompatible_input"
             else:
-                text, digest = _input(example.message, profile)
+                text, digest = embedding_input(example.message, profile)
                 groups[digest, text].append(example)
         if reason:
             excluded[reason] += 1

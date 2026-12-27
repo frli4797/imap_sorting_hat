@@ -179,6 +179,34 @@ def test_archive_conflict_is_visible_and_blocks_paid_fallback(tmp_path, monkeypa
     assert counts_of_claims(registry) == (0, 0)
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_completed_input_checks_archive_evidence_again_after_restart(tmp_path, monkeypatch, capsys, conflict):
+    """Keep verified exact-input reuse and surface newly conflicting evidence."""
+    registry, account, _, _, mailbox = archived_account(tmp_path, monkeypatch, capsys)
+    provider = Mock()
+    assert run_pass(registry, account, mailbox, **embedding_options(provider))["embeddings"]["pending"] == 0
+    message = parse_message(mailbox.folders["INBOX"][1].raw_parts())
+    digest = hashlib.sha256(message.body.encode()).hexdigest()
+    raw = vector(0, int(conflict)).tobytes()
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM training_embedding_scopes").fetchone()
+        db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
+                   (scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
+        if not conflict:
+            db.execute("DELETE FROM generated_training_vectors WHERE scope_id=? AND input_digest=?", (scope, digest))
+    mailbox.commands.clear()
+    result = run_pass(type(registry)(registry.path), account, mailbox, **embedding_options(provider))
+    assert result["embeddings"] == {"created": 0, "reused": 0, "pending": 2 if conflict else 0}
+    assert result["issues"] == (["vector_conflict"] if conflict else [])
+    if conflict:
+        with registry._connect(read_only=True) as db:
+            assert db.execute("SELECT vector FROM generated_training_vectors WHERE input_digest=?", (digest,)).fetchone() == (raw,)
+            assert db.execute("SELECT COUNT(*) FROM archive_embedding_attestations WHERE input_digest=?", (digest,)).fetchone() == (1,)
+    assert_no_content_fetch(mailbox)
+    provider.assert_not_called()
+    assert counts_of_claims(registry) == (0, 0)
+
+
 def test_true_miss_is_generated_once_from_stored_text(tmp_path, monkeypatch, capsys):
     """Count cold misses and prove exact generated reuse after restart."""
     registry, account, _, _, mailbox = archived_account(tmp_path, monkeypatch, capsys)

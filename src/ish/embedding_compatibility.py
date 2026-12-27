@@ -1,6 +1,7 @@
 """Define versioned embedding inputs independently of cache encodings."""
 
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 
@@ -30,6 +31,17 @@ def embedding_text(message, input_format, *, max_chars=None):
     if input_format == PREVIEW_INPUT:
         return message.embedding_text()[:PREVIEW_CHARS]
     raise ValueError("Unknown embedding input format.")
+
+
+def has_embedding_input(message, profile):
+    """Treat absent legacy bodies as unavailable input."""
+    return profile.input_format != LEGACY_INPUT or isinstance(message.body, str)
+
+
+def embedding_input(message, profile):
+    """Return formatted text and its exact-input fingerprint."""
+    text = profile.text(message)
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)

@@ -198,6 +198,90 @@ def test_index_worker_single_input_waits_for_provider_opt_in(index_worker):
     assert run() == {"created": 0, "reused": 0, "pending": 0}
 
 
+def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, monkeypatch):
+    """Report a true miss offline and fill it once from the stored message."""
+    from unittest.mock import Mock
+
+    from ish.account_indexing import recovery_adapter
+    from ish.embedding_recovery import activate_new_messages, current_training_binding
+    from ish.imap import parse_message
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    message = FakeMailboxMessage("Recovery example", "sender@example.test", "", "Synthetic text")
+    mailbox = IndexMailbox({"INBOX": {1: message}})
+    profile = "openai/body-only-8192/text-embedding-ada-002/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
+    provider = Mock(return_value=[[0.125] * 1536])
+    monkeypatch.setattr("ish.embedding_recovery._send_embeddings", provider)
+    key = tmp_path / "synthetic-provider-key"
+    key.write_text("synthetic-provider")
+    key.chmod(0o600)
+
+    def index(registry, *, paid=False):
+        select, ensure = recovery_adapter(key_file=key if paid else None, limit=int(paid))
+        return run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=ensure)
+
+    assert index(registry, paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert [command[0] for command in mailbox.commands].count("UID FETCH") == 1
+    with registry._connect() as db:
+        db.execute("DELETE FROM generated_training_vectors")
+        assert db.execute("SELECT completed FROM index_embeddings").fetchall() == [(1,)]
+    provider.reset_mock()
+    mailbox.commands.clear()
+
+    restarted = type(registry)(registry.path)
+    assert index(restarted)["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
+    provider.assert_not_called()
+    assert index(restarted, paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert provider.call_args.args[2] == [parse_message(message.raw_parts()).body]
+    assert index(type(registry)(registry.path), paid=True)["embeddings"] == {"created": 0, "reused": 0, "pending": 0}
+    provider.assert_called_once()
+    assert all(command[0] not in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+
+
+def test_completion_check_rotates_bounded_work_across_restarts(tmp_path, monkeypatch):
+    """Reach a later missing vector without opening a provider or downloading bodies."""
+    from unittest.mock import Mock
+
+    from ish.account_indexing import recovery_adapter
+    from ish.embedding_compatibility import PROFILES, embedding_input
+    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.imap import parse_message
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    mailbox = IndexMailbox({"INBOX": {}})
+    parsed = {}
+    for number in range(3):
+        message = FakeMailboxMessage("Synthetic", "sender@example.test", "", f"Body {number}")
+        mailbox.append("INBOX", message)
+        content = parse_message(message.raw_parts())
+        parsed[content.hash()] = content
+    profile = "openai/body-only-8192/text-embedding-ada-002/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
+    provider = Mock(return_value=[[0.125] * 1536] * 3)
+    service = EmbeddingService(embed=provider, allow_provider=True, limit=3)
+    select, offline = recovery_adapter()
+    assert run_pass(registry, account, mailbox, select_profile=select,
+                    ensure_embeddings=service.ensure_embeddings)["embeddings"]["created"] == 3
+    provider.assert_called_once()
+    last = parsed[max(parsed)]
+    _, missing = embedding_input(last, PROFILES[profile])
+    with registry._connect() as db:
+        db.execute("UPDATE index_embeddings SET attempted=0")
+        db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (missing,))
+
+    monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
+    mailbox.commands.clear()
+    for pending in (0, 0, 1):
+        restarted = type(registry)(registry.path)
+        result = run_pass(restarted, account, mailbox, select_profile=select, ensure_embeddings=offline)
+        assert result["embeddings"] == {"created": 0, "reused": 0, "pending": pending}
+    provider.assert_called_once()
+    assert all(command[0] not in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+
+
 def test_full_unchanged_mailbox_and_flags_beyond_preview(tmp_path, monkeypatch):
     from ish.index_library import indexed_examples
 

@@ -362,8 +362,8 @@ def prepare_model(fixture, index, *, include_ambiguous=True, source_only=False):
     from ish.account_configuration import AccountConfigurationService
     from ish.account_mailbox import discover_folders, mailbox_binding
     from ish.account_training import AccountTraining
-    from ish.embedding_compatibility import PROFILES
-    from ish.embedding_recovery import activate_new_messages, _input
+    from ish.embedding_compatibility import PROFILES, embedding_input
+    from ish.embedding_recovery import activate_new_messages
     from ish.folders import mailbox_name_key
     from ish.imap import parse_message
     from ish.index_library import initialize_library, scoped_id
@@ -385,7 +385,7 @@ def prepare_model(fixture, index, *, include_ambiguous=True, source_only=False):
         raw = np.zeros(profile.dimension, dtype="<f8")
         raw[:2] = {"Invoice": (0, 0), "Memo": (1, 1), "Ambiguous": (1, 1)}[subject]
         raw[2] = coordinate
-        _, digest = _input(parsed, profile)
+        _, digest = embedding_input(parsed, profile)
         data = raw.tobytes()
         db.execute("INSERT OR REPLACE INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
                    (scope, profile.id, digest, data, hashlib.sha256(data).hexdigest()))

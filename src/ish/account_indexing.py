@@ -11,7 +11,8 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, Protoco
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .account_registry import ensure_archive_input_index
-from .embedding_recovery import EmbeddingService, openai_provider, training_profile_selection
+from .embedding_compatibility import PROFILES
+from .embedding_recovery import ConflictingVectors, EmbeddingService, openai_provider, training_profile_selection
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id
@@ -28,6 +29,7 @@ MESSAGE_BYTES = 4 * 1024 * 1024
 EMBEDDINGS_PER_PASS = 16
 POLL_EMBEDDINGS_PER_PASS = 64
 _EMBEDDING_QUEUE = 256
+_EMBEDDING_RECHECK = 64
 _FIELDS = [field.replace(b"BODY[", b"BODY.PEEK[", 1) for field in (HEADER_KEY, BODY_KEY)]
 
 
@@ -361,6 +363,39 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
     return count, errors, progressed
 
 
+def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation):
+    """Recheck the least recently verified completions and reopen any stale entries."""
+    if profile not in PROFILES:
+        return set()
+    queue = (scope, profile, generation)
+    completed = db.execute(
+        """SELECT e.hash, c.payload FROM index_embeddings e JOIN index_content c USING (scope, hash)
+           WHERE e.scope=? AND e.profile=? AND e.generation=? AND e.completed=1
+           ORDER BY e.attempted, e.hash LIMIT ?""",
+        (*queue, _EMBEDDING_RECHECK),
+    ).fetchall()
+    if not completed:
+        return set()
+    candidates = [(key, Message(None, *json.loads(payload)), 2) for key, payload in completed]
+    selection, _, verified, _, issues = EmbeddingService.inspect_indexed(
+        db, owner, account, binding, PROFILES[profile], generation, candidates,
+    )
+    if selection is None:
+        return issues
+    newest, = db.execute(
+        """SELECT MAX(attempted) FROM index_embeddings
+           WHERE scope=? AND profile=? AND generation=? AND completed=1""", queue,
+    ).fetchone()
+    # Advance verified entries even when the clock stands still or moves backwards.
+    checked = max(time.time(), newest + .001)
+    db.executemany(
+        """UPDATE index_embeddings SET completed=?, attempted=COALESCE(?, attempted)
+           WHERE scope=? AND profile=? AND generation=? AND hash=?""",
+        ((key in verified, checked if key in verified else None, *queue, key) for key, _ in completed),
+    )
+    return issues
+
+
 def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile,
                         ensure_embeddings):
     """Retry a bounded queue and invalidate completions when activation changes."""
@@ -373,6 +408,7 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         db.execute("BEGIN IMMEDIATE")
         scoped_id(db, registry, owner, account, revision=revision)
         ensure_archive_input_index(db)
+        issues = _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation)
         queue = """SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
                           COALESCE(e.attempted, 0) AS attempted
                    FROM index_content c LEFT JOIN index_embeddings e
@@ -397,16 +433,18 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
             ((scope, key, profile, generation, time.time()) for key, _, _ in pending),
         )
     counts = dict(reused=0, created=0)
-    issues = set()
     results = {}
     if ensure_embeddings is not None and pending:
         try:
-            results, issues = ensure_embeddings(
+            results, request_issues = ensure_embeddings(
                 registry=registry, owner=owner, account=account, binding=binding,
                 profile=profile, generation=generation,
                 candidates=[(key, Message(None, *json.loads(payload)), priority)
                             for key, payload, priority in pending],
             )
+            issues.update(request_issues)
+        except ConflictingVectors:
+            issues.add("vector_conflict")
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
         except Exception:
@@ -428,13 +466,14 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
 
 
 def _embedding_counts(registry, scope, selection, counts):
-    """Count pending content against the current profile generation only."""
+    """Count work still pending after the bounded exact-input checks."""
     profile, generation = selection or (None, None)
     with registry._connect(read_only=True) as db:
         count, = db.execute(
-            """SELECT COUNT(*) FROM index_content c WHERE c.scope=? AND NOT EXISTS (
-               SELECT 1 FROM index_embeddings e WHERE e.scope=c.scope AND e.hash=c.hash
-               AND e.profile=? AND e.generation=? AND e.completed=1)""", (scope, profile, generation),
+            """SELECT (SELECT COUNT(*) FROM index_content WHERE scope=?) -
+                      (SELECT COUNT(*) FROM index_embeddings
+                       WHERE scope=? AND profile=? AND generation=? AND completed=1)""",
+            (scope, scope, profile, generation),
         ).fetchone()
     return counts | {"pending": count}
 

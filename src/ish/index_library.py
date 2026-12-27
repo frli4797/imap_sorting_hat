@@ -72,6 +72,8 @@ _SCHEMA = (
         FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
         PRIMARY KEY (scope, hash, profile, generation)
     )""",
+    """CREATE INDEX IF NOT EXISTS index_embeddings_by_status
+       ON index_embeddings(scope, profile, generation, completed, attempted, hash)""",
 )
 
 

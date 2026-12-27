@@ -10,8 +10,7 @@ from fake_imap import FakeMailboxMessage
 from ish.account_configuration import AccountConfigurationService
 from ish.account_training import AccountTraining
 from ish.automatic_sorting import run_account
-from ish.embedding_compatibility import PROFILES
-from ish.embedding_recovery import _input
+from ish.embedding_compatibility import PROFILES, embedding_input
 from ish.imap import parse_message
 from test_account_training import corpus, vector
 from test_embedding_recovery import PROFILE
@@ -50,7 +49,7 @@ def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path
         for label in range(9):
             source = FakeMailboxMessage(f"Source {label}", "a@example.test", "", f"New body {label}")
             mailbox.append("INBOX", source)
-            _, digest = _input(parse_message(source.raw_parts()), PROFILES[PROFILE])
+            _, digest = embedding_input(parse_message(source.raw_parts()), PROFILES[PROFILE])
             raw = vector(label, label).tobytes()
             db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
                        (scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
