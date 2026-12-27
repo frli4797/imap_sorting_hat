@@ -66,7 +66,7 @@ def record_arrival(db, scope, observation, now):
     )
 
 
-def record_window(db, scope, folder, validity, first, last, uids, *, caught_up, now):
+def record_window(db, scope, folder, validity, first, last, present, *, caught_up, now):
     """Remember one real search range and update only copies in pending proof."""
     attempt, epoch = db.execute("SELECT proof_pass, proof_epoch FROM index_scopes WHERE id=?", (scope,)).fetchone()
     if caught_up:
@@ -84,31 +84,34 @@ def record_window(db, scope, folder, validity, first, last, uids, *, caught_up, 
            AND json_extract(retirement_proof, '$.epoch')=? LIMIT 1""", (scope, epoch),
     ).fetchone():
         return
-    params = dict(scope=scope, folder=folder, validity=validity, first=first, last=last,
-                  present=json.dumps(list(uids)), attempt=attempt, epoch=epoch, checked=now)
-    # Seeing the source after the arrival permanently rules out this pair.
-    db.execute(
-        """UPDATE index_observations SET retirement_source=NULL, retirement_proof=NULL
-           WHERE scope=:scope AND json_extract(retirement_proof, '$.epoch')=:epoch AND retirement_source IN (
-               SELECT id FROM index_observations WHERE scope=:scope AND folder=:folder
-                 AND validity=:validity AND uid IN (SELECT value FROM json_each(:present))
-           )""", params,
-    )
-    db.execute(
+    # Select actual cancellations and confirmations before updating sparse proof.
+    changes = db.execute(
         """WITH seen(uid) AS (SELECT value FROM json_each(:present))
-           UPDATE index_observations SET
-             retirement_source=CASE WHEN uid IN seen THEN retirement_source END,
-             retirement_proof=CASE WHEN uid IN seen THEN json_set(retirement_proof, '$.confirmed', :checked) END
-           WHERE scope=:scope AND folder=:folder AND validity=:validity AND uid BETWEEN :first AND :last
-             AND retirement_source IS NOT NULL AND json_extract(retirement_proof, '$.epoch')=:epoch
-             AND (uid NOT IN seen OR (
-                   json_extract(retirement_proof, '$.confirmed') IS NULL
-                   AND json_extract(retirement_proof, '$.arrival_pass')<:attempt
-                   AND EXISTS (SELECT 1 FROM index_observations a
-                               WHERE a.id=index_observations.retirement_source AND a.absent>=2)
+           SELECT b.id, 0
+           FROM index_observations a JOIN index_observations b ON b.scope=a.scope AND b.retirement_source=a.id
+           WHERE a.scope=:scope AND a.folder=:folder AND a.validity=:validity AND a.uid IN seen
+             AND json_extract(b.retirement_proof, '$.epoch')=:epoch
+           UNION ALL
+           SELECT b.id, b.uid IN seen
+           FROM index_observations b JOIN index_observations a ON a.scope=b.scope AND a.id=b.retirement_source
+           WHERE b.scope=:scope AND b.folder=:folder AND b.validity=:validity AND b.uid BETWEEN :first AND :last
+             AND json_extract(b.retirement_proof, '$.epoch')=:epoch
+             AND (b.uid NOT IN seen OR (
+                   json_extract(b.retirement_proof, '$.confirmed') IS NULL
+                   AND json_extract(b.retirement_proof, '$.arrival_pass')<:attempt
+                   AND a.absent>=2
              ))""",
-        params,
-    )
+        dict(scope=scope, folder=folder, validity=validity, first=first, last=last,
+             present=present, epoch=epoch, attempt=attempt),
+    ).fetchall()
+    if changes:
+        db.executemany(
+            """UPDATE index_observations SET
+                 retirement_source=CASE WHEN ? THEN retirement_source END,
+                 retirement_proof=CASE WHEN ? THEN json_set(retirement_proof, '$.confirmed', ?) END
+               WHERE id=?""",
+            ((keep, keep, now, observation) for observation, keep in changes),
+        )
 
 
 def proposed_corrections(registry, owner, account, *, now, window):

@@ -30,6 +30,12 @@ def observations(registry, account):
     return {(copy.folder, copy.uid): copy for copy in indexed_examples(registry, "owner", account, include_library_labels=True)}
 
 
+def restart_poll(registry, account, mailbox, clock, *, seconds=30, owner="owner"):
+    """Advance the clock and run an ordinary pass from a reopened registry."""
+    clock[0] += seconds
+    return run_pass(type(registry)(registry.path), account, mailbox, owner=owner)
+
+
 def test_genuine_arrival_requires_two_passes_and_survives_restart(scenario):
     registry, account, mailbox, clock = scenario
     source, destination = DESTINATIONS[:2]
@@ -78,6 +84,47 @@ def test_seen_copy_then_deletion_preserves_both_labels(scenario):
     assert proposals(registry, account, clock) == []
 
 
+def test_search_sees_coexisting_copy_before_body_download(scenario, monkeypatch):
+    from fake_imap import FakeMailboxMessage
+
+    registry, account, mailbox, clock = scenario
+    destination, source = DESTINATIONS[:2]
+    monkeypatch.setattr("ish.account_indexing.FETCH_BATCH", 1)
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    filler = FakeMailboxMessage("Filler", "sender", "", "Synthetic")
+    mailbox.append(destination, filler)
+    replacement = mailbox.append(destination, mailbox.folders[source][1])
+    for _ in range(3):
+        mailbox.append(destination, filler)
+
+    seen = []
+    search = mailbox.search
+
+    def observe_search(criteria):
+        found = search(criteria)
+        if mailbox.selected_folder == destination and replacement in found:
+            seen.append(destination)
+        if mailbox.selected_folder == source and 1 in found:
+            seen.append(source)
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "search", observe_search)
+        run_pass(registry, account, mailbox)
+    assert seen.index(destination) < seen.index(source)
+    assert (destination, replacement) not in observations(registry, account)
+
+    mailbox.folders[source].pop(1)
+    for _ in range(4):
+        restart_poll(registry, account, mailbox, clock)
+        assert proposals(registry, account, clock) == []
+    rows = observations(registry, account)
+    assert rows[source, 1].absent_checks == 2
+    assert rows[source, 1].library_label == source
+    assert rows[destination, replacement].library_label == destination
+
+
 @pytest.mark.parametrize("initial", [True, False], ids=["initial_discovery", "generation_reset"])
 def test_discovery_cannot_supply_a_genuine_arrival(scenario, initial):
     registry, account, mailbox, clock = scenario
@@ -103,11 +150,11 @@ def test_departure_before_arrival_preserves_both_labels_across_restart(scenario)
     run_pass(registry, account, mailbox)
     clock[0] += 60
     new_uid = mailbox.append(destination, original)
-    for _ in range(3):
-        run_pass(registry, account, mailbox)
+    run_pass(registry, account, mailbox)
+    assert proposals(registry, account, clock) == []
+    for _ in range(2):
+        restart_poll(registry, account, mailbox, clock, seconds=60)
         assert proposals(registry, account, clock) == []
-        registry = type(registry)(registry.path)
-        clock[0] += 60
     rows = observations(registry, account)
     assert rows[source, 1].library_label == source
     assert rows[destination, new_uid].library_label == destination
@@ -191,45 +238,76 @@ def move_item(registry, account, source, destination, uid):
     return store, operation, item
 
 
-def simulate_placement(registry, account, mailbox, source, destination, phase):
-    """Record the simulated move in dispatch order without calling IMAP."""
-    store, operation, item = move_item(registry, account, source, destination, 1)
-    if phase != "pending":
-        assert store.claim(operation, item)
-    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
-    if phase == "applied":
-        assert store.record(operation, item, "acknowledged", destination_uid=replacement)
-        assert store.record(operation, item, phase, destination_uid=replacement)
-    elif phase == "outcome_unknown":
-        assert store.record(operation, item, phase)
-    if phase != "pending":
-        store.finish(operation)
-    return replacement, operation
+@pytest.mark.parametrize("reset", [False, True], ids=["acknowledged", "unknown_after_generation_change"])
+def test_native_placement_label_after_destination_generation_change(scenario, tmp_path, monkeypatch, reset):
+    from fake_imap import FakeMailboxMessage
+    from ish.account_configuration import AccountConfigurationService
+    from ish.message_library import message_library
+    from ish.move_apply import apply_operation
+    from registry_fixtures import ApprovalMailbox, PreviewMailbox
+    from test_account_indexing import index_connection
 
-
-@pytest.mark.parametrize("phase", ["pending", "outcome_unknown", "applied"])
-def test_ish_placements_are_withheld_and_later_filings_own_their_labels(scenario, phase):
-    registry, account, mailbox, clock = scenario
-    source, destination, correction = DESTINATIONS[:3]
+    registry, account, original, clock = scenario
+    _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+    destination, later = DESTINATIONS[:2]
+    original.append("INBOX", FakeMailboxMessage("Synthetic move", "sender", "", "Synthetic"))
+    mailbox = ApprovalMailbox(PreviewMailbox(original.folders, 1))
+    monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
+    monkeypatch.delenv("ISH_DRY_RUN", raising=False)
+    service = AccountConfigurationService(registry)
+    config = service.resolve("owner", account)
+    service.update("owner", account, config.revision, dict(dry_run=False))
     run_pass(registry, account, mailbox)
-    old = observations(registry, account)[source, 1]
-    clock[0] += 1
-    new_uid, _ = simulate_placement(registry, account, mailbox, source, destination, phase)
+    run_pass(registry, shared, mailbox, owner="other")
+    clock[0] += 30
+    store, operation, _ = move_item(registry, account, "INBOX", destination, 1)
+
+    def reset_generation(_uid):
+        mailbox.generations[destination] = 2
+
+    if reset:
+        mailbox.after_move = reset_generation
+    apply_operation(registry, operation)
+    assert mailbox.native_moves == [("INBOX", 1, destination)]
+    receipt, = store.get_operation("owner", account, "test")["items"]
+    assert receipt["status"] == ("outcome_unknown" if reset else "applied")
+    assert receipt["destination_uid"] == (None if reset else 2)
+
+    def labels(owner, selected):
+        reopened = type(registry)(registry.path)
+        return {(row.observation.folder, row.observation.uidvalidity, row.message.uid): row.label
+                for row in message_library(reopened, owner, selected)}
+
+    mailbox.folders[destination][3] = FakeMailboxMessage("Unrelated", "sender", "", "Other synthetic text")
+    generation = mailbox.generations[destination]
     for _ in range(2):
-        clock[0] += 3
-        run_pass(registry, account, mailbox)
-    placed = observations(registry, account)[destination, new_uid]
-    assert old.observation_id != placed.observation_id
-    assert placed.library_label is None
+        restart_poll(registry, account, mailbox, clock)
+        restart_poll(registry, shared, mailbox, clock, owner="other")
+        for owner, selected in (("owner", account), ("other", shared)):
+            owned = labels(owner, selected)
+            assert owned[destination, generation, 2] is None
+            assert owned[destination, generation, 3] == destination
+    mailbox.folders[later][2] = mailbox.folders[destination].pop(2)
+    restart_poll(registry, account, mailbox, clock)
+    assert labels("owner", account)[later, 1, 2] == later
+    if not reset:
+        mailbox.generations[destination] = 2
+        mailbox.folders[destination][2] = FakeMailboxMessage("Reused UID", "sender", "", "Separate text")
+        restart_poll(registry, account, mailbox, clock)
+        assert labels("owner", account)[destination, 2, 2] == destination
+
+
+def test_pending_placement_withholds_library_label(scenario):
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
+    clock[0] += 1
+    move_item(registry, account, source, destination, 1)
+    new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
+    for _ in range(2):
+        restart_poll(registry, account, mailbox, clock, seconds=3)
+    assert observations(registry, account)[destination, new_uid].library_label is None
     assert proposals(registry, account, clock) == []
-    if phase == "applied":
-        corrected_uid = mailbox.append(correction, mailbox.folders[destination].pop(new_uid))
-        for _ in range(2):
-            clock[0] += 60
-            run_pass(registry, account, mailbox)
-        corrected = observations(registry, account)[correction, corrected_uid]
-        assert corrected.library_label == correction
-        assert proposals(registry, account, clock) == []
 
 
 def test_explicit_correction_remains_scoped_to_its_observations(scenario):
@@ -420,9 +498,7 @@ def test_competing_departures_remain_ambiguous_when_one_ages_out(scenario):
     clock[0] += 60
     run_pass(registry, account, mailbox)
     assert proposals(registry, account, clock) == []
-    clock[0] += 150
-    registry = type(registry)(registry.path)
-    run_pass(registry, account, mailbox)
+    restart_poll(registry, account, mailbox, clock, seconds=150)
     assert proposals(registry, account, clock) == []
     rows = observations(registry, account)
     assert rows[first, 1].library_label == first
@@ -451,9 +527,7 @@ def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(sce
         patch.setattr(mailbox, "list_folders", fail_list)
         assert run_pass(registry, account, mailbox)["status"] == "discovery_failed"
     assert proposals(registry, account, clock) == []
-    registry = type(registry)(registry.path)
-    clock[0] += 30
-    run_pass(registry, account, mailbox)
+    restart_poll(registry, account, mailbox, clock)
     assert proposals(registry, account, clock) == []
 
     old = observations(registry, account)[destination, 1]
@@ -466,8 +540,7 @@ def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(sce
     assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
 
 
-@pytest.mark.parametrize(("phase", "historical"), [("applied", False), ("applied", True), ("outcome_unknown", False)])
-def test_other_account_on_same_mailbox_withholds_ish_placement(scenario, tmp_path, monkeypatch, phase, historical):
+def test_aliased_move_receipt_applies_only_to_the_bound_mailbox(scenario, tmp_path, monkeypatch):
     from ish.account_configuration import AccountConfigurationService
 
     registry, account, mailbox, clock = scenario
@@ -476,19 +549,23 @@ def test_other_account_on_same_mailbox_withholds_ish_placement(scenario, tmp_pat
     configuration = AccountConfigurationService(registry)
     current = configuration.resolve("other", shared)
     configuration.update("other", shared, current.revision, dict(username="mail@example.test", password="synthetic"))
-    source, destination, correction = DESTINATIONS[:3]
+    source, destination = DESTINATIONS[:2]
     for owner, selected in (("owner", account), ("other", shared), ("owner", distinct)):
         run_pass(registry, selected, mailbox, owner=owner)
 
     clock[0] += 10
-    replacement, operation = simulate_placement(registry, account, mailbox, source, destination, phase)
-    if historical:
-        with registry._connect() as db:
-            binding, = db.execute("SELECT binding FROM sorting_dispatches WHERE operation_id=?", (operation,)).fetchone()
-            alias = "historical-synthetic-binding"
-            db.execute("INSERT INTO sorting_binding_aliases VALUES (?, ?)", (alias, binding))
-            db.execute("UPDATE sorting_operations SET binding=? WHERE id=?", (alias, operation))
-            db.execute("UPDATE sorting_dispatches SET binding=? WHERE operation_id=?", (alias, operation))
+    store, operation, item = move_item(registry, account, source, destination, 1)
+    assert store.claim(operation, item)
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    assert store.record(operation, item, "acknowledged", destination_uid=replacement)
+    assert store.record(operation, item, "applied", destination_uid=replacement)
+    store.finish(operation)
+    with registry._connect() as db:
+        binding, = db.execute("SELECT binding FROM sorting_dispatches WHERE operation_id=?", (operation,)).fetchone()
+        alias = "historical-synthetic-binding"
+        db.execute("INSERT INTO sorting_binding_aliases VALUES (?, ?)", (alias, binding))
+        db.execute("UPDATE sorting_operations SET binding=? WHERE id=?", (alias, operation))
+        db.execute("UPDATE sorting_dispatches SET binding=? WHERE operation_id=?", (alias, operation))
 
     from ish.message_library import message_library
     from ish.observation_evidence import proposed_corrections
@@ -503,16 +580,6 @@ def test_other_account_on_same_mailbox_withholds_ish_placement(scenario, tmp_pat
     assert proposed_corrections(registry, "other", shared, now=clock[0], window=300) == []
     assert observations(registry, distinct)[destination, replacement].library_label == destination
     assert len(proposals(registry, distinct, clock)) == 1
-
-    if phase == "applied":
-        following = mailbox.append(correction, mailbox.folders[destination].pop(replacement))
-        for _ in range(2):
-            clock[0] += 30
-            run_pass(registry, shared, mailbox, owner="other")
-        revised = next(row for row in message_library(registry, "other", shared)
-                       if row.observation.folder == correction and row.observation.uid == following)
-        assert revised.label == correction
-        assert proposed_corrections(registry, "other", shared, now=clock[0], window=300) == []
 
 
 @pytest.mark.parametrize("phase", ["pending", "sending", "outcome_unknown"])
@@ -529,9 +596,7 @@ def test_unresolved_source_blocks_proposal_to_an_unrelated_folder(scenario, phas
         store.finish(operation)
     replacement = mailbox.append(alternate, mailbox.folders[source].pop(1))
     for _ in range(2):
-        clock[0] += 3
-        run_pass(registry, account, mailbox)
-        registry = type(registry)(registry.path)
+        restart_poll(registry, account, mailbox, clock, seconds=3)
     rows = observations(registry, account)
     assert rows[source, 1].absent_checks == 2
     assert rows[alternate, replacement].absent_checks == 0

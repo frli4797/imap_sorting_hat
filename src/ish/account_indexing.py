@@ -209,7 +209,7 @@ def _begin_folder(registry, scope, name, *, rotate):
 
 def _commit_window(registry, owner, account, revision, scope, name, validity, newest,
                    history, first, last, uids, messages, oversized, *, reconcile, verified, verified_high=None,
-                   unreadable=(), quarantined=(), arrivals=False, generation_changed=False):
+                   unreadable=(), quarantined=(), arrival_after=None, generation_changed=False):
     """Persist observations and their exact covered range in one commit."""
     now = time.time()
     with registry._connect() as db:
@@ -222,7 +222,7 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             key, observation = store_observation(db, scope, name, validity, uid, message, now)
             if not reconcile:
                 prioritize_embedding(db, scope, key, 0)
-            if arrivals and observation is not None:
+            if arrival_after is not None and uid > arrival_after and observation is not None:
                 record_arrival(db, scope, observation, now)
         db.execute(
             "DELETE FROM index_gaps WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?",
@@ -252,7 +252,7 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
         if verified_high is not None:
             _record_coverage(db, scope, name, validity, newest, verified_high, history, verified, now)
         if reconcile and verified and verified_high is not None:
-            record_window(db, scope, name, validity, first, last, uids, caught_up=newest == verified_high, now=now)
+            record_window(db, scope, name, validity, first, last, present, caught_up=newest == verified_high, now=now)
 
 
 def _record_unreadable(db, scope, folder, validity, first, last, unreadable, quarantined):
@@ -353,11 +353,13 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
         if reconcile:
             history = first - 1
         complete = not (errors or oversized or unreadable or quarantined)
+        # A deferred body can already belong to a previously verified UID range.
+        arrival_after = previous_high if lane == "arrivals" and complete else None
         _commit_window(
             registry, owner, account, revision, scope, name, validity, observed, history,
             first, last, uids, messages, oversized, reconcile=reconcile,
             verified=reconcile and complete, verified_high=verified_high, unreadable=unreadable,
-            quarantined=quarantined, arrivals=lane == "arrivals" and complete,
+            quarantined=quarantined, arrival_after=arrival_after,
             generation_changed=previous_validity is not None and previous_validity != validity,
         )
         count += len(messages)

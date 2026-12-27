@@ -248,6 +248,7 @@ def move_label_guards(db, scope, account, binding):
     """Return only this scope's observation IDs affected by a mailbox move."""
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
     guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
+    # An unresolved target has no destination UID to match, even after a reset.
     for observation, guard in db.execute(
         f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS (
                 SELECT CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END AS source,
@@ -273,7 +274,7 @@ def move_label_guards(db, scope, account, binding):
             UNION ALL
             SELECT target.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_target' END
             FROM moves m JOIN index_observations target ON target.scope=:scope AND target.folder=m.target
-              AND target.validity=m.target_validity
+              AND (target.validity=m.target_validity OR m.target_uid IS NULL)
             LEFT JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
             WHERE target.uid=m.target_uid OR (
