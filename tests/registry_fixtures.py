@@ -199,6 +199,7 @@ class ApprovalMailbox(PreviewMailbox):
                         for uid, raw in parts.items()}
             return parts
         if data == ["FLAGS"]:
+            self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
             return {
                 uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}
                 for uid in uids if uid in self.folders[self.selected_folder]

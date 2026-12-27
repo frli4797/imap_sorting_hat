@@ -59,7 +59,7 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert "private@example.test" not in default.text + history.text + caplog.text
     for mailbox in fixture.mailboxes:
         assert all(readonly for _, readonly in mailbox.selections)
-        assert all(fields == ("FLAGS",) for _, _, fields in mailbox.fetches)
+        assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))] * 2
         assert not mailbox.native_moves
     fixture.embeddings.assert_not_called()
     assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots
@@ -93,6 +93,83 @@ def test_indexed_review_truncates_display_text_without_changing_decisions(import
     assert text["sender"] == message.from_addr[:239] + "…"
     assert text["subject"] == message.subject[:239] + "…"
     assert text["excerpt"] == f"Subject: {message.subject}. {message.body}"[:319] + "…"
+
+
+def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixture, monkeypatch):
+    """Use the same scored input to verify both indexed Preview overrides."""
+    import numpy as np
+    from sklearn.ensemble import RandomForestClassifier
+
+    fixture = indexed_review_fixture
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+
+    def predict_proba(model, vectors):
+        """Keep the scores stable while the API resolves effective thresholds."""
+        assert model.classes_.tolist() == ["INBOX/Work/A", "INBOX/Work/B"]
+        return np.tile([0.9, 0.1], (len(vectors), 1))
+
+    monkeypatch.setattr(RandomForestClassifier, "predict_proba", predict_proba)
+
+    def invoice(client):
+        """Return the same indexed Invoice in each request."""
+        response = request_preview(client, account, token)
+        assert response.status_code == 200 and response.json["model_status"] == "ready"
+        return next(row for row in response.json["decisions"] if row["uid"] == 1)
+
+    with fixture.app.test_client() as client:
+        default = invoice(client)
+        assert default["confidence"] == 0.9
+        assert default["reason"] == "confident" and default["destination"] == "INBOX/Work/A"
+        assert default["proposal_id"]
+        for setting, reason in (
+            ("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "low_confidence"),
+            ("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "ambiguous"),
+        ):
+            with monkeypatch.context() as override:
+                override.setenv(setting, "1.0")
+                skipped = invoice(client)
+            assert skipped["confidence"] == default["confidence"]
+            assert skipped["reason"] == reason and skipped["destination"] is None
+            assert "proposal_id" not in skipped
+
+
+def test_indexed_preview_rejects_uidvalidity_change_during_flag_read(indexed_review_fixture, monkeypatch):
+    """Discard the whole Preview if the source generation changes during metadata access."""
+    fixture = indexed_review_fixture
+    mailbox = fixture.mailboxes[0]
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    snapshot = deepcopy(mailbox.folders)
+    get_flags = mailbox.get_flags
+
+    def change_generation(uids):
+        """Return flags from the original generation before changing UIDVALIDITY."""
+        flags = get_flags(uids)
+        if mailbox.selected_folder == "INBOX":
+            mailbox.generations["INBOX"] += 1
+        return flags
+
+    def record_counts():
+        """Count durable Preview and proposal rows before and after the failed request."""
+        with fixture.registry._connect(read_only=True) as db:
+            return (
+                db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0],
+                db.execute("SELECT COUNT(*) FROM sorting_proposals").fetchone()[0],
+            )
+
+    with fixture.app.test_client() as client:
+        baseline = request_preview(client, account, token)
+        assert baseline.status_code == 200
+        assert baseline.json["counts"]["proposed"] == 1
+        before = record_counts()
+        mailbox.fetches.clear()
+        monkeypatch.setattr(fixture.clients["alice.example.test"], "get_flags", change_generation)
+        rejected = request_preview(client, account, token)
+    assert rejected.status_code == 502 and rejected.json["code"] == "uidvalidity_unavailable"
+    assert record_counts() == before
+    assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))]
+    assert mailbox.selections and all(readonly for _, readonly in mailbox.selections)
+    assert mailbox.folders == snapshot and not mailbox.native_moves
+    fixture.embeddings.assert_not_called()
 
 
 def test_preview_denials_do_not_open_account_resources(registry_fixture):
