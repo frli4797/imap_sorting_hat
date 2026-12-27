@@ -10,11 +10,11 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 Implement the approved design in [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
 Have the Enterprise Architect review the revised implementation and tests before merge.
-Keep labels on [mailbox observations](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
+Keep labels on [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
 Preserve filing decisions without reconstructing each message's movements.
 
 - Assess each destination independently. Exclude known or possible ISH placements across registrations of the same mailbox.
-- Propose a [correction](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
+- Propose a [correction](architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
   Keep proposals read-only. Preserve independently eligible labels when a link is uncertain.
   If ISH first sees the destination after the first verified source absence, skip the correction.
   Test that both eligible labels survive a restart without a new proposal.
@@ -22,7 +22,7 @@ Preserve filing decisions without reconstructing each message's movements.
   Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
 - Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
   Verify that a later independent filing can supply a label after an ISH move.
-- Apply the [complexity review](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
+- Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
   Compare the revision with its base and explain what changed since the first draft.
   Account for fields and update rules that replace the five proposed tables.
   Compare database writes and poll time for sparse and dense folders.
@@ -34,10 +34,13 @@ Preserve filing decisions without reconstructing each message's movements.
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
 Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-backup) as a baseline for these remaining choices.
 
-- Define evidence for linking imported and indexed observations of the same message.
-  Test [identical content](architecture-decisions.md#handle-identical-messages-and-vectors) across repeat scans, moves, copies and independent deliveries.
-  Verify that correcting one delivery leaves the other labels intact.
-- Identify which [legacy checks](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) can retire after the one-time cutover.
+- Use [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) as training examples. Accept occasional duplicates.
+  Agree on the time limit for [inferring corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes).
+  Check how often normal indexing can verify both folders within that limit.
+- Apply the [decision to exclude v0.1.1 embeddings](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
+  Identify any account, model or pending request that depends on the current archive workflow.
+- Identify the authoritative records for later corrections and unresolved provider or move claims.
+  Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Define when the first model can train. Handle folders with too few independent input groups for evaluation.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
 - Set an arrival-to-prediction target. Measure time to an eligible move separately.
@@ -66,19 +69,58 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Use this proposed PR order to apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together).
-Keep open design choices visible during [architecture review](architecture-decisions.md#architecture-review-roles).
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 4](#pr-4-unify-the-message-library).
+The step numbers indicate the proposed PR order.
 
-1. **Train on distinct messages.** Resolve delivery identity and correction rules with the maintainer. Keep identical inputs together during evaluation.
-2. **Implement the selected embedding profile.** Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size) to select the format and size before rebuilding.
-3. **Prioritize arrivals.** Measure delays during background requests and reduce lock contention. Preserve move checks and provider claims.
+| Proposed step | Scope and acceptance criteria |
+| --- | --- |
+| 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
+| 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
+| 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
+| 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
+| 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
+| 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
+| 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
+
+**Checks for the transition**
+
+- **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
+- **PR 6.** Replace the old label rules and their obsolete tests together.
+  Verify that learning an eligible label requires no inferred move.
+  Verify that a correction affects only the linked observations and survives a restart without duplication.
+  Keep identical inputs together across training, threshold selection and final evaluation.
+  Agree on minimum evidence per folder before publication.
+
+#### PR 5 acceptance criteria
+
+Review the implementation against the [embedding flow diagram](architecture-decisions.md#target-embedding-flow).
+**PR 5 must simplify both production code and tests.** Require a meaningful net reduction in each while preserving the safeguards below.
+
+- **Production code.** Retire `embedding_recovery.py` in its current form.
+  Remove legacy vector lookup, approval and activation, audit reconstruction, historical vector comparisons and the separate regeneration workflow.
+  Keep one cache, validation rule and authorized generation path for indexed and imported messages.
+- **Test code.** Delete tests and fixtures specific to retired paths. Consolidate duplicate setups around the production flow.
+  Keep a regression for each distinct failure or safety boundary. Use small synthetic inputs except for capacity tests.
+- **Review evidence.** Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the PR base and head.
+  Report additions, deletions and net lines separately for production and tests, including fixtures.
+  Trace a profile change through generation, training and prediction. Identify retired dependencies, stored state and operator recovery steps.
+  Compare provider requests and restart behavior. Show which tests still cover each safeguard.
+  Moving code between files or compressing formatting does not count.
+
+Verify these outcomes offline with a simulated provider before merge.
+
+1. Reuse valid vectors across training, Preview and automatic sorting. Verify that a warm restart or label change alone triggers no provider requests.
+2. Exercise initial generation, repair and full regeneration through the same path. Preserve messages, labels and corrections.
+3. Check owner, account, mailbox and profile isolation. Reject stale models and move approvals.
+4. Verify that indexing permission alone cannot send imported history. Enforce request limits, cooldowns and arrival priority.
+5. Preserve outstanding claims across restarts. Verify that uncertain provider requests and mailbox moves are never repeated automatically.
 
 ### Verify unattended sorting after the redesign
 
 Keep the [shared prediction service](architecture-decisions.md#share-account-data-between-preview-and-automatic-sorting) from #58 and [bounded indexing](architecture.md#registry-indexing) from #59.
 
 1. [Rebuild embeddings and models](architecture-decisions.md#rebuild-embeddings-and-models-from-message-history) from retained messages and labels under one active profile per account.
-2. Count each distinct eligible message once before sampling. Verify label corrections and prevent overlap between training and evaluation.
+2. Count each eligible observation once before sampling. Verify label corrections and prevent overlap between training and evaluation.
 3. Test one arrival during initial indexing, catch-up, embedding replacement and training. Verify prompt prediction without waiting for a full batch.
 4. Resume background work after restarts and temporary failures. Verify that new mail and older work both progress.
 5. Train when enough examples exist. Verify retraining at least every 24 hours without arrivals. Test recovery after a failed fit.
@@ -98,15 +140,16 @@ Follow the [IMAP decision](architecture-decisions.md#adapt-imap-reads-and-keep-m
 
 ### Rehearse the one-time v0.1.1 migration
 
-Use offline fixtures before the production cutover. Keep the original cache intact for rollback.
+**Caution.** Keep the original private backup intact. Use an offline copy, simulated services and no live mailbox or provider access.
 
-1. Rehearse the [v0.1.1 cache upgrade](migration.md#preserve-training-history-from-v011) on a copy. Verify account isolation with overlapping UIDs.
-2. Reconcile imported messages, labels and corrections. Include examples that exist only in the cache.
-3. Test [embedding recovery](migration.md#assess-and-activate-recovered-embeddings) with missing, conflicting and incompatible vectors. Report any inputs that cannot be rebuilt.
-4. Remove all regenerable embeddings and models from the copy. Rebuild with a simulated provider and no IMAP access.
-5. Verify unchanged history and labels. Restart with a complete cache and unchanged mail. Expect no content downloads or embedding requests.
+1. Run the [one-time history import](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) twice on the same destination. Verify that replay preserves newer corrections without duplicating records.
+2. Reconcile content, filing history, labels and corrections by account. Include unlabelled mail, unresolved associations and messages absent from IMAP.
+   Verify account isolation with overlapping UIDs.
+3. Repeat with missing, valid and conflicting legacy vectors. Verify identical history and an empty embedding cache in each fresh registry.
+4. Rebuild from retained content with a simulated provider. Report inputs that cannot be reconstructed. Verify that labels and corrections survive.
+5. Restart without the legacy cache or script. With unchanged mail and a complete cache, expect zero body downloads and zero embedding requests.
 6. Compare the standalone and registry sorters on the same held-out messages. Count incorrect confident predictions by folder.
-7. Rehearse cutover and rollback with the upgraded registry. Verify routine operation without the legacy cache or import tools.
+7. Rehearse cutover and rollback. Verify restored history, mailbox isolation, permissions and outstanding claims before resuming work.
 
 ### Protect multiple owners and accounts during future upgrades
 
