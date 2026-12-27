@@ -237,6 +237,12 @@ The indexer uses the same queue for one input or many within one account and pro
 It checks verified vectors first. It offers remaining arrivals before corrections and history.
 If capacity remains, one request can include inputs from several priorities.
 It counts long inputs with a packaged tokenizer and sends the original profile text.
+The indexer checks each new arrival, including copies of completed inputs.
+Each pass also rechecks up to 64 completed inputs, starting with the oldest checks.
+The indexer uses stored message text to reopen missing vectors.
+Repairs of older inputs use background provider capacity. A conflict stays pending for operator review.
+Each batch verifies the vector evidence once for each exact input in a registry snapshot.
+
 The provider budget applies to index and recovery workers on one registry.
 It uses one conservative bucket across credentials. Rate state contains no message content.
 The registry reserves one request and token capacity for arrivals when headers show limited capacity.

@@ -309,3 +309,43 @@ def test_regular_arrivals_leave_batch_space_for_corrections_and_history(tmp_path
     )
     assert completed == {row[0]: "created" for row in [first, correction, *history[:2]]}
     assert not issues
+
+
+def test_historical_repair_leaves_the_last_request_for_an_actual_arrival(tmp_path, monkeypatch, clock):
+    """Retire stale arrival priority before reserving provider capacity."""
+    from fake_imap import FakeMailboxMessage
+    from test_account_indexing import IndexMailbox, run_pass
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    activate(registry, "owner", account)
+    mail = FakeMailboxMessage("Synthetic", "sender@example.test", "", "Repeated delivery")
+    mailbox = IndexMailbox({"INBOX": {1: mail}})
+    sent = []
+
+    def embed(profile, texts):
+        sent.append(texts)
+        return ProviderResponse(vectors(profile, texts), {
+            "x-ratelimit-remaining-requests": "1", "x-ratelimit-reset-requests": "1m",
+        })
+
+    def index():
+        """Repeat an authorized pass using current shared provider capacity."""
+        return run_pass(type(registry)(registry.path), account, mailbox,
+                        select_profile=training_profile_selection, ensure_embeddings=service(embed).ensure_embeddings)
+
+    assert index()["embeddings"]["created"] == 1
+    with registry._connect() as db:
+        db.execute("DELETE FROM generated_training_vectors")
+        # Match a completed row written before arrival priority was retired.
+        db.execute("INSERT OR REPLACE INTO index_embedding_priority SELECT scope, hash, 0 FROM index_embeddings")
+    repair = index()
+    assert repair["issues"] == ["embedding_rate_wait"]
+    assert repair["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
+    assert len(sent) == 1
+    mailbox.append("INBOX", mail)
+    arrival = index()
+    assert arrival["indexed"] == 1 and arrival["issues"] == []
+    assert arrival["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert len(sent) == 2 and sent[0] == sent[1]
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_embedding_priority").fetchone() == (0,)

@@ -825,6 +825,11 @@ Use the empty source profile for a direct v0.1.1 import.
 
 Assessment, verification and activation require no network. Activation makes
 verified vectors available for indexing, training, Preview and automatic sorting.
+Repeat the same archive activation to check the approved evidence.
+If the evidence is unchanged, the compatible model and training schedule stay in use.
+If active approvals change or approved bytes fail integrity checks, the prior model becomes incompatible.
+This applies even if activation reports a failure.
+Run training to publish a model for the current selection.
 An approved archive record can supply a vector for another message with the same provider input.
 For example, the body-only profile can match messages with different sender headers.
 
@@ -850,7 +855,7 @@ Repeat the command to resume. Each complete batch commits before the next reques
 If the provider reports a temporary rate limit, wait and run the command again.
 For quota, billing and credential stops, see [Authorize embedding requests](usage.md#authorize-embedding-requests).
 If the outcome is uncertain or the process stops during a request, the inputs stay claimed.
-Later runs skip those inputs. Review provider usage before you allow another request.
+Later recovery and indexing passes skip those inputs. Review provider usage before you allow another request.
 If you accept the possible duplicate charges, run
 `acknowledge-uncertain --binding BINDING` with the same profile and without `--snapshot`.
 This clears the outstanding claims for that mailbox and profile.
@@ -888,6 +893,7 @@ archive evidence inactive and requires separate authorization for provider use.
 Use `deactivate --binding BINDING` to clear the selection without a snapshot.
 Use `revoke --binding BINDING` to also withdraw historical attestations under that profile.
 A selection change requires a new publication before automatic sorting resumes.
+Repeat the same new-message selection to keep the compatible model and training schedule.
 
 ### Roll back the training import
 

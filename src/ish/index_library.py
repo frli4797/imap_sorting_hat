@@ -1,6 +1,6 @@
 """Registry storage for indexed mail, independent of imported snapshot evidence."""
 
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 import hashlib
 import json
 from time import monotonic
@@ -72,7 +72,31 @@ _SCHEMA = (
         FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
         PRIMARY KEY (scope, hash, profile, generation)
     )""",
+    """CREATE INDEX IF NOT EXISTS index_embeddings_by_status
+       ON index_embeddings(scope, profile, generation, completed, attempted, hash)""",
 )
+
+
+def encode_index_content(message):
+    """Serialize decoded fields consistently for the index and its collision key."""
+    return json.dumps(astuple(message)[1:], ensure_ascii=False)
+
+
+def decoded_content_key(payload):
+    """Identify distinct decoded fields when a legacy content key collides."""
+    return "decoded-v1:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def matches_index_content_key(key, message):
+    """Check the stored legacy key or decoded collision key against its content."""
+    if not isinstance(key, str):
+        return False
+    try:
+        if key.startswith("decoded-v1:"):
+            return key == decoded_content_key(encode_index_content(message))
+        return key == message.hash()
+    except UnicodeEncodeError:
+        return False
 
 
 def initialize_library(db):
@@ -312,7 +336,12 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
 
 
 def prioritize_embedding(db, scope, key, priority):
-    """Promote work while retaining any higher priority already recorded."""
+    """Promote work and recheck stored exact-input availability for a new arrival."""
+    if priority == 0:
+        db.execute(
+            "UPDATE index_embeddings SET completed=0 WHERE scope=? AND hash=? AND completed=1",
+            (scope, key),
+        )
     db.execute("""INSERT INTO index_embedding_priority VALUES (?, ?, ?)
                   ON CONFLICT(scope, hash) DO UPDATE SET priority=MIN(priority, excluded.priority)""",
                (scope, key, priority))

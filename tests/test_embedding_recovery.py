@@ -266,6 +266,50 @@ destination_folders: [Filed/0, Filed/1]
     assert len(calls) == 6
 
 
+@pytest.mark.parametrize("uncertain", [False, True], ids=("rejected", "interrupted"))
+def test_archive_request_claims_control_later_indexed_requests(imported_library, uncertain):
+    """Share durable input claims across recovery, restart and indexing."""
+    from unittest.mock import Mock
+
+    from ish.embedding_recovery import EmbeddingRecovery
+    from ish.provider_budget import ProviderRejected
+
+    registry, account, _, snapshot, binding, _ = imported_library
+    recovery = EmbeddingRecovery(registry, "owner", account, snapshot, PROFILE)
+    attempted = []
+
+    def interrupted(profile, texts):
+        attempted.extend(texts)
+        if uncertain:
+            raise KeyboardInterrupt
+        raise ProviderRejected("embedding_rate_wait", {})
+
+    if uncertain:
+        with pytest.raises(KeyboardInterrupt):
+            recovery.reembed(interrupted, limit=1, batch_size=1)
+    else:
+        with pytest.raises(ValueError, match="embedding_rate_wait"):
+            recovery.reembed(interrupted, limit=1, batch_size=1)
+    text, = attempted
+    message = Message(None, "new sender", None, "new subject", text)
+    key = message.hash()
+
+    restarted = type(registry)(registry.path)
+    activate_new_messages(restarted, "owner", account, binding, PROFILE)
+    provider = Mock(return_value=[[0.125] * 1536])
+    request = dict(registry=restarted, owner="owner", account=account, binding=binding, profile=PROFILE,
+                   candidates=[(key, message, 0)])
+    service = EmbeddingService(embed=provider, allow_provider=True, limit=1)
+    if uncertain:
+        assert service.ensure_embeddings(**request) == ({}, {"embedding_request_uncertain"})
+        provider.assert_not_called()
+        assert update_mailbox_embeddings(
+            restarted, "owner", account, binding, PROFILE, "acknowledge-uncertain",
+        ) == {"released": 1}
+    assert service.ensure_embeddings(**request) == ({key: "created"}, set())
+    provider.assert_called_once_with(PROFILES[PROFILE], [text])
+
+
 def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_writer(tmp_path):
     """Allow a new account to start, without blocking a second account's writes."""
     from concurrent.futures import ThreadPoolExecutor
@@ -310,7 +354,7 @@ def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_write
 
     assert stored_generated_vector(registry, "owner", account, binding, PROFILE, message)[0] == 0.25
     activate_new_messages(registry, "owner", account, binding, PROFILE)
-    assert training_profile_selection(registry, "owner", account, binding) == (PROFILE, revision + 1)
+    assert training_profile_selection(registry, "owner", account, binding) == (PROFILE, revision)
 
 
 @pytest.mark.parametrize("interrupt", [True, False])

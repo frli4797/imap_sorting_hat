@@ -137,6 +137,12 @@ It uses spare batch space for corrections and history.
 For long inputs, it counts tokens locally with the packaged tokenizer.
 Indexing and cached sorting continue during a provider wait.
 
+The indexer checks the vector for each arrival, including mail with previously completed content.
+Each pass also rechecks a group of completed inputs. Recovery uses the stored message text.
+A missing vector for older mail can take several passes to appear in the pending count.
+Run a pass without provider authorization to check pending work.
+The embedding queue leaves invalid records pending and processes its valid inputs.
+
 | Result | Operator action |
 | --- | --- |
 | `embedding_rate_wait` | Let the provider wait expire. The registry keeps the wait across restarts. |
