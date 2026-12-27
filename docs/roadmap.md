@@ -6,6 +6,17 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### PR 4. Unify the message library
+
+Reuse existing [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) and separate labels from archive activation.
+Evaluate proposed [corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes) without applying them to current training.
+
+- Record when ISH last saw the source and whether both copies were present together.
+  Use the previous verified UID range to distinguish a new arrival from older mail.
+- Test repeated scans, copies followed by deletion, competing matches, incomplete reads, folder resets and explicit edits.
+  Distinguish an uncertain ISH move from a later external correction of a known ISH move.
+- Verify unchanged training examples, publication, schedule and request counts. Add no background mailbox or provider calls.
+
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
@@ -46,12 +57,11 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after #61–63. The step numbers indicate the proposed PR order.
-PR 4 awaits approval to start.
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 4](#pr-4-unify-the-message-library).
+The step numbers indicate the proposed PR order.
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 4. Unify the message library | Reuse existing observation IDs. Separate labels from archive activation. Evaluate proposed corrections without applying them to current training. |
 | 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
 | 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
 | 6. Train on eligible observations | Enable automatic corrections. Count each eligible observation once. Remove exclusions based solely on shared content and the limit of one example per input. |
@@ -62,11 +72,6 @@ PR 4 awaits approval to start.
 
 **Checks for the transition**
 
-- **PR 4.** Record when ISH last saw the source and whether both copies were present together.
-  Use the previous verified UID range to distinguish a new arrival from older mail.
-  Test repeated scans, copies followed by deletion, competing matches, incomplete reads, folder resets and explicit edits.
-  Distinguish an uncertain ISH move from a later external correction of a known ISH move.
-  Verify unchanged training examples, publication, schedule and request counts. Add no background mailbox or provider calls.
 - **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
 - **PR 6.** Replace the old label rules and their obsolete tests together.
   Verify that a correction affects only the linked observations and survives a restart without duplication.
