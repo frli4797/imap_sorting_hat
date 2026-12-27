@@ -1,6 +1,7 @@
 # Codex Playbook
 
-Use these prompt patterns when you want faster, more reliable Codex sessions on this repo.
+Choose the [agent role](architecture-decisions.md#architecture-review-roles) for the task.
+Use implementation prompts with developers. Ask the Enterprise Architect for a review and recommendations.
 
 ## Good Default Framing
 
@@ -10,10 +11,19 @@ When asking for work, include:
 - whether behavior may change
 - whether tests should be added or updated
 - whether live IMAP/OpenAI calls are allowed
-- whether you want architectural or design feedback included with the implementation
+- any design questions you want the agent to investigate
 - the intended branch or PR type if you want GitHub naming to follow a repo convention
 
 ## Prompt Recipes
+
+### Request an Enterprise Architect review
+
+```text
+Compare the proposed change with the accepted decisions and roadmap.
+Identify unnecessary code, duplicate tests and risks to supported behavior.
+Discuss departures with the maintainer. Recommend a PR sequence to the Architect.
+Leave code and tests unchanged.
+```
 
 ### Explore before editing
 
@@ -82,8 +92,8 @@ feature, fix, refactor, docs, test, or chore change.
 - Use offline fixtures by default. A dry run can still contact IMAP and OpenAI.
 - [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
 - Ask for focused tests first, then the full suite if the change grows.
-- Mention `AGENTS.md` if you want Codex to follow the repo conventions strictly.
-- Ask explicitly for architecture feedback if you want Codex to surface design pressure, not just deliver the patch.
+- The [repository rules](../AGENTS.md) apply even when the prompt omits them.
+- All agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
 - Ask explicitly for a branch and PR type if you want Codex to keep GitHub hygiene tight.
 
 ## Example High-Quality Request

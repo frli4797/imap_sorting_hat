@@ -2,6 +2,9 @@
 
 [Home](../README.md) · [Decision record](architecture-decisions.md) · [HTTP API](api.md) · [Development and testing](development.md)
 
+This overview describes the runtime through [#59](https://github.com/frli4797/imap_sorting_hat/pull/59).
+See the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) for decisions that still need implementation.
+
 ## Runtime boundaries
 
 The [CLI dispatcher](../src/ish/cli.py) selects the runtime. The standalone sorter works
@@ -34,6 +37,10 @@ ish automatic
        ├─ Prediction ── published model, account index and verified vectors
        └─ Shared dispatch ── verified UID MOVE
 ```
+
+The indexer, trainer and automatic sorter run independently.
+Starting the automatic sorter alone does not start indexing or training.
+Preview and automatic sorting read the same published model. The one-pass simulation builds its own temporary model.
 
 The operator examples use `ISH_ACCOUNT_REGISTRY` for the registry path.
 The web interface and account CLI use HTTP. Operator commands access the registry
@@ -78,7 +85,7 @@ destination must be on the allowed list and differ from the source.
 | Account registry | Shared private SQLite database for owners, account IDs, paths, sessions, revisioned settings, encrypted credentials, proposals and move history. |
 | Operator key | Stored separately from the registry. Required to decrypt managed IMAP passwords and imported embedding keys. |
 
-**Keep a separate cache for each mailbox.** Folder mappings omit account identity and
+**Standalone only.** Keep a separate cache for each mailbox. Folder mappings omit account identity and
 UIDVALIDITY. Start with an empty cache if the mailbox identity or UID history is
 uncertain.
 
@@ -103,28 +110,53 @@ The registry holds an offline [training library](../src/ish/training_library.py)
 The [cache import](migration.md#preserve-training-history-from-v011) scopes it
 to the registry, owner, account ID and saved mailbox binding.
 It stores content, folder observations, labels and embeddings separately.
-[Embedding recovery](../src/ish/embedding_recovery.py) stores attestations,
-generated vectors and activation separately from the archive. It checks the
-current mailbox binding on every access. The [profile contract](../src/ish/embedding_compatibility.py)
-distinguishes full-body legacy inputs, full structured inputs and bounded preview inputs.
-It validates eligible vectors before profile activation. See the [operator guide](migration.md#assess-and-activate-recovered-embeddings).
 
-Legacy observations lack UIDVALIDITY. They provide evidence for training labels.
-They cannot authorize a move.
+### From message to embedding
 
-The library keeps original vector bytes, source profiles and available timestamps.
-A profile names the model and input format. The operator must verify the historical provider.
-The library keeps vectors with unknown provenance for later review.
-The standalone daemon keeps its own message cache and model.
-Registry Preview and automatic sorting read the same independently published account model.
+The [IMAP parser](../src/ish/imap.py) stores selected headers and decoded text.
+It prefixes the stored body with the subject. It can concatenate plain text and converted HTML from the same message.
+The registry cannot reconstruct the original MIME alternatives from this text.
+
+| Active registry input format | Text sent for embedding |
+| --- | --- |
+| `body-only-8192` | First 8,192 Unicode characters of the stored body, including any subject prefix. |
+| `structured-message-v1` | First 8,192 characters of sender, recipients, subject and stored body together. The subject can appear twice. |
+
+The [profile](../src/ish/embedding_compatibility.py) fixes the provider, endpoint, model, input format and vector dimension.
+For `text-embedding-3-small`, the current profile requires 1,536 values.
+The indexer checks token limits after formatting. It leaves oversized inputs pending.
+The character limit does not truncate the stored message.
+
+### Vector reuse and conflicts
+
+The library retains original vector bytes, source profiles and available timestamps.
+Legacy observations lack UIDVALIDITY. They provide evidence for training labels and cannot authorize moves.
+The operator verifies historical provider information before [activating archived vectors](migration.md#assess-and-activate-recovered-embeddings).
+
+[Embedding recovery](../src/ish/embedding_recovery.py) keeps approvals and newly generated vectors separate from the import receipt.
+It checks the owner, account, mailbox binding, profile, exact input and vector integrity.
+An approved archive vector can serve another message with the same input.
+Different encodings are acceptable if the numerical values agree.
+
+If verified vectors disagree, ISH reports `vector_conflict` and blocks generation and prediction for that input.
+Training excludes the affected examples. The [replacement policy](architecture-decisions.md#rebuild-embeddings-and-models-from-message-history) is a redesign decision.
 
 ## Independent account training
 
 [Account training](../src/ish/account_training.py) runs offline on request or on an independent schedule.
 It uses current indexed destinations and verified vectors for the selected embedding profile.
 Confirmed corrections replace earlier labels for the same content. Import receipts remain intact.
-Training selects one example per exact embedding input before it splits the data.
-It reports excluded rows and evaluates each destination on held-out examples.
+The [training set builder](../src/ish/training_corpus.py) groups eligible messages by exact embedding input before splitting the data.
+It counts one example when labels agree and reports extra rows as `duplicate_input`.
+It excludes the group as `ambiguous` when eligible labels disagree.
+
+Training requires at least two destinations and two eligible examples per destination.
+The trainer holds out about a quarter of the examples and keeps each folder in both sets.
+It fits a class-balanced random forest with 100 trees and reports precision and recall by folder.
+This evaluation scores all held-out predictions before the automatic sorting thresholds apply.
+
+The training poller defaults to 24 hours after a successful publication.
+An operator can override the interval or train on demand.
 
 The registry stores the latest model, compatibility metadata and evaluation in one transaction.
 The model is scoped to the owner, account and mailbox binding.
@@ -157,7 +189,12 @@ use a supplied password. These checks, previews and approvals share the
 
 [Preview](../src/ish/indexed_preview.py) runs in a
 [separate process with a time limit](../src/ish/preview_runner.py).
-It reads one page of scoped observations and checks live IMAP metadata when it can propose moves.
+Each [page](api.md#preview-limits) contains up to 40 rows across the listed folders.
+Rows represent observations or recorded fetch gaps in the current UID generation.
+Preview skips each gap with reason `index_message_too_large` or `index_message_unreadable`.
+Neither type of gap permits a move.
+
+Preview checks live IMAP metadata before proposing moves.
 The API stores expiring proposals and their model publication.
 
 ## Registry import and account worker
@@ -167,8 +204,8 @@ A schema upgrade preserves ownership and move history. The
 embedding settings and encrypted credentials with managed IMAP settings. It advances the
 account revision. A protected receipt detects changes to the import file on retry.
 
-The [account worker](../src/ish/account_worker.py) runs a bounded sample simulation. It reads one imported account and checks its revision again before
-reporting results. UID mappings, embeddings and the model stay in memory.
+The [account worker](../src/ish/account_worker.py) runs a bounded sample simulation.
+It reads one imported account and checks its revision again before reporting results. UID mappings, embeddings and the model stay in memory.
 
 The API publishes proposals for approval. The worker sends simulation results directly
 to the operator.
@@ -187,6 +224,7 @@ Tagged fetch rejections and empty grouped replies split into smaller batches, do
 This applies to both size metadata and body parts.
 Unreadable UID records stay in the current folder generation and prevent full sweep coverage.
 The index suspends reads for a UID after three failed windows.
+After correcting the mailbox problem, the operator can [resume those reads](usage.md#index-an-imported-account) with `retry-unreadable`.
 The history cursor returns to the newest UID after each complete sweep.
 The index stores the completion time and high water for successful sweeps.
 
@@ -209,9 +247,9 @@ The [index library](../src/ish/index_library.py) keeps observation IDs separate 
 An observation scopes a UID to its folder and UIDVALIDITY. Copies can share one content record.
 A missing UID contributes absence evidence only after a complete reconciliation window.
 Folder removal and UIDVALIDITY resets do not erase examples.
-Use exact move receipts to link the destination observation to stored content.
+The indexer uses exact move receipts to link destination observations to stored content.
 Unknown copies require a complete download before they can reuse a vector.
-Preserve ambiguous copies for review.
+The indexer preserves ambiguous copies for review.
 An operator can confirm a manual move after two recorded absence checks.
 Confirmation checks the exact former and replacement UIDs in a fresh read-only IMAP session.
 The registry rechecks the account revision and both observations before recording the correction.
@@ -227,7 +265,9 @@ Independent training, Preview and automatic prediction use verified vectors for 
 ## Registry automatic sorting
 
 The [scheduler](../src/ish/automatic_sorting.py) reads due times from the registry.
-A process lock prevents two passes for one account.
+By default, an enabled account becomes due 30 seconds after each pass starts.
+New mail can wait longer for indexing, embedding or a compatible model.
+A process lock prevents simultaneous passes for one account.
 A SQLite transaction advances the due time before the worker loads the model or opens IMAP.
 A restart waits until the next due time.
 
@@ -253,6 +293,11 @@ It searches live unread UIDs and checks each source generation.
 It uses only verified vectors for the exact decoded input and active training profile.
 The indexer can fill gaps when an operator permits provider use.
 The sorter skips a message if its full input or vector is unavailable.
+
+The [confidence checks](../src/ish/sorting_decision.py) require a top score strictly above `classification_probability_threshold`.
+The difference between the top two scores must equal or exceed `classification_runner_up_gap_threshold`.
+The defaults are 0.55 and 0.15. A score of 0.55 fails the first check. A gap of 0.15 passes the second.
+The sorter then checks the destination. Dispatch requires separate [move authorization](#move-safeguards).
 
 The private [scan snapshot](../src/ish/automatic_state.py) stores only scan progress.
 The owner, account, mailbox and operating mode scope that progress.

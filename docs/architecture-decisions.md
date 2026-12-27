@@ -2,149 +2,332 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-21.
+First recorded 2026-12-14. Updated 2026-12-27.
 
-The account API supports preview and manual approvals. Registry-backed automatic
-sorting is available for imported accounts. The standalone daemon still supports YAML.
+Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
+The [roadmap](roadmap.md) owns priorities and remaining work.
 
-This record explains why the team chose each design.
-See the [feature roadmap](roadmap.md) for planned work and priorities.
+## Architecture review roles
+
+| Role | Responsibility |
+| --- | --- |
+| Human maintainer | Decide whether to change architectural principles or priorities and whether to grant exceptions. |
+| Enterprise Architect | Review proposals and implementation against these decisions. Discuss gaps and trade-offs with the maintainer. Record agreed principles and send recommendations to the Architect. Leave code and tests unchanged. |
+| Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Review delivery against the decisions. |
+| Developer | Implement the agreed scope. Update tests and guides. Raise conflicts before changing behavior. |
+
+Reviewers should identify the affected decision, show evidence of the gap and recommend the smallest change that resolves it.
+Routine implementation choices within the agreed design remain with the Architect and developers.
+
+## Discuss departures with the human maintainer
+
+All agents must follow the agreed principles and their [priority order](#resolve-design-trade-offs).
+This applies to design proposals, implementation and documentation.
+
+If a change would depart from an agreed decision, pause the affected work.
+
+1. Identify the decision and explain why it conflicts with the proposed change.
+2. Describe the consequences and any alternative that preserves the decision.
+3. Discuss the trade-offs with the human maintainer and wait for explicit agreement before proceeding.
+4. Record the agreed change, its scope and rationale here. Update the roadmap if priorities change.
+
+An agent cannot authorize an exception by editing this record or approving another agent's proposal.
+
+## Simplify code and tests together
+
+Competing implementations can drift apart. A test can pass while production follows a different path.
+
+- Use one implementation for each shared rule. Justify new abstractions with a current need and a measurable benefit.
+- Identify which data determines the result. For example, a completed job cannot prove its cached vector is still available.
+- Remove replaced paths and obsolete tests together. Never keep a production path solely for tests.
+- If compatibility requires a temporary path, document its remaining users and removal condition.
+- Exercise production decisions with small synthetic fixtures. Replace external services with test doubles.
+- Keep large fixtures for capacity checks. Combine duplicate scenarios only when the remaining tests cover every distinct failure.
+- Preserve coverage for account isolation, historical data, move authorization, uncertain outcomes and provider charges.
+
+An independent simulation can serve a different purpose. Keep its tests separate from indexed Preview.
+Discuss any proposal to withdraw supported behavior with the maintainer before removing it.
 
 ## Preserve training history for each account
 
-**Decision for the registry sorter.** Give each account a persistent, private
-training library. IMAP shows where mail is now. The library keeps examples
-that may no longer exist on the server. An IMAP scan cannot recover those examples.
+**Accepted design for registry accounts.** These decisions guide the redesign before production migration.
+The standalone YAML sorter retains its own cache and model.
 
-Each account must support **at least 16,000 eligible messages and their embeddings**
-as training input before the evaluation split. Smaller accounts can start earlier.
-[Independent training](architecture.md#independent-account-training) supports this capacity.
+After setup, ISH should file routine mail without supervision. If evidence or permission is missing, leave the message in place.
+
+### Resolve design trade-offs
+
+Apply these priorities in order. Account isolation and authorization apply throughout.
+
+1. Preserve historical messages and user filing decisions.
+2. Prevent incorrect or unsafe automatic moves.
+3. Keep the architecture understandable and maintainable.
+4. Maximize the share of mail filed correctly without intervention.
+5. Keep recovery and retraining straightforward.
+6. Improve overall classification accuracy.
+7. Minimize embedding generation costs.
+8. Minimize storage consumption.
+
+Require a measured benefit before adding complexity. A small gain in overall accuracy alone is insufficient.
+
+### Agreed direction and open choices
+
+| Area | Agreed direction | Still open |
+| --- | --- | --- |
+| [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
+| [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Rebuild from retained content under one active profile. | Final input format, token limit and dimensions. |
+| [Training](#count-distinct-labelled-messages-during-training) | Count distinct eligible messages. Group identical inputs for evaluation. | Identity checks across imports and minimum evidence for the first model. |
+| [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
+| [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Evaluate errors and coverage separately. Preserve move checks. | Production precision target and thresholds. |
 
 ### Separate message content, mailbox observations and training labels
 
-| Library data | Purpose |
+| Concept | Meaning and lifetime |
 | --- | --- |
-| Message content | Keep the sender, recipients, subject and text so ISH can create new embeddings later. |
-| Embedding | Record the input format, model and provider when known. Reuse a compatible vector when only the label changes. |
-| Mailbox observation | Record the mailbox, folder, UIDVALIDITY and UID when available. Separate copies can share content. |
-| Training label | Record which destination the model should learn for each example, who or what assigned it and when. |
+| Message | Preserve the available decoded text and selected headers even after the message leaves IMAP. |
+| Mailbox observation | Record where ISH saw the message. Scope each UID to its folder and UIDVALIDITY within the mailbox. |
+| Filing history | Preserve observed folders, imported associations, confirmed corrections and ISH moves with their origins. |
+| Training label | Use at most one current eligible destination per message. A confirmed correction supersedes the earlier label and preserves its history. |
+| Embedding | Cache a numerical representation of formatted message text. A folder change alone leaves the embedding valid. |
+| Published model | Store the classifier, compatible input profile and evaluation together. Rebuild them from retained examples when necessary. |
+| Prediction | Suggest a destination for one message. A prediction or an ISH move alone cannot confirm a training label. |
 
-Keep the library private to its owner, account and mailbox identity.
-Changing the mailbox on an account must never expose the previous mailbox's history.
-Rebuilding an index or replacing a model must preserve the library.
+Scope all data and work to the owner, account and mailbox binding.
+A change of mailbox must isolate the previous history, including pending work and model publications.
+A rebuild must preserve messages, filing history, corrections and move claims.
 
-### Preserve evidence during migration and indexing
+### Assign responsibilities to services
 
-The [standalone cache](architecture.md#storage-and-model-compatibility) lacks account identity and UIDVALIDITY.
-The operator must identify the source mailbox. Preserve old folder associations as
-historical evidence. They cannot authorize a live move.
+| Component | Responsibility |
+| --- | --- |
+| Message library | Preserve complete available content, observations, filing history and corrections. |
+| Embedding formatter | Select fields, format them consistently and apply the profile's input limit. Leave the stored content intact. |
+| Embedding cache | Return a verified representation for the exact input and profile. Leave identity and label decisions to the library. |
+| Training service | Select distinct eligible messages, evaluate the classifier and publish a compatible model. |
+| Sorting service | Predict a destination and apply confidence checks. Send authorized moves through the [shared move service](#separate-prediction-from-permission-to-move). |
 
-The [v0.1.1 sorter](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/embedding_store.py)
-embedded only message bodies. Its [SQLite schema](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/db.py)
-recorded neither the model nor the provider. Preserve these vectors separately
-from embeddings that include headers. Verify compatibility before reuse.
-Current settings alone cannot prove which model created an old vector.
-A profiled cache also omits provider identity. A matching model name and
-vector length can come from different endpoints. Require separate provenance
-for reuse.
-
-Use one versioned profile for recovered training and new messages. The profile
-identifies the provider, endpoint, model, input format and dimension. A body-only
-profile uses exactly the first 8,192 characters of the decoded body.
-Structured standalone input includes headers and uses the same character limit.
-Preview and automatic sorting read verified inputs and vectors from the account index.
-Both use the active profile and the latest compatible published account model.
-
-Record approval for each archived vector against its owner, account, mailbox and
-snapshot. Keep approval and generated vectors separate from the import receipt.
-An operator must revoke an origin attestation before assigning a different origin
-to that archived record. An operator can select a profile for new messages before
-there is an archive. That selection leaves archive attestations inactive.
-
-Claim each provider input in a short registry transaction before sending it.
-Release the database writer during the request. Coordinate profile and mailbox
-changes with an account lock. Keep unresolved claims until the operator reviews
-possible charges. An operator can change profiles without re-importing the cache.
-See [embedding recovery](migration.md#assess-and-activate-recovered-embeddings).
-
-The [offline importer](migration.md#preserve-training-history-from-v011) records a
-single snapshot for each owner, account and mailbox binding. It keeps every
-association still present in that snapshot. Several associations can share content.
-A cross-folder association leaves the label unresolved because the cache cannot
-distinguish a copy from a move. An account rebind changes the visible library scope.
-
-Keep content and embeddings even when the old cache has no folder association.
-Exclude uncertain labels from training until resolved. Never infer a deletion
-from a partial scan or a move from identical content alone.
-
-Creating embeddings can send message content to an external provider and incur charges.
-Create missing embeddings when ISH discovers new mail. A local import or label
-change must require no provider calls.
-
-When a user moves a message, record the confirmed change before the next training run.
-Retire its old label. Use the new folder only if it is an eligible destination.
-Distinguish user corrections, observed folders, imported labels and automatic moves.
-A prediction alone cannot confirm a label.
-
-**Retention is open.** Options include 30,000 or more messages per account or
-about one year of mail. A year of mail can contain fewer than 16,000 messages.
-Decide how to protect the minimum before applying an age limit.
+These are responsibilities within ISH. They do not require separate deployments, processes or database tables.
 
 ### Reuse stored messages and embeddings
 
-**Decision for all account workflows**
+Repeated downloads delay sorting. Provider requests can send private text outside ISH and incur charges.
 
-Check the account library before downloading message content or requesting an embedding.
-Repeated downloads increase latency. Repeated embedding requests also send mail outside the system and can incur charges.
+1. Match the current mailbox, folder, UIDVALIDITY and UID to a verified observation.
+2. Reuse verified stored content. If identity is uncertain, verify the message before reuse.
+3. Reuse a verified embedding when the exact formatted input and active profile still match.
+4. If a replacement is necessary, schedule it under the [rebuild policy](#rebuild-embeddings-and-models-from-message-history).
 
-1. Match the owner, account, mailbox, folder, UIDVALIDITY and UID to a verified observation.
-2. Reuse stored headers and message text. Fetch only missing data if needed.
-3. Check for a verified embedding of the exact input under the active profile.
-4. Reuse that embedding across folders, label changes, training runs and predictions within the same account and mailbox.
-5. If the vector is missing, let the authorized indexer generate it from stored content.
+A confirmed move receipt can link the new UID to the original message.
+A UID, Message-ID, matching text or matching vector alone cannot prove that two observations represent one message.
+An incomplete scan cannot establish deletion. Preserve unresolved observations for review.
 
-An approved archive record can supply a vector to another message with the same provider input.
-The lookup checks exact input text and archive evidence under the selected account profile.
-Matching vector values can use different encodings. Conflicting values block predictions and provider requests for that input.
-Keep the messages and their labels distinct.
+### Handle identical messages and vectors
 
-Coordinate concurrent requests so only one worker fetches missing content or submits the same input.
-An uncertain provider result still requires operator review before retry.
+Keep the evidence needed to distinguish deliveries, copies, moves and corrections.
+Within one owner, account and mailbox binding, apply the following rules.
 
-A move can assign a new UID. Use a confirmed MOVE receipt to link the new observation to stored content.
-An old UID or a Message-ID alone cannot prove identity. If identity is uncertain, verify the message before reuse.
-Keep live checks for folder identity, message presence and flags before a move.
+| Evidence | What to keep | Training effect |
+| --- | --- | --- |
+| A repeat scan finds the same folder, UIDVALIDITY and UID. | Update the existing observation. | No additional example. |
+| A verified move links two observations. | Keep both observations and the move history. | Count the message at most once. Apply the label rules below. |
+| Two independently verified deliveries have identical decoded fields. | Keep separate delivery histories. They can share immutable content. | Each eligible delivery can contribute one example. |
+| Observations match in content but their relationship is uncertain. | Preserve both observations. Leave the relationship unresolved. | Do not infer another example or a correction from the match. |
+| Distinct messages produce the same formatted input. | Keep their complete fields and labels. Reuse a verified vector under the same profile. | Preserve each eligible example. |
+| Different inputs produce equal or similar vectors. | Keep each input association. Never infer identity or compatibility from vector values. | Vector equality has no effect on eligibility. |
 
-**Current behavior.** The indexer fills content and vector gaps. Preview and automatic sorting read the index.
-Unknown copies need a complete read to establish their identity.
+Verify every retained content field before sharing stored content. A hash can locate a candidate but cannot establish equality by itself.
+Changing one message's label must leave other deliveries unchanged.
+Keep shared content available while any retained message needs it.
+No storage optimization authorizes deleting a mailbox copy.
+
+### Rebuild embeddings and models from message history
+
+**Accepted design.** Give each message at most one current embedding under one active profile per account.
+This rule limits the active result for each message. It does not require separate copies of the vector bytes.
+Use exact input lookup before generation. Avoid a second index for matching vectors by numerical value.
+Accept duplicate bytes when eliminating them would complicate recovery or couple message lifetimes.
+Routine prediction must never need to compare competing historical vectors or select a winner by similarity.
+
+**Current behavior.** The [current vector checks](architecture.md#vector-reuse-and-conflicts) require numerical agreement across verified vectors.
+A conflict blocks both prediction and generation for that input.
+
+**Replacement policy for the redesign**
+
+| Condition | Required behavior |
+| --- | --- |
+| The current embedding passes verification. | Reuse it for training, Preview and automatic sorting. |
+| The embedding is missing, damaged, incompatible or disputed. | Queue a replacement if the input is recoverable. Keep unresolved legacy evidence outside routine prediction. |
+| The input cannot be reconstructed. | Preserve all remaining evidence. Report the gap and exclude the example from training. |
+| Provider use is disabled or exceeds the budget. | Leave work pending. Continue processing messages that have verified vectors. |
+| A request might already have incurred charges. | Keep its claim until an operator reviews the outcome. |
+| A profile changes. | Prepare compatible vectors and a replacement model before activation. Switch them together. Never mix profiles in a prediction. |
+
+For the persistent registry library, only authorized indexing and recovery work may send text to the provider.
+The [one-pass simulation](architecture.md#registry-import-and-account-worker) has a separate, temporary data set.
+Coordinate requests to prevent duplicate submissions. Release database write locks during external calls.
+Local import, label changes, training and Preview must work without provider calls.
+
+**Recovery test.** On an offline copy, remove the model and all embeddings that can be regenerated.
+Rebuild with a simulated provider using retained content alone. Verify that every original message, label and correction survives.
+A rebuild need not reproduce identical vector bytes or predictions. Evaluate the replacement before enabling moves.
+
+### Choose the embedding input and vector size separately
+
+**Accepted design.** Keep the complete available decoded content independent of the embedding limit.
+Prefer usable plain text within a MIME alternative. Otherwise convert its HTML representation.
+Include the subject once.
+For imported text, preserve a subject already present in the body when the separate field is missing.
+Old decoded text cannot recover separate MIME alternatives.
+
+Apply a token limit to the formatted input. Increasing output dimensions cannot recover omitted text.
+Version the provider, endpoint, model, formatting rules, input limit and output dimensions together.
+Changing any of these requires a compatibility check before reuse.
+
+**Baseline for evaluation.** Use the subject and decoded text. Preserve sender and recipients in the library.
+Test their inclusion separately before making them required embedding inputs.
+Compare up to 8,192 tokens and 512 dimensions with the [current profile](architecture.md#from-message-to-embedding).
+The current 8,192-character limit and the proposed token limit use different units.
+The [offline findings](#evidence-from-the-pre-58-backup) do not select a production profile.
+
+### Count distinct labelled messages during training
+
+**Accepted design.** Each distinct eligible message contributes one example before sampling and evaluation.
+Count an import and its verified indexed copy once. Exclude an unresolved label until the evidence identifies a destination.
+Distinct messages can have different confirmed labels for the same embedding input.
+For a confirmed correction, retire the former label. Use the new folder only if it is an eligible destination.
+The [current trainer](architecture.md#independent-account-training) still collapses identical inputs and excludes groups with competing labels.
+
+Keep identical inputs together when splitting training and evaluation data.
+Use the same held-out messages across candidates. Keep threshold selection separate from final evaluation.
+Otherwise repeated text or threshold tuning can inflate the reported results.
+
+### Separate retention from training selection
+
+**Accepted design.** Each account must support at least 16,000 eligible messages and their embeddings before the evaluation split.
+This is a capacity requirement. Smaller accounts can train earlier. It sets neither a retention limit nor a required sample size.
+
+| Operation | Rule |
+| --- | --- |
+| Retain history | Keep messages and filing decisions when mail leaves IMAP. No automatic purge by age or total count is approved. |
+| Clean up derived data | Remove obsolete vectors or models only when recovery is possible and rollback no longer needs them. |
+| Select training examples | Limit the working set independently of storage. Protect small folders and report exclusions by folder. |
+
+A global limit can erase rare examples. Class weighting cannot restore missing examples.
+Any future purge policy needs evidence about age, recovery and per-folder impact.
+The experiment with 100 protected examples per folder sets no production minimum.
+
+### Sort new mail before background work
+
+**Accepted design for unattended operation.** Check arrivals before history. Let background work progress even during sustained arrivals.
+
+| Work | Scheduling rule |
+| --- | --- |
+| New mail | Fetch missing content promptly. Request an authorized embedding without waiting for a full batch. Predict with the latest compatible model. |
+| First import and catch-up | Download and embed older mail in bounded batches. Check for arrivals between batches. Resume from saved progress after restart. |
+| Replacement embeddings | Rebuild from stored text in the background. Yield to new mail and resume when capacity returns. |
+| Training | Train when enough labelled examples exist. Schedule retraining at least every 24 hours, even without arrivals. |
+
+If a vector or compatible model is unavailable, leave the message in place.
+Reconsider it when ready and recheck eligibility before dispatch.
+Retry known temporary failures with a delay. Never retry an uncertain move or provider request automatically.
+Report persistent failures, overdue training and uncertain operations.
+A worker thread is an implementation option. Measure arrival-to-prediction time separately from the polling interval and time to move.
 
 ### Separate training from sorting
 
-Train the random forest on a schedule and on request, even with no unread mail.
-Make the retained, eligible examples available before the training and evaluation split.
-Keep preview limits independent of training capacity.
+Train independently of Preview and sorting. A page limit must never select training examples.
+Continue using the last compatible model while training or after a failed fit.
+Reject a stale publication before activation.
 
-Independent training publishes the model and its evaluation together in the registry.
-The automatic sorter checks for new mail every 30 seconds by default.
-Each pass loads the latest compatible publication and applies the configured score and gap thresholds.
-The indexer handles missing vectors under separate provider authorization.
-Automatic dispatch checks the publication again before it claims each move.
+Keep model compatibility separate from the full configuration revision.
+Check ownership, mailbox binding, library scope, active profile, runtime, eligible destinations and destination UIDVALIDITY values.
+Changing only polling, confidence thresholds, dry-run settings or source selection preserves a compatible model and its training schedule.
 
-Keep model compatibility independent of the full configuration revision.
-Use current indexed destination names and UIDVALIDITY values with the mailbox, embedding activation, and runtime to check the model.
-Keep the publication and training due time when an operator changes operational controls.
-Resolve sources independently, so changing a source does not require publishing a new model.
-This separation lets operators tune or pause sorting between scheduled fits.
+Use the full revision for in-flight work, settings, probes, Preview and approvals.
+Check the publication, current folders, UIDVALIDITY values and [move authorization](#separate-prediction-from-permission-to-move) before dispatch.
+When live sorting is enabled, move each qualifying message as soon as the checks pass.
 
-Keep the full revision for settings, probes, previews, approvals and in-flight operations.
-Check the revision and the publication before each automatic move claim.
-Check current LIST and generations before using the model or dispatching a move.
+### Evaluate automatic sorting separately from classification
 
-When live sorting is enabled, move each qualifying message as soon as it passes all safety checks.
+| Measure | Calculation |
+| --- | --- |
+| Classification accuracy | Correct top predictions before thresholds divided by all evaluated messages. |
+| Folder recall | Correct top predictions for a folder divided by all evaluated messages labelled for that folder. |
+| Automatic coverage | Predictions passing both confidence checks divided by all evaluated messages. |
+| Automatic precision | Correct predictions passing both checks divided by all predictions passing both checks. Report no estimate if none pass. |
+
+These offline measures estimate decisions. A recorded label can be wrong, and a confident prediction can still fail a live move check.
+Report accepted counts, errors, per-folder results and missing inputs separately.
+Also report the share of all evaluated messages that pass both checks and match the recorded label.
+Agree on a minimum useful coverage alongside the error limit. Reject settings that meet only one requirement.
+If no setting meets both requirements, leave uncertain mail in place and review the model.
+Distinguish automatic coverage from index coverage, which measures how much of a mailbox ISH has scanned.
+A high overall score can hide poor results for small folders.
+The production precision target and thresholds remain open. No experiment authorizes a live move.
+
+### Evidence from the pre-58 backup
+
+**Observations from one account.** These comparisons used offline data from before [#58](https://github.com/frli4797/imap_sorting_hat/pull/58).
+Message length measurements cover distinct stored content. Classification tests use the subset with imported training labels.
+Grouped comparisons kept identical inputs together. The results apply to this sample.
+The threshold tests selected the score and gap on separate data from the final evaluation.
+
+| Question | Finding and implication |
+| --- | --- |
+| Should we compare vector values to save space? | Only 46 of 16,303 archived and generated records repeated an exact input and vector pair. Exact input reuse can avoid work before generation. |
+| How much input was cut? | The character limit affected 13.2% of messages and omitted 18.1% of stored characters. Repeated wording accounted for some of the loss. |
+| Do smaller vectors work? | Shortening and normalizing existing vectors to 512 dimensions gave 86.43% accuracy. Original 1,536-dimensional vectors gave 86.63%. The input stayed unchanged. |
+| Does frequency matter? | Counting every message gave 86.46% accuracy against 86.40% for one example per input and label. Preserve message identity without special weighting. |
+| Do extra fields help? | Separate sender and recipient indicators changed forest accuracy by only 0.03 percentage points. The experiment did not embed new header text. |
+| Does more text help? | A local text classifier scored 89.71% on the first 8,192 characters and 89.84% on full text. For longer messages, accuracy rose from 92.90% to 93.47%. |
+| Can we raise precision? | Targeting 98% yielded 98.12% precision at 25.79% coverage. The defaults gave 95.43% at 66.99% coverage on the same folds. |
+| Do higher targets hold? | Targeting 99% yielded 98.76% precision at 10.35% coverage. Targeting 99.5% yielded 99.38% at 6.86% coverage. A separate test using higher folder UIDs missed all three targets. |
+| Should we purge older messages? | The backup lacks reliable arrival dates. Folder UID order cannot establish a safe age limit. Coverage still rose between 4,000 and about 5,270 training examples. |
+| Should we protect small folders? | With 2,000 training examples, reserving up to 100 per folder raised mean recall across the three smallest folders from 63.5% to 81.0%. Coverage fell from 56.2% to 54.0%. |
+
+The threshold comparison used the original vectors. The frequency and sampling tests used 512 dimensions.
+The sampling test measured recall before confidence checks and coverage at the default thresholds.
+The local text experiment used TF-IDF and a linear SVM. Its automatic precision and coverage remain unverified.
+The registry continues to use a random forest.
+
+### Separate the one-time v0.1.1 import from future upgrades
+
+**Accepted design.** Only one user needs the v0.1.1 import.
+Keep legacy formats and exceptional recovery rules in the import tools.
+The operator can verify the source mailbox and resolve exceptions during this cutover.
+Keep the original cache intact until the operator verifies history and tests rollback.
+Retire legacy recovery code only after checking that no account depends on it.
+
+Future registry upgrades must support unattended operation across multiple owners and accounts.
+Use versioned steps that can resume safely after interruption.
+Preserve ownership, mailbox bindings, settings, permissions, history, corrections and claims.
+An upgrade must never grant new permissions to send content or move mail.
+Verify each account before resuming automation. Keep an account paused if its identity or migration outcome is uncertain.
+Restoring a database cannot undo a mailbox move.
+
+### Preserve evidence during migration and indexing
+
+The [v0.1.1 parser](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/imap.py#L338-L353) prefixed the body with the subject.
+Its [cache](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/db.py) lacked mailbox identity, UIDVALIDITY, model and provider.
+Current settings, matching dimensions and model names cannot establish the historical provider.
+
+Preserve the [import snapshot](migration.md#preserve-training-history-from-v011) and all available associations, including content without a folder.
+Keep approval evidence and generated vectors separate from the receipt.
+A cross-folder association can mean a copy or a move. Keep its label unresolved until verified.
+Historical evidence cannot authorize a live move.
+
+Follow the [current recovery procedure](migration.md#assess-and-activate-recovered-embeddings) until the redesign ships.
+It requires separate approval for archived vectors. Activating only new messages leaves archived evidence inactive.
+Revoke a prior origin approval before assigning another origin. Changing profiles must not require importing the cache again.
 
 ### Change historical labels without moving mail
 
-**Future workflow.** A user files examples in a new GitHub folder.
+**Planned behavior.** Let users correct one retained message or review a group, even after the mail leaves IMAP.
+Show the current label, its source and the proposed replacement.
+Changing a label leaves the message content and embedding intact.
+Show whether each correction is pending, excluded, used for training or held out for evaluation.
+
+**Example.** A user files examples in a new GitHub folder.
 Another 3,400 GitHub messages may exist only in the library.
 Refreshing the IMAP index alone cannot correct their old labels.
 
@@ -184,6 +367,50 @@ must both match the current destinations. A change to sources alone permits reus
 destination change requires a compatible model before sorting resumes.
 [#27](https://github.com/frli4797/imap_sorting_hat/pull/27)
 
+## Adapt IMAP reads and keep move checks strict
+
+Some servers return more bytes than `RFC822.SIZE` reports. A batch can exceed
+the read limit even when each message fits. Repeating that batch can stall
+indexing for the whole folder.
+
+**Decision for registry accounts.** Handle server differences in a shared
+IMAP adapter. Let the indexer manage scan progress. Keep move authorization
+in the move service. One unreadable message must not block other messages.
+
+### Recover from incomplete reads
+
+[#59](https://github.com/frli4797/imap_sorting_hat/pull/59) lets the [indexer](architecture.md#registry-indexing) keep verified progress when a server underestimates message sizes.
+
+Use `EXAMINE` and `BODY.PEEK` to preserve flags. Use the advertised size to
+plan a batch. Check the actual bytes against the limits for each part,
+message and batch. Accept only complete bodies without a partial fetch offset.
+Verify that each response matches a requested UID.
+If `UIDVALIDITY` changes, discard the batch and scan the folder again.
+
+If the batch exceeds the byte limit, commit the verified prefix. Resume at the first deferred UID.
+For a tagged rejection or empty reply, split the group down to individual UIDs as needed.
+Record oversized messages separately from unreadable ones. Continue with other UIDs.
+Track each unresolved read by account, mailbox, folder, `UIDVALIDITY` and UID.
+Keep coverage partial across restarts until the indexer resolves all unreadable messages.
+
+### Keep writes separate from read retries
+
+Keep the [move checks](#separate-prediction-from-permission-to-move) in the shared move service.
+Before `UID MOVE`, verify the account, mailbox, source folder, `UIDVALIDITY`, UID and flags.
+Check that the current settings permit the destination. Refuse the move if any check fails.
+
+Never retry an uncertain move automatically. Keep the claim for `outcome_unknown`
+or `flags_unverified`. Both outcomes require a manual check.
+
+### Limit what the adapter can learn
+
+The [compatibility plan](roadmap.md#improve-imap-compatibility-before-production)
+calls for a server profile for each account and mailbox. Store capabilities
+and observed size differences only. Exclude credentials and message content.
+Refresh capabilities on reconnect. Discard old observations when the mailbox
+binding changes. Use observations to adjust read sizes only.
+Keep all identity, transport and move checks in force.
+
 ## Share account authorization across clients
 
 The web interface and account CLI use one HTTP API. An owner can have several accounts.
@@ -197,6 +424,35 @@ The API binds managed passwords to the account, host and login. Clients can set 
 password but cannot retrieve it. Revision checks protect saves and login tests. A
 settings change invalidates earlier proposals and preserves operation history.
 [#34](https://github.com/frli4797/imap_sorting_hat/pull/34)
+
+## Use the web UI for setup, review and correction
+
+**Decision.** Users should be able to set up an account, check how ISH sorts mail and correct mistakes.
+Routine sorting and scheduled training must continue with the browser closed.
+Prioritize problems that need a decision, such as a failed login or an uncertain move.
+
+**Available today.** An operator registers each account. The [web picker](accounts.md) lets owners switch accounts, test logins and configure folders.
+Owners can schedule sorting for imported accounts.
+Preview shows proposed destinations, confidence when available and reasons for skips. Users can approve selected proposals.
+
+**Planned behavior.** Keep the selected account visible. Scope each action, result and statistic to that account.
+Use the [account API](#separate-frontend-source-and-keep-one-deployment) for authorization and execution.
+
+| User task | What the UI must make clear |
+| --- | --- |
+| Set up and manage accounts | Guide users from connection and folder selection through indexing, first training and Preview. Explain what remains before automatic moves can start. Keep provider authorization separate from permission to move mail. |
+| Introduce or retire a destination | A training label identifies a destination folder. Show how many examples a change affects and whether retraining is required. Retiring a destination blocks new moves to it and preserves its history. |
+| Review and correct sorting | Show the prediction, confidence, decision reason and actual move outcome separately. Let users correct the training label or request a new move to an eligible folder. |
+| Maintain the model | Offer retraining and embedding regeneration as separate actions. Training uses stored vectors. Before regeneration, show the affected messages, external data transfer and possible charges. |
+| Review results | Show the time period and counts behind each metric. Separate [model evaluation](#evaluate-automatic-sorting-separately-from-classification) from observed moves, skips and user corrections. A successful move alone cannot establish accuracy. |
+
+Changing the destination list never creates or deletes an IMAP folder.
+Exclude retired labels from future training until the user selects an eligible replacement or restores the destination.
+Never silently relabel old messages. Use the [historical review workflow](#change-historical-labels-without-moving-mail).
+Any requested mailbox correction requires [separate approval and fresh checks](#separate-prediction-from-permission-to-move).
+
+Manual indexing, retraining and regeneration use the same [priorities](#sort-new-mail-before-background-work) as scheduled work.
+Let users leave the page and return to check progress, failures and the last successful publication.
 
 ## Separate frontend source and keep one deployment
 
@@ -227,29 +483,34 @@ See [offline validation](development.md#check-the-picker-assets).
 
 ## Share account data between Preview and automatic sorting
 
-Preview and automatic sorting share the mailbox index and the published account model.
-Both paths use verified vectors for the active profile and exact input.
+Since [#58](https://github.com/frli4797/imap_sorting_hat/pull/58), Preview and automatic sorting share the mailbox index and published account model.
+The earlier Preview trained on a small sample and could give a different answer for the same message.
+
+Both paths use the same prediction service, latest compatible publication, thresholds and destination checks.
+They require a verified vector for the exact input and active profile within the same owner, account and mailbox.
 For the same eligible message and account state, both return the same destination, confidence and decision reason.
+Preview never trains a temporary model or requests embeddings. The authorized indexer fills missing vectors.
 
-Preview pages through indexed messages and recorded fetch gaps for the current UID generation.
-It distinguishes oversized messages from unreadable messages.
-Both types of gap appear as skipped rows with no move proposal.
-It shows the publication, skipped items and reasons.
-It reports coverage from the index and checks live metadata before it proposes moves.
-A scan is complete when arrivals and history cover the verified high water for the same UID generation.
-A fast-tail observation or an advancing UIDNEXT can leave gaps even when the most recent message is visible.
-Leave missing vectors to the authorized indexer.
+The automatic sorter checks eligible unread mail. Preview pages through indexed messages and recorded fetch gaps for the current UID generation.
+It identifies the publication and explains each skip. Oversized and unreadable messages have separate reasons. Neither receives a proposal.
 
-Training management and historical label review remain separate work.
-Those views will show eligible and excluded examples and distinguish current mail from retained examples.
-They will identify fitting and evaluation inputs and show corrections awaiting training.
+Seeing the newest UID alone cannot establish full coverage.
+Arrivals and history must cover the verified high water for the same UID generation.
+An advancing `UIDNEXT` or an unresolved read can leave coverage partial.
+
+**Planned views.** Show eligible and excluded examples by folder. Distinguish current mail from retained examples.
+Identify fitting and evaluation inputs and show corrections awaiting training.
+Let users [correct training labels](#change-historical-labels-without-moving-mail) separately from moving messages.
 
 ## Separate prediction from permission to move
 
 Preview uses read-only IMAP for metadata and stores expiring proposals.
-Approval covers only the selected proposals.
-The worker checks ownership, settings, dry-run restrictions and the current publication.
-It also checks mailbox generations, presence and flags before it sends a move.
+[#30](https://github.com/frli4797/imap_sorting_hat/pull/30) · [#36](https://github.com/frli4797/imap_sorting_hat/pull/36)
+
+Manual approval covers only the selected proposals. Automatic dispatch requires the [account and daemon permissions](#make-the-configuration-cutover-explicit).
+Both paths recheck ownership, settings, dry-run restrictions and the current publication.
+The worker verifies folder generations, message presence and flags before sending a move.
+If the automatic sorter has already moved the message, show the changed state and prevent a second move.
 
 A move can succeed even if the reply never arrives. The worker records a durable claim
 before native UID MOVE to prevent a second attempt. A matching COPYUID identifies the
@@ -276,7 +537,7 @@ New imports start with scheduled passes off. The schema 6 to 7 upgrade retains
 schedules, saved intervals and valid exclusive live permissions. It revokes
 conflicting permissions.
 
-Live moves require a per-account opt-in and a daemon startup flag. Stop other mail
+Automatic live moves require a per-account opt-in and the daemon flag `--allow-live-moves`. Stop other mail
 movers before the cutover.
 
 The scheduler isolates schedules and data by account. It reuses the verified dispatch
