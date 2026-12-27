@@ -579,12 +579,6 @@ def training_profile_selection(registry, owner, account, binding):
         return (scope.profile, scope.generation) if scope and scope.profile else None
 
 
-def active_training_profile(registry, owner, account, binding):
-    """Return the explicitly selected profile ID for the current mailbox."""
-    selection = training_profile_selection(registry, owner, account, binding)
-    return selection[0] if selection else None
-
-
 class EmbeddingService:
     """Resolve indexed content with an offline default and a bounded optional provider."""
 
@@ -598,35 +592,22 @@ class EmbeddingService:
         self._budget_lock = Lock()
 
     @staticmethod
-    def _resolve(db, owner, account, binding, msg_hash, message, profile):
+    def _resolve(db, owner, account, binding, message, profile):
         """Check mailbox, selected profile and claimed content before any callback."""
         if _identity(db, owner, account) != binding:
             return None, None
         scope = _scope(db, owner, account, binding)
         if not scope or scope.profile != profile or profile not in PROFILES:
             return None, None
-        if message.hash() != msg_hash:
-            raise TrainingConflict("The supplied content does not match the message key.")
         archive = _library(db, owner, account, binding)
         if archive:
             stored = db.execute(
                 """SELECT from_addr, to_addr, subject, body FROM training_content
-                   WHERE library_id=? AND msg_hash=?""", (archive[0], msg_hash),
+                   WHERE library_id=? AND msg_hash=?""", (archive[0], message.hash()),
             ).fetchone()
             if stored and stored != (message.from_addr, message.to_addr, message.subject, message.body):
                 raise TrainingConflict("The content key conflicts with the retained message.")
         return scope, archive[0] if scope.archive_enabled and archive else None
-
-    def vector_for(self, *, registry, owner, account, binding, msg_hash, message, profile):
-        """Read a compatible active vector for retained or newly indexed content."""
-        with registry._connect(read_only=True) as db:
-            db.execute("BEGIN")
-            scope, library = self._resolve(db, owner, account, binding, msg_hash, message, profile)
-            if scope:
-                raw = _candidate(db, scope.id, library, PROFILES[profile], msg_hash, message)
-                if raw is not None:
-                    return np.frombuffer(raw, dtype="<f8")
-        return None
 
     def ensure_embeddings(self, *, registry, owner, account, binding, profile, candidates,
                           generation=None):
@@ -639,7 +620,7 @@ class EmbeddingService:
             db.execute("BEGIN")
             for key, message, priority in candidates:
                 try:
-                    scope, library = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                    scope, library = self._resolve(db, owner, account, binding, message, profile.id)
                     if scope is None or (generation is not None and scope.generation != generation):
                         return {}, set()
                     if _candidate(db, scope.id, library, profile, message.hash(), message) is not None:
@@ -678,7 +659,7 @@ class EmbeddingService:
             db.execute("BEGIN IMMEDIATE")
             # The account write lock covers profile activation, configuration and claim acknowledgement.
             first = next(iter(misses.values()))[0][1]
-            if self._resolve(db, owner, account, binding, first.hash(), first, profile.id) != (scope, library):
+            if self._resolve(db, owner, account, binding, first, profile.id) != (scope, library):
                 return {}, None
             with self._budget_lock:
                 if not self._remaining:
@@ -687,7 +668,7 @@ class EmbeddingService:
                 available = {}
                 for digest, group in misses.items():
                     for key, message, priority, text in group:
-                        current = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                        current = self._resolve(db, owner, account, binding, message, profile.id)
                         if current != (scope, library):
                             return {}, None
                         if _candidate(db, scope.id, library, profile, message.hash(), message) is not None:
@@ -754,7 +735,7 @@ class EmbeddingService:
                 return reused, issue
             for digest, group in pending.items():
                 for _, message, _, text in group:
-                    current = self._resolve(db, owner, account, binding, message.hash(), message, profile.id)
+                    current = self._resolve(db, owner, account, binding, message, profile.id)
                     if current != (scope, library) or _input(message, profile) != (text, digest):
                         return {}, "embedding_request_uncertain"
             _finish(db, scope.id, profile, pending, token, matrix, "index")

@@ -10,11 +10,12 @@ import sqlite3
 import pytest
 from cryptography.fernet import Fernet
 
+from indexed_vectors import stored_generated_vector
 from ish.account_cli import main
 from ish.account_registry import AccountRegistry
 from ish.embedding_compatibility import PROFILES, PREVIEW_INPUT, STRUCTURED_INPUT, embedding_text
 from ish.embedding_recovery import (
-    EmbeddingService, active_training_profile, activate_new_messages, training_profile_selection,
+    EmbeddingService, activate_new_messages, training_profile_selection,
     update_mailbox_embeddings,
 )
 from ish.message import Message
@@ -104,11 +105,6 @@ def test_recovery_of_already_imported_snapshot(imported_library, tmp_path, capsy
     mailbox_args = [*args[:7], "--profile", PROFILE]
     assert main(mailbox_args + ["deactivate", "--binding", binding]) == 0
     assert main(mailbox_args + ["activate-new", "--binding", binding]) == 0
-    first = active[records[0][1]].message
-    assert EmbeddingService().vector_for(
-        registry=registry, owner="owner", account=account, binding=binding,
-        msg_hash=first.hash(), message=first, profile=PROFILE,
-    ) is None
     assert not any(item.vector is not None for item in retained_examples(registry, "owner", account, PROFILE))
     assert main(args + ["activate"]) == 0
 
@@ -239,32 +235,30 @@ destination_folders: [Filed/0, Filed/1]
         assert "Could not access" not in capsys.readouterr().err
     assert main(args + ["activate"]) == 0
     binding = receipt["binding"]
-    assert active_training_profile(registry, "owner", account, binding) == PROFILE
+    assert training_profile_selection(registry, "owner", account, binding)[0] == PROFILE
     message = Message(None, "sender", None, "new subject", "new body")
-    inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
-                  message=message, msg_hash=message.hash(), profile=PROFILE)
 
     def embed(profile, texts):
         assert profile.id == PROFILE
         calls.extend(texts)
         return [[0.5] * 1536]
 
-    request = dict(inputs)
-    key = request.pop("msg_hash")
-    request["candidates"] = [(key, request.pop("message"), 0)]
+    key = message.hash()
+    request = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
+                   candidates=[(key, message, 0)])
     assert EmbeddingService().ensure_embeddings(**request) == ({}, set())
     service = EmbeddingService(embed=embed, allow_provider=True, limit=1)
     assert service.ensure_embeddings(**request) == ({key: "created"}, set())
     assert calls[-1] == "new body"
     assert EmbeddingService().ensure_embeddings(**request) == ({key: "reused"}, set())
-    assert EmbeddingService().vector_for(**inputs)[0] == 0.5
+    assert stored_generated_vector(registry, "owner", account, binding, PROFILE, message)[0] == 0.5
     assert len(calls) == 6
 
     with registry._connect() as db:
         db.execute("UPDATE account_imap_configuration SET settings=? WHERE account_id=?",
                    (json.dumps(dict(host="imap.example.test", username="different@example.test")), account))
     assert EmbeddingService(embed=embed, allow_provider=True, limit=1).ensure_embeddings(**request) == ({}, set())
-    assert active_training_profile(registry, "owner", account, binding) is None
+    assert training_profile_selection(registry, "owner", account, binding) is None
     assert main(run) == 1
     assert len(calls) == 6
 
@@ -280,13 +274,11 @@ def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_write
     account = register(registry, tmp_path, "owner", "account")
     other = register(registry, tmp_path, "other", "other")
     binding = mailbox_binding(dict(host="imap.example.test", username="mail@example.test"))
-    assert active_training_profile(registry, "owner", account, binding) is None
+    assert training_profile_selection(registry, "owner", account, binding) is None
     activate_new_messages(registry, "owner", account, binding, PROFILE)
     selected, revision = training_profile_selection(registry, "owner", account, binding)
     assert selected == PROFILE
     message = Message(None, "sender", None, "subject", "new body")
-    inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
-                  message=message, msg_hash=message.hash(), profile=PROFILE)
     request = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
                    generation=revision, candidates=[(message.hash(), message, 0)])
     entered, finish = Event(), Event()
@@ -313,7 +305,7 @@ def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_write
             finish.set()
         assert future.result() == ({message.hash(): "created"}, set())
 
-    assert EmbeddingService().vector_for(**inputs)[0] == 0.25
+    assert stored_generated_vector(registry, "owner", account, binding, PROFILE, message)[0] == 0.25
     activate_new_messages(registry, "owner", account, binding, PROFILE)
     assert training_profile_selection(registry, "owner", account, binding) == (PROFILE, revision + 1)
 
@@ -328,8 +320,6 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
     binding = json.loads(capsys.readouterr().out)["binding"]
     assert main(args + ["--profile", PROFILE, "activate-new", "--binding", binding]) == 0
     message = Message(None, "sender", None, "subject", "new body")
-    inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
-                  message=message, msg_hash=message.hash(), profile=PROFILE)
 
     key = message.hash()
     request = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
@@ -349,7 +339,7 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
             service.ensure_embeddings(**request)
     else:
         assert service.ensure_embeddings(**request) == ({}, {"embedding_request_uncertain"})
-        assert active_training_profile(registry, "owner", account, binding) is None
+        assert training_profile_selection(registry, "owner", account, binding) is None
         with registry._connect() as db:
             db.execute("UPDATE legacy_imap_bindings SET username=? WHERE account_id=?",
                        ("mail@example.test", account))
@@ -358,10 +348,10 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
         return [[0.5] * profile.dimension]
 
     restarted = EmbeddingService(embed=embed, allow_provider=True, limit=1)
-    assert restarted.vector_for(**inputs) is None
+    assert stored_generated_vector(registry, "owner", account, binding, PROFILE, message) is None
     assert restarted.ensure_embeddings(**request) == ({}, {"embedding_request_uncertain"})
     assert update_mailbox_embeddings(
         registry, "owner", account, binding, PROFILE, "acknowledge-uncertain",
     ) == {"released": 1}
     assert restarted.ensure_embeddings(**request) == ({key: "created"}, set())
-    assert restarted.vector_for(**inputs)[0] == 0.5
+    assert stored_generated_vector(registry, "owner", account, binding, PROFILE, message)[0] == 0.5

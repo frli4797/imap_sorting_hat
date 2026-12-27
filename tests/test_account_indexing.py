@@ -114,21 +114,12 @@ def run_pass(registry, account, mailbox, *, owner="owner", **kwargs):
     return index_account(registry, owner, account, connection=index_connection(mailbox), **kwargs)
 
 
-@pytest.mark.parametrize(
-    ("scenario", "messages", "expected"),
-    [
-        ("single", [(1, "A")], (1, 0, 1, 1)),
-        ("multiple", [(1, "A"), (2, "B")], (2, 0, 1, 2)),
-        ("duplicate", [(1, "A"), (2, "A")], (1, 1, 1, 1)),
-        ("mixed", [(2, "A"), (3, "B")], (1, 1, 1, 1)),
-    ],
-)
-def test_index_worker_cold_and_warm_counts(tmp_path, monkeypatch, capsys, scenario, messages, expected):
-    """Count IMAP downloads, provider requests and input reuse through the CLI worker."""
+@pytest.fixture
+def index_worker(tmp_path, monkeypatch, capsys):
+    """Run the CLI worker with a fresh registry connection and synthetic services."""
     from functools import partial
     from io import StringIO
     import json
-    import logging
     from unittest.mock import Mock
 
     from ish import embedding_recovery, index_cli
@@ -138,65 +129,73 @@ def test_index_worker_cold_and_warm_counts(tmp_path, monkeypatch, capsys, scenar
     capsys.readouterr()
     mailbox = IndexMailbox({"INBOX": {}})
     monkeypatch.setattr(index_cli, "index_account", partial(index_account, connection=index_connection(mailbox)))
+    monkeypatch.setattr(index_cli, "logging", Mock())
     send = Mock(side_effect=lambda _, profile, texts: [[0.125] * profile.dimension for _ in texts])
     monkeypatch.setattr(embedding_recovery, "_send_embeddings", send)
-    key = tmp_path / "provider-key"
-    key.write_text("synthetic-provider-only")
-    key.chmod(0o600)
     download = Mock(wraps=mailbox.fetch)
     monkeypatch.setattr(mailbox, "fetch", download)
 
-    def run(*, paid):
-        """Start the worker with a fresh registry and provider service."""
-        stdin = [str(registry.path), "owner", account, str(key) if paid else None, 2 if paid else 0]
-        monkeypatch.setattr(index_cli.sys, "stdin", StringIO(json.dumps(stdin)))
-        previous = logging.root.manager.disable
-        try:
-            index_cli._worker()
-        finally:
-            logging.disable(previous)
-        return json.loads(capsys.readouterr().out)["result"]
-
-    def append(number, body):
-        """Create distinct content records even when their embedding inputs match."""
-        mailbox.append("INBOX", FakeMailboxMessage("Example", f"sender{number}@example.test", "", body))
-
+    key = tmp_path / "provider-key"
+    key.write_text("synthetic-provider-only")
+    key.chmod(0o600)
     binding = embedding_recovery.current_training_binding(registry, "owner", account)
     profile = "openai/body-only-8192/text-embedding-ada-002/v1"
     embedding_recovery.activate_new_messages(registry, "owner", account, binding, profile)
-    if scenario == "mixed":
-        append(1, "A")
-        assert run(paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+
+    def append(*bodies):
+        """Use a new sender per delivery so matching inputs have distinct content keys."""
+        for body in bodies:
+            uid = mailbox.next_uids["INBOX"]
+            mailbox.append("INBOX", FakeMailboxMessage("Example", f"sender{uid}@example.test", "", body))
+
+    def run(*, paid=True, downloads=0, sent=()):
+        """Check body reads and exact inputs in this pass's provider request."""
+        download.reset_mock()
         send.reset_mock()
-        download.reset_mock()
+        stdin = [str(registry.path), "owner", account, str(key) if paid else None, 2 if paid else 0]
+        monkeypatch.setattr(index_cli.sys, "stdin", StringIO(json.dumps(stdin)))
+        index_cli._worker()
+        result = json.loads(capsys.readouterr().out)["result"]
+        assert result["status"] == "complete"
+        assert result["indexed"] == downloads
+        body_reads = [call.args[0] for call in download.call_args_list if call.args[1] != ["RFC822.SIZE"]]
+        assert [len(uids) for uids in body_reads] == ([downloads] if downloads else [])
+        assert send.call_count == bool(sent)
+        if sent:
+            texts = send.call_args.args[2]
+            assert sorted(text.strip() for text in texts) == [f"Subject: Example. {body}" for body in sent]
+        return result["embeddings"]
 
-    for number, body in messages:
-        append(number, body)
-    created, reused, requests, inputs = expected
-    cold = run(paid=scenario != "single")
-    assert cold["status"] == "complete" and cold["indexed"] == len(messages)
-    bodies = [call.args[0] for call in download.call_args_list if call.args[1] != ["RFC822.SIZE"]]
-    assert len(bodies) == 1 and sum(map(len, bodies)) == len(messages)
-    if scenario == "single":
-        assert cold["embeddings"] == {"pending": 1, "created": 0, "reused": 0}
-        send.assert_not_called()
-        download.reset_mock()
-        cold = run(paid=True)
-        download.assert_not_called()
-    assert cold["embeddings"] == {"pending": 0, "created": created, "reused": reused}
-    assert send.call_count == requests
-    assert sum(len(call.args[2]) for call in send.call_args_list) == inputs
-    sent = {text for call in send.call_args_list for text in call.args[2]}
-    sent_bodies = {text.removeprefix("Subject: Example. ").strip() for text in sent}
-    assert sent_bodies == ({"B"} if scenario == "mixed" else {body for _, body in messages})
+    return append, run
 
-    download.reset_mock()
-    send.reset_mock()
-    warm = run(paid=True)
-    assert warm["status"] == "complete" and warm["indexed"] == 0
-    assert warm["embeddings"] == {"created": 0, "reused": 0, "pending": 0}
-    download.assert_not_called()
-    send.assert_not_called()
+
+@pytest.mark.parametrize(
+    ("cached", "bodies", "sent", "reused"),
+    [
+        ((), ("A", "B"), ("A", "B"), 0),
+        ((), ("A", "A"), ("A",), 1),
+        (("A",), ("A", "B"), ("B",), 1),
+    ],
+    ids=("multiple", "duplicate", "mixed"),
+)
+def test_index_worker_cold_and_warm_counts(index_worker, cached, bodies, sent, reused):
+    """Compare new bodies, distinct input requests, cache reuse and warm work."""
+    append, run = index_worker
+    if cached:
+        append(*cached)
+        assert run(downloads=1, sent=cached) == {"created": 1, "reused": 0, "pending": 0}
+    append(*bodies)
+    assert run(downloads=len(bodies), sent=sent) == {"created": len(sent), "reused": reused, "pending": 0}
+    assert run() == {"created": 0, "reused": 0, "pending": 0}
+
+
+def test_index_worker_single_input_waits_for_provider_opt_in(index_worker):
+    """Index offline, fill one pending input from stored text, then replay without work."""
+    append, run = index_worker
+    append("A")
+    assert run(paid=False, downloads=1) == {"created": 0, "reused": 0, "pending": 1}
+    assert run(sent=("A",)) == {"created": 1, "reused": 0, "pending": 0}
+    assert run() == {"created": 0, "reused": 0, "pending": 0}
 
 
 def test_full_unchanged_mailbox_and_flags_beyond_preview(tmp_path, monkeypatch):
@@ -572,7 +571,7 @@ def test_index_cli_requires_provider_opt_in_and_explicit_limit(tmp_path, monkeyp
     key = tmp_path / "provider-key"
     provider = ["--embedding-key-file", str(key)]
     for options in (
-        provider, ["--embedding-limit", "1"], ["--allow-provider"], ["--allow-provider", *provider],
+        [*provider, "--embedding-limit", "1"], ["--allow-provider", *provider],
         ["--allow-provider", "--embedding-limit", "1"],
         ["--allow-provider", *provider, "--embedding-limit", "0"],
         ["--allow-provider", *provider, "--embedding-limit", str(maximum + 1)],
@@ -609,6 +608,7 @@ def test_reactivation_never_uses_stale_completed_queue_entries(tmp_path, monkeyp
 @pytest.mark.parametrize("with_archive", [False, True])
 def test_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, capsys, with_archive):
     """Cover new generation, retrieval, offline corrections and binding isolation."""
+    from indexed_vectors import stored_generated_vector
     from ish import embedding_recovery as recovery
     from ish.account_configuration import AccountConfigurationService
     from ish.account_mailbox import mailbox_binding
@@ -644,7 +644,6 @@ def test_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, c
     key_path.write_text("synthetic-provider-only")
     key_path.chmod(0o600)
     monkeypatch.setattr(recovery, "_send_embeddings", lambda secret, profile, texts: embed(profile, texts))
-    service = recovery.EmbeddingService()
     select, offline = recovery_adapter()
     _, authorized = recovery_adapter(key_file=key_path, limit=1)
     assert run_pass(registry, account, mailbox, select_profile=select,
@@ -668,16 +667,16 @@ def test_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, c
         from ish.training_library import retained_examples
 
         archived, = retained_examples(registry, "owner", account)
-        assert service.vector_for(registry=registry, owner="owner", account=account, binding=binding,
-                                  msg_hash=archived.message.hash(), message=archived.message, profile=profile) is None
+        assert offline(registry=registry, owner="owner", account=account, binding=binding, profile=profile,
+                       candidates=[(archived.message.hash(), archived.message, 0)]) == ({}, set())
 
     registry = AccountRegistry(registry.path)
     result = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=authorized)
     assert result["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
     original, = indexed_examples(registry, "owner", account)
     request = dict(registry=registry, owner="owner", account=account, binding=binding,
-                   msg_hash=original.message.hash(), message=original.message, profile=profile)
-    assert service.vector_for(**request).tolist() == [0.125] * 1536
+                   candidates=[(original.message.hash(), original.message, 0)], profile=profile)
+    assert stored_generated_vector(registry, "owner", account, binding, profile, original.message).tolist() == [0.125] * 1536
 
     mailbox.append(new_folder, mailbox.folders[old_folder].pop(1))
     for _ in range(2):
@@ -689,21 +688,21 @@ def test_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, c
     assert {item.label for item in indexed_examples(registry, "owner", account)} == {None, new_folder}
 
     recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "deactivate")
-    assert service.vector_for(**request) is None
+    assert offline(**request) == ({}, set())
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=offline)["embeddings"]["pending"] == 1
     recovery.activate_new_messages(registry, "owner", account, binding, profile)
     rechecked = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=offline)
     assert rechecked["embeddings"]["reused"] == 1
     recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "revoke")
-    assert service.vector_for(**request) is None
+    assert offline(**request) == ({}, set())
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=offline)["embeddings"]["pending"] == 1
     recovery.activate_new_messages(registry, "owner", account, binding, profile)
 
     old = configuration.resolve("owner", account)
     configuration.update("owner", account, old.revision, dict(username="rebound", password="synthetic"))
-    assert service.vector_for(**request) is None
+    assert offline(**request) == ({}, set())
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=authorized)["embeddings"]["pending"] == 1
     assert len(provider_calls) == 1
