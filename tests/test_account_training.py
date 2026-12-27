@@ -406,3 +406,79 @@ def test_identical_activation_preserves_publication_and_training_schedule(tmp_pa
     with registry._connect(read_only=True) as db:
         after = db.execute("SELECT * FROM training_embedding_audit ORDER BY id").fetchall()
     assert after[:-1] == before
+
+
+@pytest.mark.parametrize("legacy_audit", [False, True], ids=("fingerprinted", "pre_upgrade"))
+def test_archive_evidence_change_invalidates_publication_without_using_corpus_counts(
+    tmp_path, monkeypatch, capsys, legacy_audit,
+):
+    """An ordinary label change can change coverage while leaving archive approval intact."""
+    from ish.account_training import AccountTraining
+    from ish.embedding_recovery import current_training_binding, training_profile_selection
+
+    registry, account, recovery = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    binding = current_training_binding(registry, "owner", account)
+    trainer = AccountTraining(registry, "owner", account, clock=lambda: 100)
+    report = trainer.run(force=True)
+    assert report["status"] == "published"
+    selection = training_profile_selection(registry, "owner", account, binding)
+    with registry._connect() as db:
+        evidence_key, label_key = [row[0] for row in db.execute(
+            "SELECT msg_hash FROM training_labels WHERE state='imported' ORDER BY msg_hash LIMIT 2",
+        )]
+        db.execute("UPDATE training_labels SET state='ambiguous' WHERE msg_hash=?", (label_key,))
+        if legacy_audit:
+            db.execute("UPDATE training_embedding_audit SET details=json_remove(details, '$.evidence') WHERE action='activate'")
+    restarted = type(registry)(registry.path)
+    trainer = AccountTraining(restarted, "owner", account, clock=lambda: 101)
+    repeat = EmbeddingRecovery(restarted, "owner", account, recovery.snapshot, PROFILE)
+    before = repeat.activate()["active"]
+    assert training_profile_selection(restarted, "owner", account, binding) == selection
+    assert trainer.report() == report
+    assert trainer.run() == {"status": "not_due", "next_at": 86_500}
+
+    with restarted._connect() as db:
+        db.execute("DELETE FROM archive_embedding_attestations WHERE msg_hash=?", (evidence_key,))
+    assert repeat.activate()["active"] == before - 1
+    assert training_profile_selection(restarted, "owner", account, binding) == (PROFILE, selection[1] + 1)
+    assert trainer.report()["status"] == "no_compatible_model"
+
+
+def test_failed_archive_activation_invalidates_only_the_active_changed_evidence(tmp_path, monkeypatch, capsys):
+    """Persist invalidation after loss of the last approval even when activation fails."""
+    from ish.account_training import AccountTraining
+    from ish.embedding_recovery import activate_new_messages, current_training_binding, training_profile_selection
+    from ish.training_library import TrainingConflict
+
+    registry, account, recovery = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    binding = current_training_binding(registry, "owner", account)
+    trainer = AccountTraining(registry, "owner", account, clock=lambda: 100)
+    report = trainer.run(force=True)
+    assert report["status"] == "published"
+    selection = training_profile_selection(registry, "owner", account, binding)
+    unrelated = EmbeddingRecovery(registry, "owner", account, recovery.snapshot,
+                                  PROFILE.replace("text-embedding-ada-002", "text-embedding-3-small"))
+    with pytest.raises(TrainingConflict, match="no verified, eligible vectors"):
+        unrelated.activate()
+    assert training_profile_selection(registry, "owner", account, binding) == selection
+    assert trainer.report() == report
+
+    with registry._connect() as db:
+        removed = db.execute("DELETE FROM archive_embedding_attestations").rowcount
+    assert removed == 19
+    with pytest.raises(TrainingConflict, match="no verified, eligible vectors"):
+        recovery.activate()
+
+    restarted = type(registry)(registry.path)
+    assert training_profile_selection(restarted, "owner", account, binding) == (PROFILE, selection[1] + 1)
+    trainer = AccountTraining(restarted, "owner", account, clock=lambda: 101)
+    assert trainer.report()["status"] == "no_compatible_model"
+    assert trainer.run()["published_at"] == 101
+
+    activate_new_messages(restarted, "owner", account, binding, PROFILE)
+    good_new_only = trainer.run(force=True)
+    generation = training_profile_selection(restarted, "owner", account, binding)
+    with pytest.raises(TrainingConflict, match="no verified, eligible vectors"):
+        EmbeddingRecovery(restarted, "owner", account, recovery.snapshot, PROFILE).activate()
+    assert training_profile_selection(restarted, "owner", account, binding) == generation
+    assert trainer.report() == good_new_only

@@ -83,3 +83,47 @@ def record_archive_evidence(db, library, profile, expected_scope, evidence):
             (library, profile.id, key, source, record["sha256"], input_digest, reference),
         )
     return reference, records
+
+
+def archive_evidence_fingerprint(db, library, profile):
+    """Fingerprint approved provenance independently of labels and generated vectors."""
+    rows = db.execute(
+        """SELECT msg_hash, source_profile, digest, input_digest, reference
+           FROM archive_embedding_attestations WHERE library_id=? AND profile=?
+           ORDER BY msg_hash, source_profile""", (library, profile.id),
+    )
+    fingerprint = hashlib.sha256()
+    for row in rows:
+        fingerprint.update(json.dumps(row).encode("utf-8"))
+    return fingerprint.hexdigest()
+
+
+def legacy_archive_evidence_matches(db, scope, library, snapshot, profile):
+    """Recover the expected approval set from pre-fingerprint verify and revoke records."""
+    expected = {}
+    events = db.execute(
+        """SELECT action, details FROM training_embedding_audit
+           WHERE scope_id=? AND profile=? AND action IN ('verify', 'revoke') ORDER BY id""",
+        (scope, profile.id),
+    )
+    for action, raw_details in events:
+        if action == "revoke":
+            expected.clear()
+        else:
+            details = json.loads(raw_details)
+            if details["snapshot"] == snapshot:
+                for key, record in details["records"].items():
+                    expected[key, record["source_profile"]] = (record["sha256"], details["reference"])
+    rows = db.execute(
+        """SELECT a.msg_hash, a.source_profile, a.digest, a.input_digest, a.reference,
+                  c.from_addr, c.to_addr, c.subject, c.body
+           FROM archive_embedding_attestations a
+           LEFT JOIN training_content c ON c.library_id=a.library_id AND c.msg_hash=a.msg_hash
+           WHERE a.library_id=? AND a.profile=?""", (library, profile.id),
+    )
+    for key, source, digest, input_digest, reference, *fields in rows:
+        message = Message(None, *fields)
+        if (expected.pop((key, source), None) != (digest, reference) or message.hash() != key
+                or not has_embedding_input(message, profile) or embedding_input(message, profile)[1] != input_digest):
+            return False
+    return not expected

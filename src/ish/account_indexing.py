@@ -1,7 +1,5 @@
 """Bounded read-only indexing for a single imported account."""
 
-from dataclasses import astuple
-import hashlib
 import json
 import sqlite3
 import time
@@ -15,7 +13,10 @@ from .embedding_compatibility import PROFILES
 from .embedding_recovery import ConflictingVectors, EmbeddingService, openai_provider, training_profile_selection
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
-from .index_library import destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id
+from .index_library import (
+    decoded_content_key, destination_policy, encode_index_content, initialize_library, moved_messages,
+    prioritize_embedding, scoped_id,
+)
 from .message import Message
 from .preview_runner import PreviewError
 
@@ -209,10 +210,10 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             raise PreviewError("configuration_changed")
         for uid, message in messages.items():
             key = message.hash()
-            payload = json.dumps(astuple(message)[1:], ensure_ascii=False)
+            payload = encode_index_content(message)
             existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
             if existing is not None and json.loads(existing[0]) != json.loads(payload):
-                key = "decoded-v1:" + hashlib.sha256(payload.encode()).hexdigest()
+                key = decoded_content_key(payload)
             db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
             if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
                                      (scope, key)).fetchone()[0]) != json.loads(payload):
@@ -363,6 +364,23 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
     return count, errors, progressed
 
 
+def _embedding_candidates(rows):
+    """Keep damaged stored payloads out of the embedding batch."""
+    candidates, issues = [], set()
+    for key, payload, priority in rows:
+        try:
+            fields = json.loads(payload)
+        except (TypeError, ValueError, RecursionError):
+            fields = None
+        if not isinstance(fields, list) or len(fields) != 4 or any(
+            value is not None and not isinstance(value, str) for value in fields
+        ):
+            issues.add("embedding_cache_invalid")
+            continue
+        candidates.append((key, Message(None, *fields), priority))
+    return candidates, issues
+
+
 def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation):
     """Recheck the least recently verified completions and reopen any stale entries."""
     if profile not in PROFILES:
@@ -376,10 +394,11 @@ def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, g
     ).fetchall()
     if not completed:
         return set()
-    candidates = [(key, Message(None, *json.loads(payload)), 2) for key, payload in completed]
-    selection, _, verified, _, issues = EmbeddingService.inspect_indexed(
+    candidates, issues = _embedding_candidates((key, payload, 2) for key, payload in completed)
+    selection, _, verified, _, inspection_issues = EmbeddingService.inspect_indexed(
         db, owner, account, binding, PROFILES[profile], generation, candidates,
     )
+    issues.update(inspection_issues)
     if selection is None:
         return issues
     newest, = db.execute(
@@ -392,6 +411,11 @@ def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, g
         """UPDATE index_embeddings SET completed=?, attempted=COALESCE(?, attempted)
            WHERE scope=? AND profile=? AND generation=? AND hash=?""",
         ((key in verified, checked if key in verified else None, *queue, key) for key, _ in completed),
+    )
+    # New arrivals already reopened their own completion before this recheck.
+    db.executemany(
+        "DELETE FROM index_embedding_priority WHERE scope=? AND hash=? AND priority=0",
+        ((scope, key) for key, _ in completed),
     )
     return issues
 
@@ -434,19 +458,25 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         )
     counts = dict(reused=0, created=0)
     results = {}
-    if ensure_embeddings is not None and pending:
+    if ensure_embeddings is not None:
+        candidates, payload_issues = _embedding_candidates(pending)
+        issues.update(payload_issues)
+    else:
+        candidates = []
+    if candidates:
         try:
             results, request_issues = ensure_embeddings(
                 registry=registry, owner=owner, account=account, binding=binding,
                 profile=profile, generation=generation,
-                candidates=[(key, Message(None, *json.loads(payload)), priority)
-                            for key, payload, priority in pending],
+                candidates=candidates,
             )
             issues.update(request_issues)
         except ConflictingVectors:
             issues.add("vector_conflict")
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
+        except sqlite3.Error:
+            raise
         except Exception:
             issues.add("embedding_request_failed")
     completed = [(key, result) for key, result in results.items() if result in counts]
@@ -458,6 +488,10 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                 db.executemany(
                     "UPDATE index_embeddings SET completed=1 WHERE scope=? AND hash=? AND profile=? AND generation=?",
                     ((scope, key, profile, generation) for key, _ in completed),
+                )
+                db.executemany(
+                    "DELETE FROM index_embedding_priority WHERE scope=? AND hash=?",
+                    ((scope, key) for key, _ in completed),
                 )
                 for _, result in completed:
                     counts[result] += 1

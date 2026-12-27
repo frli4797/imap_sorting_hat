@@ -825,7 +825,10 @@ Use the empty source profile for a direct v0.1.1 import.
 
 Assessment, verification and activation require no network. Activation makes
 verified vectors available for indexing, training, Preview and automatic sorting.
-Repeat the same archive activation to check its evidence and keep the compatible model and training schedule.
+Repeat the same archive activation to check the approved evidence.
+If the evidence is unchanged, the compatible model and training schedule stay in use.
+If the active evidence changes, the prior model becomes incompatible even if activation fails.
+Run training to publish a model for the current selection.
 An approved archive record can supply a vector for another message with the same provider input.
 For example, the body-only profile can match messages with different sender headers.
 

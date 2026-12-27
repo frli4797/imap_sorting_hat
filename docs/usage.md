@@ -137,9 +137,11 @@ It uses spare batch space for corrections and history.
 For long inputs, it counts tokens locally with the packaged tokenizer.
 Indexing and cached sorting continue during a provider wait.
 
-Each pass rechecks a group of completed inputs. The indexer uses the stored text to recover missing vectors.
-A missing vector can take several passes to appear in the pending count.
+The indexer checks the vector for each arrival, including mail with previously completed content.
+Each pass also rechecks a group of completed inputs. Recovery uses the stored message text.
+A missing vector for older mail can take several passes to appear in the pending count.
 Run a pass without provider authorization to check pending work.
+Invalid cache records remain pending while the index processes valid inputs.
 
 | Result | Operator action |
 | --- | --- |

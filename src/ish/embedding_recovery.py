@@ -15,8 +15,10 @@ from .account_configuration import (
 )
 from .account_registry import ensure_archive_input_index
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
+from .index_library import matches_index_content_key
 from .legacy_embedding_evidence import (
-    archive_source_matches, decode_archive_vector, load_archive_evidence, record_archive_evidence,
+    archive_evidence_fingerprint, archive_source_matches, decode_archive_vector,
+    legacy_archive_evidence_matches, load_archive_evidence, record_archive_evidence,
 )
 from .message import Message
 from . import provider_budget
@@ -87,7 +89,7 @@ def _generated(db, scope, profile, digest):
     ).fetchone()
     if row:
         raw, expected = row
-        if _digest(raw) == expected and len(raw) == profile.dimension * 8:
+        if type(raw) is bytes and len(raw) == profile.dimension * 8 and _digest(raw) == expected:
             if np.isfinite(np.frombuffer(raw, dtype="<f8")).all():
                 return raw
         raise TrainingConflict("A generated vector failed integrity checks.")
@@ -142,7 +144,11 @@ def _candidate(db, scope, library, profile, key, message):
         raise TrainingConflict("Retained message content failed integrity checks.")
     if not has_embedding_input(message, profile):
         return None
-    text, digest = embedding_input(message, profile)
+    return _verified_input(db, scope, library, profile, *embedding_input(message, profile))
+
+
+def _verified_input(db, scope, library, profile, text, digest):
+    """Check all stored vector evidence for one exact formatted input."""
     archived = _approved(db, library, profile, text, digest) if library else None
     return _agree(archived, _generated(db, scope, profile, digest))
 
@@ -183,9 +189,9 @@ def _library(db, owner, account, binding):
     return None
 
 
-def _select(db, scope, profile, *, archive):
+def _select(db, scope, profile, *, archive, evidence_changed=False):
     """Advance the generation only when the effective selection changes."""
-    if (scope.profile, scope.archive_enabled) == (profile, archive):
+    if not evidence_changed and (scope.profile, scope.archive_enabled) == (profile, archive):
         return False
     db.execute(
         """UPDATE training_embedding_scopes
@@ -301,21 +307,54 @@ class EmbeddingRecovery:
         return {"verified": len(records)}
 
     def activate(self):
-        """Validate staged and attested records before selecting a single profile."""
+        """Validate archive evidence and fence stale work even when coverage is lost."""
+        failure = None
         with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
                 self._transaction(write=True) as (db, library, _, scope):
-            count = 0
-            for key, message, eligible in self._messages(db, library):
-                if eligible:
-                    try:
-                        count += _candidate(db, scope.id, library, self.profile, key, message) is not None
-                    except ConflictingVectors:
-                        continue
-            if not count:
-                raise TrainingConflict("There are no verified, eligible vectors for this profile.")
-            if _select(db, scope, self.profile.id, archive=True):
-                _log(db, scope.id, self.profile, "activate", {"snapshot": self.snapshot, "eligible": count})
+            evidence = archive_evidence_fingerprint(db, library, self.profile)
+            changed = scope.profile == self.profile.id and scope.archive_enabled and not self._same_evidence(
+                db, scope.id, library, evidence,
+            )
+            try:
+                count = self._eligible_vectors(db, library, scope.id)
+            except TrainingConflict as exc:
+                if not changed:
+                    raise
+                failure = exc
+                count = 0
+            if _select(db, scope, self.profile.id, archive=True, evidence_changed=changed):
+                action = "evidence-invalidated" if failure else "activate"
+                _log(db, scope.id, self.profile, action,
+                     {"snapshot": self.snapshot, "eligible": count, "evidence": evidence})
+        if failure is not None:
+            # Commit the invalidation before reporting that activation could not verify coverage.
+            raise failure
         return {"active": count}
+
+    def _eligible_vectors(self, db, library, scope):
+        """Require usable archive coverage before enabling a selection."""
+        count = 0
+        for key, message, eligible in self._messages(db, library):
+            if eligible:
+                try:
+                    count += _candidate(db, scope, library, self.profile, key, message) is not None
+                except ConflictingVectors:
+                    continue
+        if not count:
+            raise TrainingConflict("There are no verified, eligible vectors for this profile.")
+        return count
+
+    def _same_evidence(self, db, scope, library, evidence):
+        """Compare approval provenance without using the current corpus size."""
+        previous = db.execute(
+            """SELECT details FROM training_embedding_audit WHERE scope_id=? AND profile=? AND action IN ('activate', 'evidence-invalidated')
+               ORDER BY id DESC LIMIT 1""", (scope, self.profile.id),
+        ).fetchone()
+        if previous:
+            details = json.loads(previous[0])
+            if "evidence" in details:
+                return details.get("snapshot") == self.snapshot and details["evidence"] == evidence
+        return legacy_archive_evidence_matches(db, scope, library, self.snapshot, self.profile)
 
     def deactivate(self, *, revoke=False):
         """Deactivate a profile and optionally revoke archive attestations."""
@@ -553,8 +592,10 @@ class EmbeddingService:
         return scope, archive[0] if archive else None
 
     @staticmethod
-    def _check_retained_content(db, library, message):
-        """Keep distinct decoded content from borrowing a conflicting archive key."""
+    def _check_indexed_content(db, library, key, message):
+        """Check the exact index identity and guard any matching archive content."""
+        if not matches_index_content_key(key, message):
+            raise TrainingConflict("Indexed content failed its identity check.")
         if library:
             stored = db.execute(
                 """SELECT from_addr, to_addr, subject, body FROM training_content
@@ -571,17 +612,29 @@ class EmbeddingService:
         if scope is None or (generation is not None and scope.generation != generation):
             return None, None, results, misses, issues
         active_archive = library if scope.archive_enabled else None
+        inputs = {}
         for key, message, priority in candidates:
             try:
-                cls._check_retained_content(db, library, message)
-                if _candidate(db, scope.id, active_archive, profile, message.hash(), message) is not None:
-                    results[key] = "reused"
-                elif has_embedding_input(message, profile):
-                    text, digest = embedding_input(message, profile)
-                    if not _has_claim(db, scope.id, profile, digest):
-                        misses.setdefault(digest, []).append((key, message, priority, text))
-                    elif report_claims:
-                        issues.add("embedding_request_uncertain")
+                cls._check_indexed_content(db, library, key, message)
+            except TrainingConflict:
+                issues.add("embedding_cache_invalid")
+                continue
+            if has_embedding_input(message, profile):
+                text, digest = embedding_input(message, profile)
+                inputs.setdefault(digest, []).append((key, message, priority, text))
+
+        for digest, group in inputs.items():
+            text = group[0][3]
+            if any(candidate[3] != text for candidate in group):
+                issues.add("embedding_cache_invalid")
+                continue
+            try:
+                if _verified_input(db, scope.id, active_archive, profile, text, digest) is not None:
+                    results.update((key, "reused") for key, _, _, _ in group)
+                elif not _has_claim(db, scope.id, profile, digest):
+                    misses[digest] = group
+                elif report_claims:
+                    issues.add("embedding_request_uncertain")
             except ConflictingVectors:
                 issues.add("vector_conflict")
             except TrainingConflict:
@@ -606,15 +659,13 @@ class EmbeddingService:
                 digest: input_token_bound(profile.model, group[0][3]) for digest, group in misses.items()
             }
             with AccountConfigurationService(registry).write_lock(owner, account):
-                created, issue = self._generate_batch(registry, owner, account, binding, profile,
-                                                      scope, library, misses, token_bounds)
+                created, request_issues = self._generate_batch(registry, owner, account, binding, profile,
+                                                               scope, library, misses, token_bounds)
         except ConfigurationError as exc:
             if exc.code == "configuration_busy":
                 return results, issues
             raise
-        if issue:
-            issues.add(issue)
-        return results | created, issues
+        return results | created, issues | request_issues
 
     def _generate_batch(self, registry, owner, account, binding, profile, scope, library, misses, token_bounds):
         """Reserve capacity and claim each input, then send without a registry writer."""
@@ -622,32 +673,28 @@ class EmbeddingService:
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             # The account write lock covers profile activation, configuration and claim acknowledgement.
-            if self._resolve(db, owner, account, binding, profile.id) != (scope, library):
-                return {}, None
             with self._budget_lock:
                 if not self._remaining:
-                    return {}, None
-                reused = {}
-                available = {}
-                active_archive = library if scope.archive_enabled else None
-                for digest, group in misses.items():
-                    for key, message, priority, text in group:
-                        self._check_retained_content(db, library, message)
-                        if _candidate(db, scope.id, active_archive, profile, message.hash(), message) is not None:
-                            reused[key] = "reused"
-                        elif not _has_claim(db, scope.id, profile, digest):
-                            available.setdefault(digest, []).append((key, message, priority, text))
+                    return {}, set()
+                candidates = [(key, message, priority)
+                              for group in misses.values() for key, message, priority, _ in group]
+                current, archive, reused, available, issues = self.inspect_indexed(
+                    db, owner, account, binding, profile, scope.generation, candidates, report_claims=True,
+                )
+                if (current, archive) != (scope, library):
+                    return {}, set()
                 if not available:
-                    return reused, None
+                    return reused, issues
                 choices = []
                 for digest, group in available.items():
                     priority = min(row[2] for row in group)
                     upper_bound = token_bounds[digest]
                     if 1 <= upper_bound <= MAX_INPUT_TOKENS:
                         choices.append((priority, digest, group, upper_bound))
-                size_issue = "embedding_input_too_large" if len(choices) < len(available) else None
+                if len(choices) < len(available):
+                    issues.add("embedding_input_too_large")
                 if not choices:
-                    return reused, size_issue
+                    return reused, issues
                 choices.sort(key=lambda item: item[0])
                 call = self._prepare(db, owner, account, profile) if self._prepare else self._embed
                 fresh = choices[0][0] == 0
@@ -655,7 +702,7 @@ class EmbeddingService:
                 token_limit, issue = (provider_budget.capacity(db, call.credential, fresh=fresh)
                                       if rate else (64_000, None))
                 if issue:
-                    return reused, issue
+                    return reused, issues | {issue}
                 history_budget = token_limit
                 if rate and fresh:
                     history_budget, _ = provider_budget.capacity(db, call.credential, fresh=False)
@@ -671,7 +718,7 @@ class EmbeddingService:
                     if len(pending) >= min(target, self._remaining):
                         break
                 if not pending:
-                    return reused, "embedding_rate_wait"
+                    return reused, issues | {"embedding_rate_wait"}
                 token = _claim(db, scope.id, profile, pending)
                 lease = provider_budget.reserve(db, total) if rate else None
                 self._remaining -= len(pending)
@@ -682,20 +729,20 @@ class EmbeddingService:
             db.execute("BEGIN IMMEDIATE")
             _settle_request(db, call, lease, scope.id, profile, token, headers, issue)
             if issue:
-                return reused, issue
+                return reused, issues | {issue}
             if self._resolve(db, owner, account, binding, profile.id) != (scope, library):
-                return {}, "embedding_request_uncertain"
+                return {}, issues | {"embedding_request_uncertain"}
             for digest, group in pending.items():
-                for _, message, _, text in group:
-                    self._check_retained_content(db, library, message)
+                for key, message, _, text in group:
+                    self._check_indexed_content(db, library, key, message)
                     if embedding_input(message, profile) != (text, digest):
-                        return {}, "embedding_request_uncertain"
+                        return {}, issues | {"embedding_request_uncertain"}
             _finish(db, scope.id, profile, pending, token, matrix, "index")
         return reused | {
             key: "created" if index == 0 else "reused"
             for group in pending.values()
             for index, (key, _, _, _) in enumerate(group)
-        }, size_issue
+        }, issues
 
 
 def _openai_credential(db, owner, account, profile, key_file):
