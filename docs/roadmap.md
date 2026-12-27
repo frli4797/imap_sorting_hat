@@ -8,14 +8,20 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 4. Unify the message library
 
-Reuse existing [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) and separate labels from archive activation.
-Evaluate proposed [corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes) without applying them to current training.
+Review the revised design for [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65) with the Enterprise Architect before resuming implementation.
+Keep labels on [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
+Preserve filing decisions without reconstructing each message's movements.
 
-- Record when ISH last saw the source and whether both copies were present together.
-  Use the previous verified UID range to distinguish a new arrival from older mail.
-- Test repeated scans, copies followed by deletion, competing matches, incomplete reads, folder resets and explicit edits.
-  Distinguish an uncertain ISH move from a later external correction of a known ISH move.
-- Verify unchanged training examples, publication, schedule and request counts. Add no background mailbox or provider calls.
+- Assess each destination independently. Exclude known or possible ISH placements across registrations of the same mailbox.
+- Propose a [correction](architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
+  Keep proposals read-only. Preserve independently eligible labels when a link is uncertain.
+- Reuse observations and folder progress from ordinary polls. Justify any extra storage.
+  Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
+- Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
+  Verify that a later independent filing can supply a label after an ISH move.
+- Compare database writes and poll time for sparse and dense folders. Report production and test complexity separately.
+  Preserve current training examples, publication, schedule and queue behavior. Add no mailbox or provider calls.
+  Keep imported history out of paid indexing without separate authorization.
 
 ### Simplify embeddings and training before production migration
 
@@ -64,7 +70,7 @@ The step numbers indicate the proposed PR order.
 | --- | --- |
 | 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
 | 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
-| 6. Train on eligible observations | Enable automatic corrections. Count each eligible observation once. Remove exclusions based solely on shared content and the limit of one example per input. |
+| 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
@@ -74,6 +80,7 @@ The step numbers indicate the proposed PR order.
 
 - **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
 - **PR 6.** Replace the old label rules and their obsolete tests together.
+  Verify that learning an eligible label requires no inferred move.
   Verify that a correction affects only the linked observations and survives a restart without duplication.
   Keep identical inputs together across training, threshold selection and final evaluation.
   Agree on minimum evidence per folder before publication.

@@ -41,6 +41,8 @@ Competing implementations can drift apart. A test can pass while production foll
 - Identify which data determines the result. For example, a completed job cannot prove its cached vector is still available.
 - Remove replaced paths and obsolete tests together. Never keep a production path solely for tests.
 - If compatibility requires a temporary path, document its remaining users and removal condition.
+- Explain which responsibilities the change removes. Justify any new stored state against the data ISH already keeps.
+- Report production and test changes separately. Identify the distinct behavior each new test protects.
 - Exercise production decisions with small synthetic fixtures. Replace external services with test doubles.
 - Keep large fixtures for capacity checks. Combine duplicate scenarios only when the remaining tests cover every distinct failure.
 - Preserve coverage for account isolation, historical data, move authorization, uncertain outcomes and provider charges.
@@ -87,7 +89,7 @@ Require a measured benefit before adding complexity. A small gain in overall acc
 | Message | Preserve the available decoded text and selected headers even after the message leaves IMAP. |
 | Mailbox observation | Record where ISH saw the message. Scope each UID to its folder and UIDVALIDITY within the mailbox. |
 | Filing history | Preserve observed folders, imported associations, ISH moves and corrections. Distinguish inferred corrections from explicit user choices. |
-| Training label | Keep one current label at most for each observation or linked sequence of moves. Preserve previous labels in history. |
+| Training label | Keep at most one current label per observation. Preserve retired labels in filing history. |
 | Embedding | Cache a numerical representation of formatted message text. A folder change alone leaves the embedding valid. |
 | Published model | Store the classifier, compatible input profile and evaluation together. Rebuild them from retained examples when necessary. |
 | Prediction | Suggest a destination for one message. A prediction or an ISH move alone cannot confirm a training label. |
@@ -148,34 +150,45 @@ No storage optimization authorizes deleting a mailbox copy.
 
 ### Learn from unambiguous folder changes
 
-**Accepted decision.** Learn automatically when the mailbox shows a single clear move to an eligible folder.
-Record this as an inferred correction. A server rule or a copy followed by deletion between scans can look like a user move.
+**Accepted decision.** Preserve observed filing decisions. Do not reconstruct the complete movement history of each message.
+Assess each observation independently. Infer a link only to retire an existing training label when the evidence is clear.
+
+An eligible destination can supply a label without a known source.
+First exclude placements that ISH made or may have made, including through another registration of the same mailbox.
+Keep move receipts for that check. Never expose another owner's mail or use their labels.
+Preserve explicit user corrections. Never replace them automatically.
+
+| What ISH observes | Training decision |
+| --- | --- |
+| Mail leaves an unlabelled Inbox and appears in Insurance. | Use the eligible Insurance observation. There is no label to retire. |
+| ISH files mail in Invoices. The user later files it in Insurance. | Exclude the ISH placement. Assess Insurance independently. No inferred link is necessary. |
+| Mail with an existing Invoices label appears in Insurance. | Assess Insurance independently. Retire Invoices only if the checks below pass. |
+| Several observations could explain the change. | Keep established labels. Count each independently eligible observation once. |
+
+This can leave duplicate examples or conflicting labels. We accept that risk to avoid erasing a valid decision on weak evidence.
+A server rule or a copy followed by deletion between scans can look like a user move.
 
 The [current indexer](architecture.md#registry-indexing) requires operator confirmation.
 It records when it first saw the message and counts absence checks. These facts alone cannot establish when a move occurred.
 
-Apply all of these checks within the same mailbox before replacing a label.
+Use ordinary polling evidence within the same account and mailbox before retiring a label.
+Only a successful check of the relevant UID range proves presence or absence.
+Do not require repeated scans of unrelated history.
 
 1. Start from a verified mailbox state. Exclude imports, initial discovery, older mail found during catch-up and changes to `UIDVALIDITY`.
 2. Find exactly one disappearance and one new arrival in a different eligible folder.
    The last verified presence must precede the first verified arrival.
    Complete the checks within one [time limit](roadmap.md#simplify-embeddings-and-training-before-production-migration) from that last presence. Never extend it on retry.
 3. Match all stored sender, recipient, subject and body fields exactly.
-   Reject competing matches or gaps that could hide a match.
+   Reject competing matches or gaps that could hide a match. Expiry cannot resolve earlier ambiguity.
 4. Verify the old UID is absent on two separate successful passes.
    Confirm the new UID is still present and both folder generations are unchanged. Use read-only checks.
-5. Exclude any move that ISH made or may have made. Withhold its destination label while the outcome remains uncertain.
+5. Exclude any transition that ISH made or may have made. Withhold a possible ISH destination while the outcome remains uncertain.
 
 If ISH saw both copies present together, never infer a correction between them from a later deletion.
 If evidence is incomplete or expires, leave the relationship unresolved.
-Preserve established labels and assess each observation independently. Never override an explicit user correction automatically.
-
-Record each correction once, even after a restart. Use the replacement at the next training run.
+Record each inferred correction once, even after a restart. Use the replacement at the next training run.
 Leave unrelated observations, message content, embeddings and mailbox state unchanged.
-
-For example, ISH moves a message from Inbox to Invoices. That move supplies no training label.
-If the user then moves it from Invoices to Insurance, apply the checks to the second move alone.
-If the checks pass, use Insurance as the training label.
 
 ### Rebuild embeddings and models from message history
 
