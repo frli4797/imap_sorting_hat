@@ -9,10 +9,7 @@ from werkzeug.serving import make_server
 
 from ish.account_api import create_app
 from ish.sorting_preview import preview_account
-from test_automatic_sorting import automatic_fixture, prepare_model, settings
-from test_move_approval import approval_fixture, approve, preview, proposals
-from test_registry_worker import import_fixture
-from test_sorting_preview import message, preview_fixture
+from registry_fixtures import approve, message, prepare_model, preview, proposals, settings
 
 
 def indexed_approval(automatic_fixture, count):

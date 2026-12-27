@@ -110,7 +110,8 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
     return registry, account, recovery
 
 
-@pytest.mark.parametrize("historical,indexed", [(3400, 12599), (0, 36)])
+@pytest.mark.parametrize("historical,indexed", [(3400, 12599), (0, 36)],
+                         ids=("capacity_16000_pre_split", "small_offline_corpus"))
 def test_fit_and_evaluate_offline(tmp_path, monkeypatch, capsys, historical, indexed):
     """Measure rows reaching the real forest fit and held-out evaluation."""
     from sklearn.ensemble import RandomForestClassifier
