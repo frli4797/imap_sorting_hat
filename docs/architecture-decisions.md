@@ -183,16 +183,51 @@ If the checks pass, use Insurance as the training label.
 The message library preserves content, filing history and corrections even if every vector and model is lost.
 Determine label eligibility independently of vector availability. Report missing inputs separately from unresolved labels.
 
-Use the same embedding service for arrivals, initial indexing, catch-up, repair and full regeneration.
-Give each message at most one current embedding under one active profile per account.
-This rule limits the active result for each message. It does not require separate copies of the vector bytes.
-Use exact input lookup before generation. Avoid a second index for matching vectors by numerical value.
-Accept duplicate bytes when eliminating them would complicate recovery or couple message lifetimes.
-Routine prediction must never need to compare competing historical vectors or select a winner by similarity.
-
 **Current behavior.** The [vector checks](architecture.md#vector-reuse-and-conflicts) compare approved archive vectors with generated vectors.
 A conflict blocks both prediction and generation for that input. Disabling archive activation also excludes imported examples from training.
 The [v0.1.1 migration decision](#separate-the-one-time-v011-import-from-future-upgrades) removes both dependencies from the target design.
+
+#### Target embedding flow
+
+**Accepted design.** Use one registry cache, one validation rule and one generation path.
+Apply the same flow to arrivals, initial indexing, catch-up, repair and full regeneration.
+
+```text
+         Message library
+                │
+         Format message
+                │
+         Embedding cache
+                │
+        Valid embedding?
+        ┌───────┴───────┐
+       Yes              No
+        │               │
+      Reuse      Queue generation
+        │               │
+        │        Save embedding
+        │               │
+        └───────┬───────┘
+                │
+      Training / Prediction
+```
+
+Give each message at most one current embedding under one active profile per account.
+Check the owner, account, mailbox binding, profile, exact formatted input and vector integrity before reuse.
+Validate generated vectors before saving them. A label change alone leaves the embedding valid.
+
+Queuing work grants no permission to send mail content.
+Only the embedding service may send retained text to a provider, and only with explicit authorization.
+Until a valid vector is available, skip that input and continue with other messages.
+Training, Preview and automatic prediction read verified vectors without calling a provider.
+
+Avoid a second index for matching vectors by numerical value.
+Accept duplicate bytes when eliminating them would complicate recovery or couple message lifetimes.
+Routine prediction must never compare historical vectors or select a winner by similarity.
+
+**Simplification requirement.** A separate recovery workflow duplicates cache decisions and makes them harder to test.
+Remove the superseded production paths and their dedicated tests together.
+The [PR 5 acceptance criteria](roadmap.md#pr-5-acceptance-criteria) require a meaningful net reduction in both production code and test code.
 
 **Replacement policy for the redesign**
 
@@ -205,7 +240,6 @@ The [v0.1.1 migration decision](#separate-the-one-time-v011-import-from-future-u
 | A request might already have incurred charges. | Keep its claim until an operator reviews the outcome. |
 | A profile changes. | Prepare compatible vectors and a replacement model before activation. Switch them together. Never mix profiles in a prediction. |
 
-Only the embedding service may send retained message text to the provider. It requires explicit authorization.
 The [one-pass simulation](architecture.md#registry-import-and-account-worker) has a separate, temporary data set.
 Coordinate requests to prevent duplicate submissions. Release database write locks during external calls.
 Local import, label changes, training and Preview must work without provider calls.

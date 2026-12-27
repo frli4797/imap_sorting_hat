@@ -53,7 +53,7 @@ PR 4 awaits approval to start.
 | --- | --- |
 | 4. Unify the message library | Reuse existing observation IDs. Separate labels from archive activation. Evaluate proposed corrections without applying them to current training. |
 | 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
-| 5. Simplify embedding management | Switch all readers and writers to one registry cache and generation path. Remove legacy vector lookup, verification, activation and separate regeneration. Preserve claims and permission boundaries. |
+| 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
 | 6. Train on eligible observations | Enable automatic corrections. Count each eligible observation once. Remove exclusions based solely on shared content and the limit of one example per input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
@@ -67,14 +67,32 @@ PR 4 awaits approval to start.
   Test repeated scans, copies followed by deletion, competing matches, incomplete reads, folder resets and explicit edits.
   Distinguish an uncertain ISH move from a later external correction of a known ISH move.
   Verify unchanged training examples, publication, schedule and request counts. Add no background mailbox or provider calls.
-- **PR 5.** Change vector sources while preserving the existing label rules.
-  Verify that training and prediction use the same registry vectors.
-  Test that existing indexing permission cannot send imported history to a provider.
-  Reject stale models and approvals. Verify that restarts cannot repeat uncertain requests or moves.
+- **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
 - **PR 6.** Replace the old label rules and their obsolete tests together.
   Verify that a correction affects only the linked observations and survives a restart without duplication.
   Keep identical inputs together across training, threshold selection and final evaluation.
   Agree on minimum evidence per folder before publication.
+
+#### PR 5 acceptance criteria
+
+Review the implementation against the [embedding flow diagram](architecture-decisions.md#target-embedding-flow).
+**PR 5 must simplify both production code and tests.** Require a meaningful net reduction in each while preserving the safeguards below.
+
+- **Production code.** Retire `embedding_recovery.py` in its current form.
+  Remove legacy vector lookup, approval and activation, audit reconstruction, historical vector comparisons and the separate regeneration workflow.
+  Keep one cache, validation rule and authorized generation path for indexed and imported messages.
+- **Test code.** Delete tests and fixtures specific to retired paths. Consolidate duplicate setups around the production flow.
+  Keep a regression for each distinct failure or safety boundary. Use small synthetic inputs except for capacity tests.
+- **Review evidence.** Compare the PR head with its base. Report additions, deletions and net lines separately for production and tests, including fixtures.
+  Identify removed paths and explain which tests still cover each safeguard. Moving code between files or compressing formatting does not count.
+
+Verify these outcomes offline with a simulated provider before merge.
+
+1. Reuse valid vectors across training, Preview and automatic sorting. Verify that a warm restart or label change alone triggers no provider requests.
+2. Exercise initial generation, repair and full regeneration through the same path. Preserve messages, labels and corrections.
+3. Check owner, account, mailbox and profile isolation. Reject stale models and move approvals.
+4. Verify that indexing permission alone cannot send imported history. Enforce request limits, cooldowns and arrival priority.
+5. Preserve outstanding claims across restarts. Verify that uncertain provider requests and mailbox moves are never repeated automatically.
 
 ### Verify unattended sorting after the redesign
 
