@@ -22,7 +22,10 @@ Preserve filing decisions without reconstructing each message's movements.
   Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
 - Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
   Verify that a later independent filing can supply a label after an ISH move.
-- Compare database writes and poll time for sparse and dense folders. Report production and test complexity separately.
+- Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
+  Compare the revision with its base and explain what changed since the first draft.
+  Account for fields and update rules that replace the five proposed tables.
+  Compare database writes and poll time for sparse and dense folders.
   Preserve current training examples, publication, schedule and queue behavior. Add no mailbox or provider calls.
   Keep imported history out of paid indexing without separate authorization.
 
@@ -98,8 +101,11 @@ Review the implementation against the [embedding flow diagram](architecture-deci
   Keep one cache, validation rule and authorized generation path for indexed and imported messages.
 - **Test code.** Delete tests and fixtures specific to retired paths. Consolidate duplicate setups around the production flow.
   Keep a regression for each distinct failure or safety boundary. Use small synthetic inputs except for capacity tests.
-- **Review evidence.** Compare the PR head with its base. Report additions, deletions and net lines separately for production and tests, including fixtures.
-  Identify removed paths and explain which tests still cover each safeguard. Moving code between files or compressing formatting does not count.
+- **Review evidence.** Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the PR base and head.
+  Report additions, deletions and net lines separately for production and tests, including fixtures.
+  Trace a profile change through generation, training and prediction. Identify retired dependencies, stored state and operator recovery steps.
+  Compare provider requests and restart behavior. Show which tests still cover each safeguard.
+  Moving code between files or compressing formatting does not count.
 
 Verify these outcomes offline with a simulated provider before merge.
 

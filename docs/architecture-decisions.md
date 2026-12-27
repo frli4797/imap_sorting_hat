@@ -50,6 +50,33 @@ Competing implementations can drift apart. A test can pass while production foll
 An independent simulation can serve a different purpose. Keep its tests separate from indexed Preview.
 Discuss any proposal to withdraw supported behavior with the maintainer before removing it.
 
+### Review complexity against business value
+
+**Accepted decision.** For significant changes, compare the cost of maintaining and operating ISH with the benefit to the user.
+Fewer lines can hide more decisions. Removing a table can move the same consistency rules into other records.
+
+Compare the PR base and head. Identify both commits and use the same scope, method and offline fixtures.
+Report relevant changes in three short sections. Mark missing measurements and explain material limitations.
+
+| Review area | Evidence to report |
+| --- | --- |
+| Measurements | Separate production and tests, including fixtures. Report lines added, removed and net change. Compare function and class counts, internal dependencies, complex functions, tables and fields. Compare test duration and relevant runtime costs. |
+| Architecture | Identify the user benefit, responsibilities added or removed and duplicated rules. Trace one likely requirement change. Which components must change together? Explain new state, transitions, failure recovery and when temporary paths can go. |
+| Tests | Map distinct risks to tests that exercise production behavior. Identify redundant tests, complex fixtures, branching, excessive mocks and dependence on private details. Explain which regressions could still escape. |
+
+Inspect functions with many execution paths or deeply nested decisions. Consider both cyclomatic complexity and the effort to understand the logic.
+Name the counting method. A branch count alone cannot measure readability.
+
+Check whether each component has one clear purpose. Consider a simpler business compromise if the benefit is small.
+Discuss any change to agreed behavior [with the maintainer](#discuss-departures-with-the-human-maintainer).
+
+For unattended work, compare idle polls, arrival latency, database writes, lock time and external requests where relevant.
+Include new settings, jobs, retries and manual recovery steps.
+For critical safeguards, consider disabling one check in an isolated offline run. Verify that the relevant test fails.
+
+Use existing tools and reviewer judgment. Avoid a combined score, universal thresholds or new CI infrastructure.
+Keep specific [roadmap acceptance criteria](roadmap.md#simplify-the-implementation-before-production-migration) in force.
+
 ## Preserve training history for each account
 
 **Accepted design for registry accounts.** These decisions guide the redesign before production migration.
