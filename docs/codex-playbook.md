@@ -10,7 +10,7 @@ When asking for work, include:
 - whether behavior may change
 - whether tests should be added or updated
 - whether live IMAP/OpenAI calls are allowed
-- whether you want architectural or design feedback included with the implementation
+- any design questions you want the agent to investigate
 - the intended branch or PR type if you want GitHub naming to follow a repo convention
 
 ## Prompt Recipes
@@ -82,8 +82,8 @@ feature, fix, refactor, docs, test, or chore change.
 - Use offline fixtures by default. A dry run can still contact IMAP and OpenAI.
 - [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
 - Ask for focused tests first, then the full suite if the change grows.
-- Mention `AGENTS.md` if you want Codex to follow the repo conventions strictly.
-- Ask explicitly for architecture feedback if you want Codex to surface design pressure, not just deliver the patch.
+- The [repository rules](../AGENTS.md) apply even when the prompt omits them.
+- Architect and developer agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
 - Ask explicitly for a branch and PR type if you want Codex to keep GitHub hygiene tight.
 
 ## Example High-Quality Request

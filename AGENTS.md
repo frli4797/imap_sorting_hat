@@ -17,6 +17,10 @@ The standalone `ish` sorter:
 
 ## High-Signal Rules
 
+- Architect and developer agents must follow the [architecture decisions](docs/architecture-decisions.md#discuss-departures-with-the-human-maintainer).
+  Discuss any proposed departure from an agreed principle or priority with the human maintainer.
+  Wait for explicit agreement before making that change.
+  Pause only the affected work. Continue work that follows the decisions.
 - Treat IMAP actions and OpenAI embedding calls as live side effects. Do not run them unless the user explicitly asks for live verification.
 - Prefer unit tests and mocks over commands that touch a real mailbox, real config, or real API keys.
 - If you need to demonstrate runtime usage, prefer `--dry-run`.
@@ -185,6 +189,7 @@ and design rationale in the [decision record](docs/architecture-decisions.md).
 
 ## Architecture Feedback
 
+- Raise proposed departures before implementation. Reporting them in a final response or PR is too late.
 - Agents should actively reflect on architecture and design while working, not only on local code correctness.
 - When a change exposes architectural friction, unclear boundaries, duplication, coupling, or roadmap tension, call that out in the final response.
 - Keep that feedback concise and actionable: identify the issue, why it matters, and what direction it suggests.

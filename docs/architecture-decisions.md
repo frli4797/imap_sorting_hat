@@ -7,6 +7,21 @@ First recorded 2026-12-14. Updated 2026-12-27.
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
 
+## Discuss departures with the human maintainer
+
+Architect and developer agents must follow the agreed principles and their [priority order](#resolve-design-trade-offs).
+This applies to design proposals, implementation and documentation.
+Agents can choose implementation details that respect these decisions.
+
+If a change would depart from an agreed decision, pause the affected work.
+
+1. Identify the decision and explain why it conflicts with the proposed change.
+2. Describe the consequences and any alternative that preserves the decision.
+3. Discuss the trade-offs with the human maintainer and wait for explicit agreement before proceeding.
+4. Record the agreed change, its scope and rationale here. Update the roadmap if priorities change.
+
+An agent cannot authorize an exception by editing this record or approving another agent's proposal.
+
 ## Preserve training history for each account
 
 **Accepted design for registry accounts.** These decisions guide the redesign before production migration.
