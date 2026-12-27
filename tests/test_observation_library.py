@@ -238,23 +238,15 @@ def move_item(registry, account, source, destination, uid):
     return store, operation, item
 
 
-@pytest.mark.parametrize(
-    ("reset", "shared_before", "source_indexed"),
-    [(False, True, True), (True, True, True), (True, False, True), (True, False, False)],
-    ids=["acknowledged", "unknown_reset", "late_registration", "missing_source"],
-)
-def test_native_placement_label_after_destination_generation_change(
-    scenario, tmp_path, monkeypatch, reset, shared_before, source_indexed,
-):
+@pytest.fixture
+def native_move_mailbox(scenario, monkeypatch):
+    """Prepare a synthetic mailbox for the real MOVE apply path."""
     from fake_imap import FakeMailboxMessage
     from ish.account_configuration import AccountConfigurationService
-    from ish.message_library import message_library
-    from ish.move_apply import apply_operation
     from registry_fixtures import ApprovalMailbox, PreviewMailbox
     from test_account_indexing import index_connection
 
     registry, account, original, clock = scenario
-    destination, later = DESTINATIONS[:2]
     original.append("INBOX", FakeMailboxMessage("Synthetic move", "sender", "recipient", "Synthetic"))
     mailbox = ApprovalMailbox(PreviewMailbox(original.folders, 1))
     monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
@@ -262,6 +254,23 @@ def test_native_placement_label_after_destination_generation_change(
     service = AccountConfigurationService(registry)
     config = service.resolve("owner", account)
     service.update("owner", account, config.revision, dict(dry_run=False))
+    return registry, account, mailbox, clock
+
+
+@pytest.mark.parametrize(
+    ("reset", "shared_before", "source_indexed"),
+    [(False, True, True), (True, True, True), (True, False, True), (True, False, False)],
+    ids=["acknowledged", "unknown_reset", "late_registration", "missing_source"],
+)
+def test_native_placement_label_after_destination_generation_change(
+    native_move_mailbox, tmp_path, monkeypatch, reset, shared_before, source_indexed,
+):
+    from fake_imap import FakeMailboxMessage
+    from ish.message_library import message_library
+    from ish.move_apply import apply_operation
+
+    registry, account, mailbox, clock = native_move_mailbox
+    destination, later = DESTINATIONS[:2]
     if source_indexed:
         run_pass(registry, account, mailbox)
     if shared_before:
@@ -326,6 +335,49 @@ def test_native_placement_label_after_destination_generation_change(
         mailbox.folders[destination][2] = FakeMailboxMessage("Reused UID", "sender", "", "Separate text")
         restart_poll(registry, account, mailbox, clock)
         assert labels("owner", account)[destination, 2, 2] == destination
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize("body", ["Changed synthetic text", None], ids=["changed_body", "null_body"])
+def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_path, monkeypatch, side, body):
+    import json
+
+    from fake_imap import FakeMailboxMessage
+    from ish.index_library import matches_index_content_key
+    from ish.message import Message
+    from ish.message_library import message_library
+    from ish.move_apply import apply_operation
+
+    registry, account, mailbox, clock = native_move_mailbox
+    destination = DESTINATIONS[0]
+    run_pass(registry, account, mailbox)
+    clock[0] += 30
+    store, operation, _ = move_item(registry, account, "INBOX", destination, 1)
+    mailbox.after_move = lambda _uid: mailbox.generations.update({destination: 2})
+    apply_operation(registry, operation)
+    receipt, = store.get_operation("owner", account, "test")["items"]
+    assert receipt["status"] == "outcome_unknown"
+
+    _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+    mailbox.folders[destination][3] = FakeMailboxMessage("Synthetic move", "sende", "rrecipient", "Synthetic")
+    restart_poll(registry, shared, mailbox, clock, owner="other")
+    observation = (account, "INBOX", 1, 1) if side == "source" else (shared, destination, 2, 2)
+    with registry._connect() as db:
+        scope, key, payload = db.execute(
+            """SELECT o.scope, o.hash, c.payload FROM index_observations o JOIN index_content c USING(scope, hash)
+               JOIN index_scopes s ON s.id=o.scope WHERE s.account=? AND o.folder=? AND o.validity=? AND o.uid=?""",
+            observation,
+        ).fetchone()
+        fields = json.loads(payload)
+        assert matches_index_content_key(key, Message(None, *fields))
+        assert key.startswith("decoded-v1:") == (side == "target")
+        fields[-1] = body
+        assert not matches_index_content_key(key, Message(None, *fields))
+        db.execute("UPDATE index_content SET payload=? WHERE scope=? AND hash=?", (json.dumps(fields), scope, key))
+    restart_poll(registry, shared, mailbox, clock, owner="other")
+    placed, = (row for row in message_library(registry, "other", shared)
+               if row.observation.folder == destination and row.message.uid == 2)
+    assert placed.label is None
 
 
 def test_pending_placement_withholds_library_label(scenario):

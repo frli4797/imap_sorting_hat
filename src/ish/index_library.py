@@ -244,13 +244,32 @@ def _move_receipts(db, owner, account, binding):
     )}
 
 
+def _verified_index_difference(source_key, source_payload, target_key, target_payload):
+    """Rule out a content match only when both stored records verify."""
+    messages = []
+    for key, payload in ((source_key, source_payload), (target_key, target_payload)):
+        try:
+            fields = json.loads(payload)
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if not isinstance(fields, list) or len(fields) != 4 or any(
+            field is not None and not isinstance(field, str) for field in fields
+        ):
+            return False
+        message = Message(None, *fields)
+        if not matches_index_content_key(key, message):
+            return False
+        messages.append(message)
+    return messages[0] != messages[1]
+
+
 def move_label_guards(db, scope, account, binding):
     """Return only this scope's observation IDs affected by a mailbox move."""
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
     guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
     # An unresolved target has no destination UID to match, even after a reset.
-    # A same-mailbox dispatch can rule out a target by decoded fields when the
-    # current registration has no source. Keep that comparison inside SQLite.
+    # The callback returns a Boolean. The query projects local observation IDs.
+    db.create_function("ish_verified_content_differs", 4, _verified_index_difference, deterministic=True)
     for observation, guard in db.execute(
         f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS (
                 SELECT CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END AS source,
@@ -279,31 +298,23 @@ def move_label_guards(db, scope, account, binding):
             SELECT target.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_target' END
             FROM moves m JOIN index_observations target ON target.scope=:scope AND target.folder=m.target
               AND (target.validity=m.target_validity OR m.target_uid IS NULL)
-            LEFT JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
+            LEFT JOIN index_observations src ON m.target_uid IS NULL AND src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
+            LEFT JOIN index_content local ON local.scope=src.scope AND local.hash=src.hash
+            LEFT JOIN index_content own ON m.target_uid IS NULL AND own.scope=target.scope AND own.hash=target.hash
             WHERE target.uid=m.target_uid OR (
                 m.target_uid IS NULL AND target.first_seen>=m.proposed AND CASE
-                    WHEN src.id IS NOT NULL THEN src.hash=target.hash
+                    WHEN src.id IS NOT NULL THEN NOT ish_verified_content_differs(
+                        src.hash, local.payload, target.hash, own.payload
+                    )
                     WHEN m.bound_dispatch THEN NOT EXISTS (
                         SELECT 1 FROM index_scopes dispatched
                         JOIN index_observations original ON original.scope=dispatched.id AND original.folder=m.source
                           AND original.validity=m.source_validity AND original.uid=m.source_uid
-                        JOIN index_content sent ON sent.scope=dispatched.id AND sent.hash=original.hash
-                        JOIN index_content own ON own.scope=target.scope AND own.hash=target.hash
+                        JOIN index_content sent ON sent.scope=original.scope AND sent.hash=original.hash
                         WHERE dispatched.owner=m.dispatch_owner AND dispatched.account=m.dispatch_account
-                          AND dispatched.binding=:binding AND CASE
-                            WHEN json_valid(sent.payload) AND json_valid(own.payload) THEN
-                              json_array_length(sent.payload)=4 AND json_array_length(own.payload)=4
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM json_each(sent.payload) WHERE type NOT IN ('text', 'null')
-                                  UNION ALL
-                                  SELECT 1 FROM json_each(own.payload) WHERE type NOT IN ('text', 'null')
-                              )
-                              AND EXISTS (
-                                  SELECT key, value FROM json_each(sent.payload)
-                                  EXCEPT SELECT key, value FROM json_each(own.payload)
-                              )
-                            ELSE 0 END
+                          AND dispatched.binding=:binding
+                          AND ish_verified_content_differs(original.hash, sent.payload, target.hash, own.payload)
                     )
                     ELSE 1 END
             )""",
