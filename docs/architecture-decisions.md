@@ -127,8 +127,9 @@ An incomplete scan cannot establish deletion. Preserve unresolved observations f
 Within one owner, account and mailbox binding, identify an observation by folder, `UIDVALIDITY` and UID.
 Do not introduce a separate delivery identity or require proof of independent delivery.
 
-The maintainer estimates that copies account for less than 1% of mail in the original mailbox. Moves are much more common.
-We accept occasional duplicate examples to avoid reconstructing delivery history. This estimate sets no threshold for other accounts.
+The maintainer routinely moves mail and does not recall ever copying a message.
+We accept occasional duplicate examples to avoid reconstructing delivery history.
+Use the same rules even when other users copy mail more often.
 
 | Evidence | What to keep | Training effect |
 | --- | --- | --- |
