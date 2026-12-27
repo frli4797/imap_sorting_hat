@@ -114,7 +114,7 @@ Repeated downloads delay sorting. Provider requests can send private text outsid
 
 1. Match the current mailbox, folder, UIDVALIDITY and UID to a verified observation.
 2. Reuse verified stored content. If identity is uncertain, verify the message before reuse.
-3. Reuse a verified embedding when the exact formatted input and active profile still match.
+3. Reuse a verified registry embedding when the exact formatted input and active profile still match.
 4. If a replacement is necessary, schedule it under the [rebuild policy](#rebuild-embeddings-and-models-from-message-history).
 
 A confirmed move receipt can link the new UID to the original message.
@@ -132,7 +132,7 @@ Within one owner, account and mailbox binding, apply the following rules.
 | A verified move links two observations. | Keep both observations and the move history. | Count the message at most once. Apply the label rules below. |
 | Two independently verified deliveries have identical decoded fields. | Keep separate delivery histories. They can share immutable content. | Each eligible delivery can contribute one example. |
 | Observations match in content but their relationship is uncertain. | Preserve both observations. Leave the relationship unresolved. | Do not infer another example or a correction from the match. |
-| Distinct messages produce the same formatted input. | Keep their complete fields and labels. Reuse a verified vector under the same profile. | Preserve each eligible example. |
+| Distinct messages produce the same formatted input. | Keep their complete fields and labels. Reuse a verified registry vector under the same profile. | Preserve each eligible example. |
 | Different inputs produce equal or similar vectors. | Keep each input association. Never infer identity or compatibility from vector values. | Vector equality has no effect on eligibility. |
 
 Verify every retained content field before sharing stored content. A hash can locate a candidate but cannot establish equality by itself.
@@ -142,27 +142,33 @@ No storage optimization authorizes deleting a mailbox copy.
 
 ### Rebuild embeddings and models from message history
 
-**Accepted design.** Give each message at most one current embedding under one active profile per account.
+**Accepted design.** Treat embeddings and trained models as rebuildable data.
+The message library preserves content, filing history and corrections even if every vector and model is lost.
+Determine label eligibility independently of vector availability. Report missing inputs separately from unresolved labels.
+
+Use the same embedding service for arrivals, initial indexing, catch-up, repair and full regeneration.
+Give each message at most one current embedding under one active profile per account.
 This rule limits the active result for each message. It does not require separate copies of the vector bytes.
 Use exact input lookup before generation. Avoid a second index for matching vectors by numerical value.
 Accept duplicate bytes when eliminating them would complicate recovery or couple message lifetimes.
 Routine prediction must never need to compare competing historical vectors or select a winner by similarity.
 
-**Current behavior.** The [current vector checks](architecture.md#vector-reuse-and-conflicts) require numerical agreement across verified vectors.
-A conflict blocks both prediction and generation for that input.
+**Current behavior.** The [vector checks](architecture.md#vector-reuse-and-conflicts) compare approved archive vectors with generated vectors.
+A conflict blocks both prediction and generation for that input. Disabling archive activation also excludes imported examples from training.
+The [v0.1.1 migration decision](#separate-the-one-time-v011-import-from-future-upgrades) removes both dependencies from the target design.
 
 **Replacement policy for the redesign**
 
 | Condition | Required behavior |
 | --- | --- |
-| The current embedding passes verification. | Reuse it for training, Preview and automatic sorting. |
+| The current registry embedding passes verification. | Reuse it for training, Preview and automatic sorting. |
 | The embedding is missing, damaged, incompatible or disputed. | Queue a replacement if the input is recoverable. Keep unresolved legacy evidence outside routine prediction. |
 | The input cannot be reconstructed. | Preserve all remaining evidence. Report the gap and exclude the example from training. |
 | Provider use is disabled or exceeds the budget. | Leave work pending. Continue processing messages that have verified vectors. |
 | A request might already have incurred charges. | Keep its claim until an operator reviews the outcome. |
 | A profile changes. | Prepare compatible vectors and a replacement model before activation. Switch them together. Never mix profiles in a prediction. |
 
-For the persistent registry library, only authorized indexing and recovery work may send text to the provider.
+Only the embedding service may send retained message text to the provider. It requires explicit authorization.
 The [one-pass simulation](architecture.md#registry-import-and-account-worker) has a separate, temporary data set.
 Coordinate requests to prevent duplicate submissions. Release database write locks during external calls.
 Local import, label changes, training and Preview must work without provider calls.
@@ -292,11 +298,33 @@ The registry continues to use a random forest.
 
 ### Separate the one-time v0.1.1 import from future upgrades
 
-**Accepted design.** Only one user needs the v0.1.1 import.
-Keep legacy formats and exceptional recovery rules in the import tools.
-The operator can verify the source mailbox and resolve exceptions during this cutover.
-Keep the original cache intact until the operator verifies history and tests rollback.
-Retire legacy recovery code only after checking that no account depends on it.
+**Accepted decision.** Exclude all v0.1.1 embeddings from the production registry, including previously verified vectors.
+Never use them to populate the cache, train a model, run Preview or sort mail.
+Keep the original private backup intact for rollback and offline analysis.
+
+Only one user needs this import. We accept the cost of regeneration to avoid permanent legacy verification and conflict handling.
+Historical messages and filing decisions can be irreplaceable. The selected profile can generate fresh vectors from retained text.
+
+Use a one-time offline script to convert history into the normal account message library.
+Verify the owner, account and mailbox binding before import.
+Keep the script outside the running application. Skip legacy vector data and models entirely.
+Use the same library writer for imports and indexed mail. A repeated import must preserve newer corrections.
+Never infer a missing UIDVALIDITY or link two deliveries by content alone.
+
+**Provider charges and privacy.** Import grants no permission to send content or move mail.
+Permission to embed incoming mail does not extend to imported history.
+Require explicit authorization and a limit before sending historical text to the provider.
+Preserve outstanding provider and move claims across the transition. A change of storage must never authorize a retry.
+
+Use the [ordinary embedding service](#rebuild-embeddings-and-models-from-message-history) under the selected profile.
+Switch indexing, retained message access, training, Preview and automatic sorting together.
+Reject previous completions, models and move approvals that depend on legacy vectors.
+Keep automatic moves paused until a compatible rebuilt model passes evaluation and the usual move checks.
+Changing profiles must never require the original cache or another import.
+
+Remove obsolete archive approval, comparison and recovery paths when no supported account depends on them.
+Retire the script and its dedicated tests after verified cutover and rollback rehearsal.
+Keep tests for history preservation, account isolation, rebuilds and uncertain provider requests.
 
 Future registry upgrades must support unattended operation across multiple owners and accounts.
 Use versioned steps that can resume safely after interruption.
@@ -311,14 +339,14 @@ The [v0.1.1 parser](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src
 Its [cache](https://github.com/frli4797/imap_sorting_hat/blob/v0.1.1/src/ish/db.py) lacked mailbox identity, UIDVALIDITY, model and provider.
 Current settings, matching dimensions and model names cannot establish the historical provider.
 
-Preserve the [import snapshot](migration.md#preserve-training-history-from-v011) and all available associations, including content without a folder.
-Keep approval evidence and generated vectors separate from the receipt.
+Preserve all available decoded text, selected headers, folder associations, labels, corrections and their origins.
+Include messages without folders and messages that exist only in the cache.
+Keep a record of the source and import result. Report gaps without discarding recoverable history.
 A cross-folder association can mean a copy or a move. Keep its label unresolved until verified.
 Historical evidence cannot authorize a live move.
 
-Follow the [current recovery procedure](migration.md#assess-and-activate-recovered-embeddings) until the redesign ships.
-It requires separate approval for archived vectors. Activating only new messages leaves archived evidence inactive.
-Revoke a prior origin approval before assigning another origin. Changing profiles must not require importing the cache again.
+**Current implementation.** The [archive commands](migration.md#assess-and-activate-recovered-embeddings) still support historical vector verification and activation.
+Do not use these commands for the [planned production migration](roadmap.md#rehearse-the-one-time-v011-migration).
 
 ### Change historical labels without moving mail
 

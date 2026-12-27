@@ -14,7 +14,10 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
 - Define evidence for linking imported and indexed observations of the same message.
   Test [identical content](architecture-decisions.md#handle-identical-messages-and-vectors) across repeat scans, moves, copies and independent deliveries.
   Verify that correcting one delivery leaves the other labels intact.
-- Identify which [legacy checks](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) can retire after the one-time cutover.
+- Apply the [decision to exclude v0.1.1 embeddings](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
+  Identify any account, model or pending request that depends on the current archive workflow.
+- Identify the authoritative records for later corrections and unresolved provider or move claims.
+  Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Define when the first model can train. Handle folders with too few independent input groups for evaluation.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
 - Set an arrival-to-prediction target. Measure time to an eligible move separately.
@@ -43,12 +46,24 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Use this proposed PR order to apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together).
-Keep open design choices visible during [architecture review](architecture-decisions.md#architecture-review-roles).
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after #61–63. The step numbers indicate the proposed PR order.
+Keep PR 4 on hold until the maintainer and Architect agree on its scope, delivery evidence and correction rules.
 
-1. **Train on distinct messages.** Resolve delivery identity and correction rules with the maintainer. Keep identical inputs together during evaluation.
-2. **Implement the selected embedding profile.** Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size) to select the format and size before rebuilding.
-3. **Prioritize arrivals.** Measure delays during background requests and reduce lock contention. Preserve move checks and provider claims.
+| Proposed step | Scope and acceptance criteria |
+| --- | --- |
+| 4. Unify the message library | Separate delivery identity and labels from archive activation. Test that correcting one delivery leaves identical deliveries unchanged. Keep the current training set and provider permissions unchanged. |
+| 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
+| 5. Simplify embedding management | Switch all readers and writers to one registry cache and generation path. Remove legacy vector lookup, verification, activation and separate regeneration. Preserve claims and permission boundaries. |
+| 6. Train on distinct messages | Count each eligible delivery once. Keep identical inputs together across training, threshold selection and final evaluation. Agree on minimum evidence per folder before publication. |
+| 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
+| 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
+| 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
+| 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
+
+**Transition between steps 4 and 5.** Removing the archive activation check alone can let previously inactive labels exclude indexed messages.
+Verify that training and prediction use the same registry vectors before enabling the new training set.
+Test that existing indexing permission cannot send imported history to a provider.
+Reject stale models and approvals. Verify that restarts cannot repeat uncertain requests or moves.
 
 ### Verify unattended sorting after the redesign
 
@@ -75,15 +90,16 @@ Follow the [IMAP decision](architecture-decisions.md#adapt-imap-reads-and-keep-m
 
 ### Rehearse the one-time v0.1.1 migration
 
-Use offline fixtures before the production cutover. Keep the original cache intact for rollback.
+**Caution.** Keep the original private backup intact. Use an offline copy, simulated services and no live mailbox or provider access.
 
-1. Rehearse the [v0.1.1 cache upgrade](migration.md#preserve-training-history-from-v011) on a copy. Verify account isolation with overlapping UIDs.
-2. Reconcile imported messages, labels and corrections. Include examples that exist only in the cache.
-3. Test [embedding recovery](migration.md#assess-and-activate-recovered-embeddings) with missing, conflicting and incompatible vectors. Report any inputs that cannot be rebuilt.
-4. Remove all regenerable embeddings and models from the copy. Rebuild with a simulated provider and no IMAP access.
-5. Verify unchanged history and labels. Restart with a complete cache and unchanged mail. Expect no content downloads or embedding requests.
+1. Run the [one-time history import](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) twice on the same destination. Verify that replay preserves newer corrections without duplicating records.
+2. Reconcile content, filing history, labels and corrections by account. Include unlabelled mail, unresolved associations and messages absent from IMAP.
+   Verify account isolation with overlapping UIDs.
+3. Repeat with missing, valid and conflicting legacy vectors. Verify identical history and an empty embedding cache in each fresh registry.
+4. Rebuild from retained content with a simulated provider. Report inputs that cannot be reconstructed. Verify that labels and corrections survive.
+5. Restart without the legacy cache or script. With unchanged mail and a complete cache, expect zero body downloads and zero embedding requests.
 6. Compare the standalone and registry sorters on the same held-out messages. Count incorrect confident predictions by folder.
-7. Rehearse cutover and rollback with the upgraded registry. Verify routine operation without the legacy cache or import tools.
+7. Rehearse cutover and rollback. Verify restored history, mailbox isolation, permissions and outstanding claims before resuming work.
 
 ### Protect multiple owners and accounts during future upgrades
 
