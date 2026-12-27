@@ -178,12 +178,16 @@ Do not require repeated scans of unrelated history.
 1. Start from a verified mailbox state. Exclude imports, initial discovery, older mail found during catch-up and changes to `UIDVALIDITY`.
 2. Find exactly one disappearance and one new arrival in a different eligible folder.
    The last verified presence must precede the first verified arrival.
+   ISH must have seen the arrival by the first successful check that found the old UID absent.
    Complete the checks within one [time limit](roadmap.md#simplify-embeddings-and-training-before-production-migration) from that last presence. Never extend it on retry.
 3. Match all stored sender, recipient, subject and body fields exactly.
    Reject competing matches or gaps that could hide a match. Expiry cannot resolve earlier ambiguity.
 4. Verify the old UID is absent on two separate successful passes.
    Confirm the new UID is still present and both folder generations are unchanged. Use read-only checks.
 5. Exclude any transition that ISH made or may have made. Withhold a possible ISH destination while the outcome remains uncertain.
+
+If ISH first sees the destination later, keep both independently eligible labels, even after a restart.
+We accept occasional missed corrections to avoid tracking disappearances in case a match appears later.
 
 If ISH saw both copies present together, never infer a correction between them from a later deletion.
 If evidence is incomplete or expires, leave the relationship unresolved.
