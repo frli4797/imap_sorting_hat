@@ -628,22 +628,8 @@ class EmbeddingService:
                     return np.frombuffer(raw, dtype="<f8")
         return None
 
-    def ensure_embedding(self, *, registry, owner, account, binding, msg_hash, message, profile):
-        """Return reused, created or pending for one full decoded message."""
-        vector = self.vector_for(registry=registry, owner=owner, account=account, binding=binding,
-                                 msg_hash=msg_hash, message=message, profile=profile)
-        if vector is not None:
-            return "reused"
-        if not self._remaining:
-            return "pending"
-        results, _ = self.ensure_embeddings(
-            registry=registry, owner=owner, account=account, binding=binding, profile=profile,
-            candidates=[(msg_hash, message, 0)], strict=True,
-        )
-        return results.get(msg_hash, "pending")
-
     def ensure_embeddings(self, *, registry, owner, account, binding, profile, candidates,
-                          generation=None, strict=False):
+                          generation=None):
         """Reuse every verified hit and request one bounded group of distinct misses."""
         if profile not in PROFILES:
             return {}, set()
@@ -665,12 +651,8 @@ class EmbeddingService:
                         elif self._remaining:
                             issues.add("embedding_request_uncertain")
                 except ConflictingVectors:
-                    if strict:
-                        raise
                     issues.add("vector_conflict")
                 except TrainingConflict:
-                    if strict:
-                        raise
                     issues.add("embedding_cache_invalid")
         if not misses or not self._remaining:
             return results, issues

@@ -249,18 +249,21 @@ destination_folders: [Filed/0, Filed/1]
         calls.extend(texts)
         return [[0.5] * 1536]
 
-    assert EmbeddingService().ensure_embedding(**inputs) == "pending"
+    request = dict(inputs)
+    key = request.pop("msg_hash")
+    request["candidates"] = [(key, request.pop("message"), 0)]
+    assert EmbeddingService().ensure_embeddings(**request) == ({}, set())
     service = EmbeddingService(embed=embed, allow_provider=True, limit=1)
-    assert service.ensure_embedding(**inputs) == "created"
+    assert service.ensure_embeddings(**request) == ({key: "created"}, set())
     assert calls[-1] == "new body"
-    assert EmbeddingService().ensure_embedding(**inputs) == "reused"
+    assert EmbeddingService().ensure_embeddings(**request) == ({key: "reused"}, set())
     assert EmbeddingService().vector_for(**inputs)[0] == 0.5
     assert len(calls) == 6
 
     with registry._connect() as db:
         db.execute("UPDATE account_imap_configuration SET settings=? WHERE account_id=?",
                    (json.dumps(dict(host="imap.example.test", username="different@example.test")), account))
-    assert EmbeddingService(embed=embed, allow_provider=True, limit=1).ensure_embedding(**inputs) == "pending"
+    assert EmbeddingService(embed=embed, allow_provider=True, limit=1).ensure_embeddings(**request) == ({}, set())
     assert active_training_profile(registry, "owner", account, binding) is None
     assert main(run) == 1
     assert len(calls) == 6
@@ -284,6 +287,8 @@ def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_write
     message = Message(None, "sender", None, "subject", "new body")
     inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
                   message=message, msg_hash=message.hash(), profile=PROFILE)
+    request = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
+                   generation=revision, candidates=[(message.hash(), message, 0)])
     entered, finish = Event(), Event()
 
     def embed(profile, texts):
@@ -294,17 +299,19 @@ def test_fresh_profile_allows_indexing_and_provider_does_not_hold_registry_write
 
     service = EmbeddingService(embed=embed, allow_provider=True, limit=1)
     with ThreadPoolExecutor() as pool:
-        future = pool.submit(service.ensure_embedding, **inputs)
+        future = pool.submit(service.ensure_embeddings, **request)
         try:
             assert entered.wait(5)
             with registry._connect() as db:
                 db.execute("PRAGMA busy_timeout=100")
                 db.execute("UPDATE accounts SET display_name = 'unrelated write' WHERE id = ?", (other,))
             assert EmbeddingService(embed=lambda *_: pytest.fail("duplicate provider call"),
-                                    allow_provider=True, limit=1).ensure_embedding(**inputs) == "pending"
+                                    allow_provider=True, limit=1).ensure_embeddings(**request) == (
+                {}, {"embedding_request_uncertain"},
+            )
         finally:
             finish.set()
-        assert future.result() == "created"
+        assert future.result() == ({message.hash(): "created"}, set())
 
     assert EmbeddingService().vector_for(**inputs)[0] == 0.25
     activate_new_messages(registry, "owner", account, binding, PROFILE)
@@ -324,6 +331,10 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
     inputs = dict(registry=registry, owner="owner", account=account, binding=binding,
                   message=message, msg_hash=message.hash(), profile=PROFILE)
 
+    key = message.hash()
+    request = dict(registry=registry, owner="owner", account=account, binding=binding, profile=PROFILE,
+                   candidates=[(key, message, 0)])
+
     def interrupted(profile, texts):
         if interrupt:
             raise KeyboardInterrupt
@@ -335,9 +346,9 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
     service = EmbeddingService(embed=interrupted, allow_provider=True, limit=1)
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
-            service.ensure_embedding(**inputs)
+            service.ensure_embeddings(**request)
     else:
-        assert service.ensure_embedding(**inputs) == "pending"
+        assert service.ensure_embeddings(**request) == ({}, {"embedding_request_uncertain"})
         assert active_training_profile(registry, "owner", account, binding) is None
         with registry._connect() as db:
             db.execute("UPDATE legacy_imap_bindings SET username=? WHERE account_id=?",
@@ -348,9 +359,9 @@ def test_unconfirmed_index_request_is_not_rebilled_on_restart(tmp_path, capsys, 
 
     restarted = EmbeddingService(embed=embed, allow_provider=True, limit=1)
     assert restarted.vector_for(**inputs) is None
-    assert restarted.ensure_embedding(**inputs) == "pending"
+    assert restarted.ensure_embeddings(**request) == ({}, {"embedding_request_uncertain"})
     assert update_mailbox_embeddings(
         registry, "owner", account, binding, PROFILE, "acknowledge-uncertain",
     ) == {"released": 1}
-    assert restarted.ensure_embedding(**inputs) == "created"
+    assert restarted.ensure_embeddings(**request) == ({key: "created"}, set())
     assert restarted.vector_for(**inputs)[0] == 0.5

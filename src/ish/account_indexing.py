@@ -11,7 +11,7 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, Protoco
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .account_registry import ensure_archive_input_index
-from .embedding_recovery import ConflictingVectors
+from .embedding_recovery import EmbeddingService, openai_provider, training_profile_selection
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id
@@ -362,7 +362,7 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
 
 
 def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile,
-                        ensure_embedding, ensure_embeddings):
+                        ensure_embeddings):
     """Retry a bounded queue and invalidate completions when activation changes."""
     profile_args = registry, owner, account, binding
     selection = select_profile(*profile_args) if select_profile else None
@@ -379,24 +379,18 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                    ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
                    LEFT JOIN index_embedding_priority p ON p.scope=c.scope AND p.hash=c.hash
                    WHERE c.scope=? AND COALESCE(e.completed, 0)=0"""
-        if ensure_embeddings is not None:
-            # Give each lane space in the sample so blocked inputs cannot hide another lane.
-            pending = db.execute(
-                f"""WITH pending AS ({queue})
-                    SELECT hash, payload, priority FROM (
-                        SELECT * FROM pending WHERE priority=0 ORDER BY attempted, hash LIMIT ?
-                    ) UNION ALL SELECT hash, payload, priority FROM (
-                        SELECT * FROM pending WHERE priority=1 ORDER BY attempted, hash LIMIT ?
-                    ) UNION ALL SELECT hash, payload, priority FROM (
-                        SELECT * FROM pending WHERE priority=2 ORDER BY attempted, hash LIMIT ?
-                    )""",
-                (profile, generation, scope, POLL_EMBEDDINGS_PER_PASS, POLL_EMBEDDINGS_PER_PASS, _EMBEDDING_QUEUE),
-            ).fetchall()
-        else:
-            pending = [(key, payload, priority) for key, payload, priority, _ in db.execute(
-                f"{queue} ORDER BY priority, attempted, c.hash LIMIT ?",
-                (profile, generation, scope, EMBEDDINGS_PER_PASS),
-            )]
+        # Give each lane space in the sample so blocked inputs cannot hide another lane.
+        pending = db.execute(
+            f"""WITH pending AS ({queue})
+                SELECT hash, payload, priority FROM (
+                    SELECT * FROM pending WHERE priority=0 ORDER BY attempted, hash LIMIT ?
+                ) UNION ALL SELECT hash, payload, priority FROM (
+                    SELECT * FROM pending WHERE priority=1 ORDER BY attempted, hash LIMIT ?
+                ) UNION ALL SELECT hash, payload, priority FROM (
+                    SELECT * FROM pending WHERE priority=2 ORDER BY attempted, hash LIMIT ?
+                )""",
+            (profile, generation, scope, POLL_EMBEDDINGS_PER_PASS, POLL_EMBEDDINGS_PER_PASS, _EMBEDDING_QUEUE),
+        ).fetchall()
         db.executemany(
             """INSERT INTO index_embeddings (scope, hash, profile, generation, attempted) VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(scope, hash, profile, generation) DO UPDATE SET attempted=excluded.attempted""",
@@ -413,21 +407,6 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                 candidates=[(key, Message(None, *json.loads(payload)), priority)
                             for key, payload, priority in pending],
             )
-        except ConfigurationError:
-            issues.add("embedding_credential_rejected")
-        except Exception:
-            issues.add("embedding_request_failed")
-    for key, payload, _ in pending if ensure_embedding is not None else ():
-        if select_profile(*profile_args) != selection:
-            break
-        try:
-            message = Message(None, *json.loads(payload))
-            results[key] = ensure_embedding(
-                registry=registry, owner=owner, account=account, binding=binding,
-                msg_hash=message.hash(), message=message, profile=profile,
-            )
-        except ConflictingVectors:
-            issues.add("vector_conflict")
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
         except Exception:
@@ -460,23 +439,13 @@ def _embedding_counts(registry, scope, selection, counts):
     return counts | {"pending": count}
 
 
-def recovery_adapter(*, key_file=None, limit=0, batch=False):
-    """Wire the sibling service with an optional explicitly bounded provider."""
-    try:
-        from .embedding_recovery import EmbeddingService, training_profile_selection
-    except ModuleNotFoundError as exc:
-        if exc.name != f"{__package__}.embedding_recovery":
-            raise
-        if key_file:
-            raise PreviewError("embedding_service_unavailable") from None
-        return None, None
+def recovery_adapter(*, key_file=None, limit=0):
+    """Select the active profile and process a batch with optional provider access."""
     if key_file:
-        from .embedding_recovery import openai_provider
-
         service = EmbeddingService(prepare=openai_provider(key_file), allow_provider=True, limit=limit)
     else:
         service = EmbeddingService()
-    return training_profile_selection, service.ensure_embeddings if batch else service.ensure_embedding
+    return training_profile_selection, service.ensure_embeddings
 
 
 def retry_unreadable(registry, owner, account):
@@ -492,7 +461,7 @@ def retry_unreadable(registry, owner, account):
 
 
 def index_account(registry, owner, account, *, connection=account_connection,
-                  select_profile=None, ensure_embedding=None, ensure_embeddings=None):
+                  select_profile=None, ensure_embeddings=None):
     """Index without opening embedding credentials or authorizing mailbox changes."""
     service = AccountConfigurationService(registry)
     try:
@@ -530,7 +499,7 @@ def index_account(registry, owner, account, *, connection=account_connection,
                             failed.add(name)
                             errors.append(exc.code)
             embeddings, embedding_issues = _process_embeddings(
-                registry, owner, account, scope, binding, revision, select_profile, ensure_embedding, ensure_embeddings,
+                registry, owner, account, scope, binding, revision, select_profile, ensure_embeddings,
             )
             backlog |= bool(embeddings["pending"] and (embeddings.get("created") or embeddings.get("reused")))
             errors.extend(embedding_issues)
