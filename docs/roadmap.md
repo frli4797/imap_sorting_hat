@@ -8,6 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 4. Unify the message library
 
+Review the [implementation draft](https://github.com/frli4797/imap_sorting_hat/pull/65).
 Keep indexed labels on mailbox observations and retain imported labels independently of archive activation.
 Evaluate proposed folder corrections from ordinary index passes.
 Use two complete passes to check absence and confirm the replacement.
