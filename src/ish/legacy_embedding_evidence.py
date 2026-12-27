@@ -11,6 +11,11 @@ from .training_library import TrainingConflict
 from .training_vectors import inspect_vector
 
 
+def archive_bytes_match(raw, digest):
+    """Check that the original vector bytes still match the approved fingerprint."""
+    return type(raw) is bytes and hashlib.sha256(raw).hexdigest() == digest
+
+
 def decode_archive_vector(raw, dimension):
     """Treat malformed and unsupported archived vectors as unavailable."""
     if len(raw) < dimension:
@@ -59,7 +64,7 @@ def record_archive_evidence(db, library, profile, expected_scope, evidence):
             "SELECT data FROM training_embeddings WHERE library_id=? AND msg_hash=? AND profile=?",
             (library, key, source),
         ).fetchone()
-        if (not raw or record.get("sha256") != hashlib.sha256(raw[0]).hexdigest()
+        if (not raw or not archive_bytes_match(raw[0], record.get("sha256"))
                 or decode_archive_vector(raw[0], profile.dimension) is None):
             raise TrainingConflict("Evidence does not identify a decodable archive record.")
         content = db.execute(
@@ -86,16 +91,24 @@ def record_archive_evidence(db, library, profile, expected_scope, evidence):
 
 
 def archive_evidence_fingerprint(db, library, profile):
-    """Fingerprint approved provenance independently of labels and generated vectors."""
+    """Fingerprint approvals and whether their original bytes still match."""
     rows = db.execute(
-        """SELECT msg_hash, source_profile, digest, input_digest, reference
-           FROM archive_embedding_attestations WHERE library_id=? AND profile=?
-           ORDER BY msg_hash, source_profile""", (library, profile.id),
+        """SELECT a.msg_hash, a.source_profile, a.digest, a.input_digest, a.reference, e.data
+           FROM archive_embedding_attestations a
+           LEFT JOIN training_embeddings e ON e.library_id=a.library_id AND e.msg_hash=a.msg_hash
+             AND e.profile=a.source_profile
+           WHERE a.library_id=? AND a.profile=? ORDER BY a.msg_hash, a.source_profile""",
+        (library, profile.id),
     )
     fingerprint = hashlib.sha256()
-    for row in rows:
-        fingerprint.update(json.dumps(row).encode("utf-8"))
-    return fingerprint.hexdigest()
+    damaged = False
+    for key, source, digest, input_digest, reference, raw in rows:
+        fingerprint.update(json.dumps((key, source, digest, input_digest, reference)).encode("utf-8"))
+        if not archive_bytes_match(raw, digest):
+            # Missing and mismatched bytes are both unavailable. Keep one stable identity until repaired.
+            fingerprint.update(b":unavailable")
+            damaged = True
+    return fingerprint.hexdigest(), damaged
 
 
 def legacy_archive_evidence_matches(db, scope, library, snapshot, profile):

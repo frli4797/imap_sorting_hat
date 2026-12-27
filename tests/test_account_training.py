@@ -482,3 +482,49 @@ def test_failed_archive_activation_invalidates_only_the_active_changed_evidence(
         EmbeddingRecovery(restarted, "owner", account, recovery.snapshot, PROFILE).activate()
     assert training_profile_selection(restarted, "owner", account, binding) == generation
     assert trainer.report() == good_new_only
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+@pytest.mark.parametrize("legacy_audit", [False, True], ids=("fingerprinted", "pre_upgrade"))
+def test_active_archive_with_damaged_approved_bytes_invalidates_only_once(
+    tmp_path, monkeypatch, capsys, damage, legacy_audit,
+):
+    """Fence the old model even when the approval row survives damaged evidence."""
+    from ish.account_training import AccountTraining
+    from ish.embedding_recovery import current_training_binding, training_profile_selection
+    from ish.training_library import TrainingConflict
+
+    registry, account, recovery = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    binding = current_training_binding(registry, "owner", account)
+    trainer = AccountTraining(registry, "owner", account, clock=lambda: 100)
+    assert trainer.run(force=True)["status"] == "published"
+    selection = training_profile_selection(registry, "owner", account, binding)
+    with registry._connect() as db:
+        library, key, source, data = db.execute(
+            """SELECT a.library_id, a.msg_hash, a.source_profile, e.data
+               FROM archive_embedding_attestations a
+               JOIN training_embeddings e ON e.library_id=a.library_id AND e.msg_hash=a.msg_hash
+                    AND e.profile=a.source_profile
+               JOIN training_labels l ON l.library_id=a.library_id AND l.msg_hash=a.msg_hash
+               WHERE l.state='imported' ORDER BY a.msg_hash LIMIT 1"""
+        ).fetchone()
+        approvals = db.execute("SELECT * FROM archive_embedding_attestations ORDER BY msg_hash").fetchall()
+        if legacy_audit:
+            db.execute("UPDATE training_embedding_audit SET details=json_remove(details, '$.evidence') WHERE action='activate'")
+        if damage == "missing":
+            db.execute("DELETE FROM training_embeddings WHERE library_id=? AND msg_hash=? AND profile=?",
+                       (library, key, source))
+        else:
+            changed = data[:-1] + bytes([data[-1] ^ 1])
+            db.execute("UPDATE training_embeddings SET data=? WHERE library_id=? AND msg_hash=? AND profile=?",
+                       (changed, library, key, source))
+
+    for _ in range(2):
+        restarted = type(registry)(registry.path)
+        with pytest.raises(TrainingConflict, match="integrity"):
+            EmbeddingRecovery(restarted, "owner", account, recovery.snapshot, PROFILE).activate()
+        assert training_profile_selection(restarted, "owner", account, binding) == (PROFILE, selection[1] + 1)
+        assert AccountTraining(restarted, "owner", account, clock=lambda: 101).report()["status"] == "no_compatible_model"
+    with restarted._connect(read_only=True) as db:
+        assert db.execute("SELECT * FROM archive_embedding_attestations ORDER BY msg_hash").fetchall() == approvals
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)

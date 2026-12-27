@@ -827,7 +827,8 @@ Assessment, verification and activation require no network. Activation makes
 verified vectors available for indexing, training, Preview and automatic sorting.
 Repeat the same archive activation to check the approved evidence.
 If the evidence is unchanged, the compatible model and training schedule stay in use.
-If the active evidence changes, the prior model becomes incompatible even if activation fails.
+If active approvals change or approved bytes fail integrity checks, the prior model becomes incompatible.
+This applies even if activation reports a failure.
 Run training to publish a model for the current selection.
 An approved archive record can supply a vector for another message with the same provider input.
 For example, the body-only profile can match messages with different sender headers.

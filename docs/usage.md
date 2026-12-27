@@ -141,7 +141,7 @@ The indexer checks the vector for each arrival, including mail with previously c
 Each pass also rechecks a group of completed inputs. Recovery uses the stored message text.
 A missing vector for older mail can take several passes to appear in the pending count.
 Run a pass without provider authorization to check pending work.
-Invalid cache records remain pending while the index processes valid inputs.
+The embedding queue leaves invalid records pending and processes its valid inputs.
 
 | Result | Operator action |
 | --- | --- |

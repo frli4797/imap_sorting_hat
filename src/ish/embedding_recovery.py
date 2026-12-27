@@ -17,7 +17,7 @@ from .account_registry import ensure_archive_input_index
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
 from .index_library import matches_index_content_key
 from .legacy_embedding_evidence import (
-    archive_evidence_fingerprint, archive_source_matches, decode_archive_vector,
+    archive_bytes_match, archive_evidence_fingerprint, archive_source_matches, decode_archive_vector,
     legacy_archive_evidence_matches, load_archive_evidence, record_archive_evidence,
 )
 from .message import Message
@@ -116,7 +116,7 @@ def _approved(db, library, profile, text, input_digest):
     selected = None
     for key, source, expected, raw, *content in rows:
         message = Message(None, *content)
-        if (type(raw) is not bytes or not archive_source_matches(source, profile) or _digest(raw) != expected
+        if (not archive_source_matches(source, profile) or not archive_bytes_match(raw, expected)
                 or message.hash() != key or not has_embedding_input(message, profile)
                 or profile.text(message) != text):
             raise TrainingConflict("An attested embedding failed integrity or exact input checks.")
@@ -311,11 +311,13 @@ class EmbeddingRecovery:
         failure = None
         with AccountConfigurationService(self.registry).write_lock(self.owner, self.account), \
                 self._transaction(write=True) as (db, library, _, scope):
-            evidence = archive_evidence_fingerprint(db, library, self.profile)
+            evidence, damaged = archive_evidence_fingerprint(db, library, self.profile)
             changed = scope.profile == self.profile.id and scope.archive_enabled and not self._same_evidence(
-                db, scope.id, library, evidence,
+                db, scope.id, library, evidence, damaged,
             )
             try:
+                if damaged:
+                    raise TrainingConflict("Approved archive bytes failed integrity checks.")
                 count = self._eligible_vectors(db, library, scope.id)
             except TrainingConflict as exc:
                 if not changed:
@@ -344,7 +346,7 @@ class EmbeddingRecovery:
             raise TrainingConflict("There are no verified, eligible vectors for this profile.")
         return count
 
-    def _same_evidence(self, db, scope, library, evidence):
+    def _same_evidence(self, db, scope, library, evidence, damaged):
         """Compare approval provenance without using the current corpus size."""
         previous = db.execute(
             """SELECT details FROM training_embedding_audit WHERE scope_id=? AND profile=? AND action IN ('activate', 'evidence-invalidated')
@@ -354,7 +356,7 @@ class EmbeddingRecovery:
             details = json.loads(previous[0])
             if "evidence" in details:
                 return details.get("snapshot") == self.snapshot and details["evidence"] == evidence
-        return legacy_archive_evidence_matches(db, scope, library, self.snapshot, self.profile)
+        return not damaged and legacy_archive_evidence_matches(db, scope, library, self.snapshot, self.profile)
 
     def deactivate(self, *, revoke=False):
         """Deactivate a profile and optionally revoke archive attestations."""
