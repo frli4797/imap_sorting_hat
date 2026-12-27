@@ -10,11 +10,11 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 Implement the approved design in [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
 Have the Enterprise Architect review the revised implementation and tests before merge.
-Keep labels on [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
+Keep labels on [mailbox observations](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
 Preserve filing decisions without reconstructing each message's movements.
 
 - Assess each destination independently. Exclude known or possible ISH placements across registrations of the same mailbox.
-- Propose a [correction](architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
+- Propose a [correction](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
   Keep proposals read-only. Preserve independently eligible labels when a link is uncertain.
   If ISH first sees the destination after the first verified source absence, skip the correction.
   Test that both eligible labels survive a restart without a new proposal.
@@ -22,7 +22,7 @@ Preserve filing decisions without reconstructing each message's movements.
   Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
 - Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
   Verify that a later independent filing can supply a label after an ISH move.
-- Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
+- Apply the [complexity review](https://github.com/frli4797/imap_sorting_hat/blob/4167b1a7127c5b571863f101371eae22ecdc08cc/docs/architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
   Compare the revision with its base and explain what changed since the first draft.
   Account for fields and update rules that replace the five proposed tables.
   Compare database writes and poll time for sparse and dense folders.
