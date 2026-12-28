@@ -6,16 +6,16 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 6. Design training on eligible observations
+### PR 6. Train on eligible observations
 
-**Design review only.** Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
-Review the Architect's proposal with the Enterprise Architect and maintainer before implementation.
+**Implementation in progress.** Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
 Require [10 distinct eligible messages per destination](architecture-decisions.md#select-destinations-for-each-training-run) at each training run.
 Keep [sorting to existing valid destinations](architecture-decisions.md#keep-sorting-when-a-destination-is-added) when a user adds a folder.
 
-- Propose a deterministic grouped split that keeps established folders available when a new folder has too little evidence.
+- [Reconsider deferred destinations](architecture-decisions.md#reconsider-deferred-destinations) and flag repeated deferrals.
+- Protect established destinations when trying another grouped split.
 - Check how often ordinary polls can verify [inferred corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes) within five minutes of the last verified presence.
-  Agree on the evidence window before implementation. Five minutes is a candidate.
+  Evaluate five minutes with offline fixtures before selecting the evidence window.
 - Identify obsolete production paths and tests. Compare code, tests and [database complexity](architecture-decisions.md#compare-database-complexity).
 
 ### Simplify embeddings and training before production migration
@@ -63,6 +63,8 @@ Apply the [simplification principles](architecture-decisions.md#simplify-code-an
 3. Test an empty folder, nine eligible messages, ten with one input group, and ten with a feasible split.
    Verify that only the last case qualifies. Check automatic inclusion on the next successful training run.
 4. Report deferred folders and reasons. Verify that fewer than two qualifying folders prevent a new publication.
+   Repeat training after a restart. Verify that another split can include a previously deferred folder.
+   Check that unresolved conflicts stay visible without displacing established destinations or splitting identical inputs.
 5. Add a destination between polls. Check uninterrupted Preview and sorting to existing valid folders before and after indexing.
    Verify that removal, changed `UIDVALIDITY`, revoked permission and stale approvals still block unsafe moves.
 6. Preserve a compatible model and its due time after a failed fit. Verify that only a successful replacement enables new predictions.

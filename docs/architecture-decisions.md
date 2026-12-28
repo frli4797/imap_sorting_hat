@@ -267,7 +267,7 @@ Do not require repeated scans of unrelated history.
 2. Find exactly one disappearance and one new arrival in a different eligible folder.
    The last verified presence must precede the first verified arrival.
    ISH must have seen the arrival by the first successful check that found the old UID absent.
-   Complete the checks within one [time limit](roadmap.md#pr-6-design-training-on-eligible-observations) from that last presence. Never extend it on retry.
+   Complete the checks within one [time limit](roadmap.md#pr-6-train-on-eligible-observations) from that last presence. Never extend it on retry.
 3. Match all stored sender, recipient, subject and body fields exactly.
    Reject competing matches or gaps that could hide a match. Expiry cannot resolve earlier ambiguity.
 4. Verify the old UID is absent on two separate successful passes.
@@ -413,6 +413,25 @@ Aim to hold out about 25% of examples. Keep groups intact even if the resulting 
 Report each deferred folder, its message and group counts, and the reason for exclusion.
 If fewer than two folders qualify, skip publication. Reconsider all folders automatically at the next run.
 Derive eligibility from the library. Avoid per-folder settings, stored readiness flags and new tables.
+
+#### Reconsider deferred destinations
+
+Reassess every configured destination on each training run.
+Report insufficient messages, missing vectors and insufficient input groups separately from split conflicts.
+An unsuccessful split does not prove that no valid split exists.
+
+Use the last compatible training report to identify previously deferred folders, including after a restart.
+Compare the same mailbox, profile generation, folder name and `UIDVALIDITY`.
+Flag a second consecutive deferral and show the current reason, eligible message count and input group count.
+Report deferrals even when no model can be published.
+Without a comparable report, show the current outcome and leave the previous outcome unknown.
+Keep the last publication intact if training skips publication or fails.
+
+Give qualifying deferred folders priority over other new folders.
+If the split still excludes one, try one deterministic alternative that assigns its input groups first.
+Keep the alternative only if it helps deferred folders, preserves established qualifying destinations and covers at least as many folders.
+Keep identical inputs together in both attempts. Use only filing counts and group membership to choose the split.
+Never use evaluation scores to choose a partition.
 
 ### Keep sorting when a destination is added
 
