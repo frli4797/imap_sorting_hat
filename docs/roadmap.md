@@ -6,6 +6,15 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### PR 5b. Review and simplify persistence
+
+Replace generation-specific completion rows with one outstanding queue per mailbox.
+Check up to 64 stored content keys per ordinary poll to discover and repair missing vectors.
+Preserve pending urgency, provider claims, move claims and current training selection.
+Use the [stored facts decision](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
+Compare fresh and upgraded synthetic registries against [#69](https://github.com/frli4797/imap_sorting_hat/pull/69).
+Verify interruption, restart, repeated profile changes and bounded arrival work before completing review.
+
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
@@ -48,32 +57,6 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
 Complete [PR 5b](#pr-5b-review-and-simplify-persistence) before starting PR 6.
-
-#### PR 5b. Review and simplify persistence
-
-Use the registry after [#69](https://github.com/frli4797/imap_sorting_hat/pull/69) as the baseline.
-Apply the [decision on stored facts](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
-Keep the current training selection and correction rules throughout this step.
-
-1. Compare fresh and upgraded registries with the same features enabled. Count the standalone cache separately.
-2. Inventory every registry table. Record its purpose, authoritative data, writers, dependencies, recovery behavior and retirement conditions.
-3. Identify which facts ISH stores twice. Trace what happens when one copy disappears or becomes stale.
-4. Select one change if the evidence shows it simplifies maintenance or recovery. Explain what to keep or defer.
-5. Agree on the scope with the Architect and maintainer before implementation. Remove superseded paths and their dedicated tests together.
-
-**First candidate.** Measure how many completion records remain in `index_embeddings` after repeated profile changes and rebuilds.
-Check which operations still read or update older generations. Verify whether they serve any restart or recovery purpose.
-Distinguish these scheduling records from verified vectors, arrival priorities and unresolved provider claims.
-
-Include folder coverage, gaps, unreadable messages, provider limits and mailbox identity in the inventory.
-Preserve their separate recovery rules unless the evidence supports a change.
-Keep independent imported and indexed records. Defer removal of [obsolete migration tables](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) until verified cutover and rollback checks.
-
-**Acceptance.** Report the inventory and the agreed decision. If no change justifies its cost, document the evidence and retain the schema.
-For any change, compare database growth, writes and recovery steps using equivalent offline fixtures.
-Test upgrades, interruption, replay and warm restart. Verify account isolation, preserved messages, labels and corrections, compatible publications and arrival priority.
-Compare training examples, mailbox operations and provider requests. Verify that upgrades grant no new permissions.
-Verify that unresolved provider and move claims survive without automatic retries.
 
 #### Steps after PR 5b
 

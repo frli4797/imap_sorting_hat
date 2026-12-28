@@ -63,18 +63,12 @@ _SCHEMA = (
         PRIMARY KEY (scope, folder), FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
     """CREATE TABLE IF NOT EXISTS index_embedding_priority (
-        scope INTEGER NOT NULL, hash TEXT NOT NULL, priority INTEGER NOT NULL,
+        scope INTEGER NOT NULL, hash TEXT NOT NULL, priority INTEGER NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (scope, hash),
         FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash)
     ) WITHOUT ROWID""",
-    """CREATE TABLE IF NOT EXISTS index_embeddings (
-        scope INTEGER NOT NULL, hash TEXT NOT NULL, profile TEXT NOT NULL, generation INTEGER NOT NULL,
-        attempted REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
-        PRIMARY KEY (scope, hash, profile, generation)
-    )""",
-    """CREATE INDEX IF NOT EXISTS index_embeddings_by_status
-       ON index_embeddings(scope, profile, generation, completed, attempted, hash)""",
+    """CREATE INDEX IF NOT EXISTS index_embedding_priority_by_turn
+       ON index_embedding_priority(scope, priority, turn, hash)""",
 
 )
 
@@ -526,16 +520,18 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
             prioritize_embedding(db, scope, key, 1)
 
 
-def prioritize_embedding(db, scope, key, priority):
-    """Promote work and recheck stored exact-input availability for a new arrival."""
-    if priority == 0:
-        db.execute(
-            "UPDATE index_embeddings SET completed=0 WHERE scope=? AND hash=? AND completed=1",
-            (scope, key),
-        )
-    db.execute("""INSERT INTO index_embedding_priority VALUES (?, ?, ?)
-                  ON CONFLICT(scope, hash) DO UPDATE SET priority=MIN(priority, excluded.priority)""",
-               (scope, key, priority))
+def prioritize_embedding(db, scope, key, priority, *, retry=False):
+    """Add or promote a key at its lane's tail, preserving duplicate enqueue order."""
+    db.execute(
+        """INSERT INTO index_embedding_priority (scope, hash, priority, turn)
+           VALUES (?, ?, ?, 1 + COALESCE((
+               SELECT turn FROM index_embedding_priority WHERE scope=? AND priority=?
+               ORDER BY turn DESC, hash DESC LIMIT 1
+           ), 0))
+           ON CONFLICT(scope, hash) DO UPDATE SET priority=excluded.priority, turn=excluded.turn
+           WHERE excluded.priority < index_embedding_priority.priority OR ?""",
+        (scope, key, priority, scope, priority, retry),
+    )
 
 
 def cached_messages(db, scope, folder, validity, newest, uids):

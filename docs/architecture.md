@@ -236,8 +236,11 @@ The indexer uses the same queue for one input or many within one account and pro
 It checks verified vectors first. It offers remaining arrivals before corrections and history.
 If capacity remains, one request can include inputs from several priorities.
 It counts long inputs with a packaged tokenizer and sends the original profile text.
-The indexer checks each new arrival, including copies of completed inputs.
-Each pass also rechecks up to 64 completed inputs, starting with the oldest checks.
+The indexer queues newly observed inputs and promotes repeat arrivals.
+Each poll also scans up to 64 content keys from a saved cursor.
+It queues indexed inputs that lack a verified vector.
+The index retains only outstanding keys. Each priority lane uses insertion and retry order.
+The cursor restarts on a profile change. Outstanding keys keep their priority.
 The indexer uses stored message text to reopen missing or damaged vectors.
 Repairs of older inputs use background provider capacity.
 Claims bind each provider request to the exact input and cache state.

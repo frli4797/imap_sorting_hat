@@ -138,8 +138,13 @@ For long inputs, it counts tokens locally with the packaged tokenizer.
 Indexing and cached sorting continue during a provider wait.
 
 The indexer checks the vector for each arrival, including mail with previously completed content.
-Each pass also rechecks a group of completed inputs. Recovery uses the stored message text.
-A missing vector for older mail can take several passes to appear in the pending count.
+Each pass also checks up to 64 stored content keys. Recovery uses the stored message text.
+Read `embeddings.pending` for known outstanding keys.
+Check `embeddings.discovery_complete` to see whether the first sweep finished for the selected profile.
+Zero pending with an incomplete sweep can still hide older work.
+A complete first sweep can still find damage on later passes.
+Mailbox coverage is separate from embedding discovery.
+At 30 seconds per poll, discovery takes about 16 minutes for 2,000 keys and 125 minutes for 16,000 keys.
 Run a pass without provider authorization to check pending work.
 The embedding queue leaves invalid records pending and processes its valid inputs.
 

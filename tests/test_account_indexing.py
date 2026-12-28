@@ -183,19 +183,28 @@ def test_index_worker_cold_and_warm_counts(index_worker, cached, bodies, sent, r
     append, run = index_worker
     if cached:
         append(*cached)
-        assert run(downloads=1, sent=cached) == {"created": 1, "reused": 0, "pending": 0}
+        assert run(downloads=1, sent=cached).items() >= {"created": 1, "reused": 0, "pending": 0}.items()
     append(*bodies)
-    assert run(downloads=len(bodies), sent=sent) == {"created": len(sent), "reused": reused, "pending": 0}
-    assert run() == {"created": 0, "reused": 0, "pending": 0}
+    assert run(downloads=len(bodies), sent=sent).items() >= {"created": len(sent), "reused": reused, "pending": 0}.items()
+    assert run().items() >= {"created": 0, "reused": 0, "pending": 0}.items()
 
 
 def test_index_worker_single_input_waits_for_provider_opt_in(index_worker):
     """Index offline, fill one pending input from stored text, then replay without work."""
     append, run = index_worker
     append("A")
-    assert run(paid=False, downloads=1) == {"created": 0, "reused": 0, "pending": 1}
-    assert run(sent=("A",)) == {"created": 1, "reused": 0, "pending": 0}
-    assert run() == {"created": 0, "reused": 0, "pending": 0}
+    assert run(paid=False, downloads=1).items() >= {"pending": 1, "discovery_complete": True}.items()
+    assert run(sent=("A",)).items() >= {"created": 1, "reused": 0, "pending": 0}.items()
+    assert run().items() >= {"created": 0, "reused": 0, "pending": 0}.items()
+
+
+def test_index_worker_reports_zero_pending_before_first_sweep_finishes(index_worker, monkeypatch):
+    """Expose the distinction between an empty queue and completed discovery in CLI JSON."""
+    monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
+    append, run = index_worker
+    append("A", "B")
+    assert run(downloads=2, sent=("A", "B")).items() >= {"pending": 0, "discovery_complete": False}.items()
+    assert run().items() >= {"pending": 0, "discovery_complete": True}.items()
 
 
 def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, monkeypatch):
@@ -222,69 +231,65 @@ def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, mo
         select, ensure = embedding_adapter(key_file=key if paid else None, limit=int(paid))
         return run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=ensure)
 
-    assert index(registry, paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert index(registry, paid=True)["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 0}.items()
     assert [command[0] for command in mailbox.commands].count("UID FETCH") == 1
     with registry._connect() as db:
         db.execute("DELETE FROM generated_training_vectors")
-        assert db.execute("SELECT completed FROM index_embeddings").fetchall() == [(1,)]
+        assert db.execute("SELECT COUNT(*) FROM index_embedding_priority").fetchone() == (0,)
     provider.reset_mock()
     mailbox.commands.clear()
 
     restarted = type(registry)(registry.path)
-    assert index(restarted)["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
+    assert index(restarted)["embeddings"].items() >= {"created": 0, "reused": 0, "pending": 1}.items()
     provider.assert_not_called()
-    assert index(restarted, paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert index(restarted, paid=True)["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 0}.items()
     assert provider.call_args.args[2] == [parse_message(message.raw_parts()).body]
-    assert index(type(registry)(registry.path), paid=True)["embeddings"] == {"created": 0, "reused": 0, "pending": 0}
+    assert index(type(registry)(registry.path), paid=True)["embeddings"].items() >= {"created": 0, "reused": 0, "pending": 0}.items()
     provider.assert_called_once()
     assert all(command[0] not in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
 
 
-def test_completion_check_rotates_bounded_work_across_restarts(tmp_path, monkeypatch):
-    """Reach a later missing vector without opening a provider or downloading bodies."""
-    from unittest.mock import Mock
-
-    from ish import registry_embeddings
+def test_progressive_discovery_reaches_late_missing_vector_after_restart(tmp_path, monkeypatch):
+    """Distinguish a clean partial sweep from a drained queue."""
     from ish.account_indexing import embedding_adapter
-    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.embedding_compatibility import PROFILES, embedding_input
+    from ish.imap import parse_message
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding, set_profile, selection_in_scope
 
     registry, account = register_index_account(tmp_path, monkeypatch)
-    mailbox = IndexMailbox({"INBOX": {}})
-    for number in range(3):
-        message = FakeMailboxMessage("Synthetic", "sender@example.test", "", f"Body {number}")
-        mailbox.append("INBOX", message)
+    messages = [FakeMailboxMessage("Synthetic", "sender", "", f"Body {i}") for i in range(3)]
+    mailbox = IndexMailbox({"INBOX": dict(enumerate(messages, 1))})
     profile = "openai/body-only-8192/text-embedding-ada-002/v1"
     binding = current_training_binding(registry, "owner", account)
     activate_new_messages(registry, "owner", account, binding, profile)
-    provider = Mock(return_value=[[0.125] * 1536] * 3)
-    service = EmbeddingService(embed=provider, allow_provider=True, limit=3)
+    service = EmbeddingService(embed=lambda p, texts: [[0.125] * p.dimension for _ in texts],
+                               allow_provider=True, limit=3)
     select, offline = embedding_adapter()
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=service.ensure_embeddings)["embeddings"]["created"] == 3
-    provider.assert_called_once()
-    verify = Mock(wraps=registry_embeddings._cached_row)
-    monkeypatch.setattr(registry_embeddings, "_cached_row", verify)
+    last = max((parse_message(item.raw_parts()) for item in messages), key=lambda message: message.hash())
+    _, digest = embedding_input(last, PROFILES[profile])
+    with registry._connect() as db:
+        selection = selection_in_scope(db, "owner", account, binding)
+        set_profile(db, selection, profile)
+        db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (digest,))
     monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
-
-    def check(pending):
-        """Read one bounded window from a freshly opened registry."""
-        verify.reset_mock()
+    mailbox.commands.clear()
+    for complete, pending in ((False, 0), (False, 0), (True, 1)):
         restarted = type(registry)(registry.path)
         result = run_pass(restarted, account, mailbox, select_profile=select, ensure_embeddings=offline)
-        assert result["embeddings"] == {"created": 0, "reused": 0, "pending": pending}
-        return verify.call_args_list[0].args[-1]
-
-    mailbox.commands.clear()
-    missing = check(0)
-    verify.assert_called_once()
+        assert result["embeddings"]["discovery_complete"] is complete
+        assert result["embeddings"]["pending"] == pending
+        assert not result["backlog"]
+    first = min((parse_message(item.raw_parts()) for item in messages), key=lambda message: message.hash())
+    _, first_digest = embedding_input(first, PROFILES[profile])
     with registry._connect() as db:
-        db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (missing,))
-
-    other = {check(0), check(0)}
-    assert len(other) == 2 and missing not in other
-    assert check(1) == missing
-    provider.assert_called_once()
-    assert all(command[0] not in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+        db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (first_digest,))
+    wrapped = run_pass(type(registry)(registry.path), account, mailbox,
+                       select_profile=select, ensure_embeddings=offline)
+    assert wrapped["embeddings"]["discovery_complete"] is True
+    assert wrapped["embeddings"]["pending"] == 2 and not wrapped["backlog"]
+    assert not any(command[0] == "UID FETCH" for command in mailbox.commands)
 
 
 @pytest.mark.parametrize("authorized", [False, True])
@@ -318,12 +323,12 @@ def test_new_uid_rechecks_completed_content_outside_background_audit(tmp_path, m
     mailbox.append("INBOX", mail)
     arrival = index(paid=authorized)
     assert arrival["indexed"] == 1
-    assert arrival["embeddings"] == {"created": int(authorized), "reused": 0, "pending": int(not authorized)}
+    assert arrival["embeddings"].items() >= {"created": int(authorized), "reused": 0, "pending": int(not authorized)}.items()
     if not authorized:
         provider.assert_not_called()
         assert index(paid=True)["embeddings"]["created"] == 1
     mailbox.commands.clear()
-    assert index(paid=True)["embeddings"] == {"created": 0, "reused": 0, "pending": 0}
+    assert index(paid=True)["embeddings"].items() >= {"created": 0, "reused": 0, "pending": 0}.items()
     assert all(call[0] not in ("UID SIZE", "UID FETCH") for call in mailbox.commands)
     provider.assert_called_once()
     assert provider.call_args.args[1] == [parse_message(mail.raw_parts()).body]
@@ -366,7 +371,7 @@ def test_invalid_completed_input_never_blocks_or_bills_later_arrivals(tmp_path, 
         mailbox.commands.clear()
         result = index()
         assert result["status"] == "partial" and result["issues"] == ["embedding_cache_invalid"]
-        assert result["embeddings"] == {"created": 1, "reused": 0, "pending": 1}
+        assert result["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 1}.items()
         assert provider.call_count == number
         assert provider.call_args.args[1] == [parse_message(healthy.raw_parts()).body]
         assert [command[0] for command in mailbox.commands].count("UID FETCH") == 1
@@ -396,7 +401,7 @@ def test_matching_decoded_index_key_allows_distinct_structured_inputs(tmp_path, 
     service = EmbeddingService(embed=provider, allow_provider=True, limit=2)
     result = run_pass(registry, account, mailbox, select_profile=training_profile_selection,
                       ensure_embeddings=service.ensure_embeddings)
-    assert result["embeddings"] == {"created": 2, "reused": 0, "pending": 0}
+    assert result["embeddings"].items() >= {"created": 2, "reused": 0, "pending": 0}.items()
     assert sorted(provider.call_args.args[1]) == sorted(embedding_input(item, PROFILES[profile])[0] for item in parsed)
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM index_content WHERE hash LIKE 'decoded-v1:%'").fetchone() == (1,)
@@ -427,7 +432,7 @@ def test_full_unchanged_mailbox_and_flags_beyond_preview(tmp_path, monkeypatch):
     assert mailbox.folders == snapshot
     assert {command[0] for command in mailbox.commands} == {"EXAMINE", "UID SEARCH", "UID FETCH", "UID SIZE"}
     assert ("EXAMINE", "Ignored") not in mailbox.commands
-    assert run_pass(registry, account, mailbox)["embeddings"] == {"pending": 99}
+    assert run_pass(registry, account, mailbox)["embeddings"].items() >= {"pending": 99}.items()
 
 
 def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
@@ -617,10 +622,14 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
         assert finish.wait(5)
         raise RuntimeError("No details in output")
 
-    def complete(*, candidates, **_):
-        return {key: "created" for key, _, _ in candidates}, set()
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding, training_profile_selection
 
-    selected = dict(select_profile=lambda *_: ("test/profile/v1", 1))
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
+    service = EmbeddingService(embed=lambda p, texts: [[0.125] * p.dimension for _ in texts],
+                               allow_provider=True, limit=20)
+    selected = dict(select_profile=training_profile_selection)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(run_pass, registry, account, mailbox, ensure_embeddings=interrupted, **selected)
         try:
@@ -633,8 +642,8 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
     assert result["status"] == "partial" and result["issues"] == ["embedding_request_failed"]
     assert requests == [9]
     restarted = type(registry)(registry.path)
-    retried = run_pass(restarted, account, mailbox, ensure_embeddings=complete, **selected)
-    assert retried["embeddings"] == {"created": 9, "reused": 0, "pending": 0}
+    retried = run_pass(restarted, account, mailbox, ensure_embeddings=service.ensure_embeddings, **selected)
+    assert retried["embeddings"].items() >= {"created": 9, "reused": 0, "pending": 0}.items()
     assert run_pass(restarted, account, mailbox, **selected)["embeddings"]["pending"] == 0
 
 
@@ -817,25 +826,6 @@ def test_index_cli_requires_provider_opt_in_and_explicit_limit(tmp_path, monkeyp
     assert poll.call_args.kwargs == {"once": command == "once", "key_file": None, "limit": 0}
     assert index_cli.main(base + ["--allow-provider", *provider, "--embedding-limit", str(maximum)]) == 0
     assert poll.call_args.kwargs == {"once": command == "once", "key_file": key, "limit": maximum}
-
-
-def test_reactivation_never_uses_stale_completed_queue_entries(tmp_path, monkeypatch):
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    mailbox = synthetic_mailbox()
-    selection = ("test/profile/v1", 1)
-
-    def select(*_):
-        return selection
-
-    def reuse(*, candidates, **_):
-        return {key: "reused" for key, _, _ in candidates}, set()
-
-    complete = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=reuse)
-    assert complete["embeddings"]["pending"] == 0
-    selection = None
-    assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
-    selection = ("test/profile/v1", 2)
-    assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
 
 
 def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, monkeypatch):

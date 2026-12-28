@@ -756,7 +756,7 @@ def test_index_authorization_uses_its_own_payload_even_on_source_key_collision(s
         assert index(authorized=True)["embeddings"]["pending"] == 0
         provider.assert_not_called()
         mailbox.append("INBOX", indexed)
-    assert index(authorized=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert index(authorized=True)["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 0}.items()
     assert index(authorized=True)["embeddings"]["pending"] == 0
     provider.assert_called_once_with(PROFILES[profile], [PROFILES[profile].text(live)])
 

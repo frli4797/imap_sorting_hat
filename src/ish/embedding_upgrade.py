@@ -16,9 +16,7 @@ def _exists(db, table):
 
 
 def migrate_embeddings(db):
-    """Reset derived completions and hold ambiguous mailboxes in the upgrade transaction."""
-    if _exists(db, "index_embeddings"):
-        db.execute("DELETE FROM index_embeddings")
+    """Hold ambiguous mailboxes while preserving unresolved inputs."""
     if not _exists(db, "training_embedding_scopes"):
         return
     columns = {row[1] for row in db.execute("PRAGMA table_info(training_embedding_scopes)")}
@@ -29,6 +27,48 @@ def migrate_embeddings(db):
     )):
         db.execute(f"UPDATE training_embedding_scopes AS scope SET upgrade_hold=1 WHERE EXISTS ({_MIXED})")
     db.execute("DROP INDEX IF EXISTS archive_attestations_by_input")
+
+
+
+def migrate_discovery(db):
+    """Keep ordered outstanding work and discard generation-specific completion hints."""
+    selected = _exists(db, "training_embedding_scopes")
+    if selected:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(training_embedding_scopes)")}
+        for name, declaration in (("discovery_after", "TEXT"), ("discovery_complete", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE training_embedding_scopes ADD COLUMN {name} {declaration}")
+    if not _exists(db, "index_embedding_priority"):
+        return
+    columns = {row[1] for row in db.execute("PRAGMA table_info(index_embedding_priority)")}
+    if "turn" not in columns:
+        db.execute("ALTER TABLE index_embedding_priority ADD COLUMN turn INTEGER NOT NULL DEFAULT 0")
+    if _exists(db, "index_embeddings"):
+        active = """SELECT e.scope, e.hash, e.attempted, e.completed
+            FROM index_embeddings e JOIN index_scopes i ON i.id=e.scope
+            JOIN training_embedding_scopes s ON (s.owner_id, s.account_id, s.binding)=(i.owner, i.account, i.binding)
+            WHERE e.profile=s.active_profile AND e.generation=s.generation""" if selected else (
+                "SELECT scope, hash, attempted, completed FROM index_embeddings WHERE 0"
+            )
+        db.execute(
+            f"""WITH active AS NOT MATERIALIZED ({active}), work AS (
+                SELECT p.scope, p.hash, CASE WHEN a.completed=1 AND p.priority=0 THEN 2 ELSE p.priority END AS lane,
+                       COALESCE(a.attempted, 0) AS attempted
+                FROM index_embedding_priority p LEFT JOIN active a USING (scope, hash)
+                WHERE EXISTS (SELECT 1 FROM index_observations o WHERE o.scope=p.scope AND o.hash=p.hash)
+                UNION ALL
+                SELECT a.scope, a.hash, 2, a.attempted FROM active a WHERE a.completed=0
+                AND NOT EXISTS (SELECT 1 FROM index_embedding_priority p WHERE p.scope=a.scope AND p.hash=a.hash)
+                AND EXISTS (SELECT 1 FROM index_observations o WHERE o.scope=a.scope AND o.hash=a.hash)
+            )
+            INSERT INTO index_embedding_priority (scope, hash, priority, turn)
+            SELECT scope, hash, lane, ROW_NUMBER() OVER (PARTITION BY scope, lane ORDER BY attempted, hash)
+            FROM work WHERE 1
+            ON CONFLICT(scope, hash) DO UPDATE SET priority=excluded.priority, turn=excluded.turn""",
+        )
+        db.execute("DROP TABLE index_embeddings")
+    db.execute("""CREATE INDEX IF NOT EXISTS index_embedding_priority_by_turn
+                  ON index_embedding_priority(scope, priority, turn, hash)""")
 
 
 def held_inputs(db, scope):
@@ -48,5 +88,6 @@ def resolve_hold(db, scope, kept, discarded):
     db.executemany("DELETE FROM generated_training_vectors WHERE scope_id=? AND profile=? AND input_digest=?",
                    ((scope, profile, digest) for profile, digest in discarded))
     db.execute(
-        "UPDATE training_embedding_scopes SET upgrade_hold=0, generation=generation+1 WHERE id=?", (scope,),
+        """UPDATE training_embedding_scopes SET upgrade_hold=0, generation=generation+1,
+           discovery_after=NULL, discovery_complete=0 WHERE id=?""", (scope,),
     )

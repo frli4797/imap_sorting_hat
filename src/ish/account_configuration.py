@@ -44,7 +44,7 @@ class ConfigurationError(Exception):
 def migrate_imap_configuration(db):
     """Add managed settings and bind future previews to an effective revision."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (5, 6, 7, 8):
+    if version in (5, 6, 7, 8, 9):
         return
     if version == 4:
         _migrate_imports(db)
