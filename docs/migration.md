@@ -14,7 +14,7 @@ affect it.
 | --- | --- |
 | Keep automatic sorting | See the [standalone upgrade](sorter-upgrade/README.md) for a single bind mount and fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) first. Keep the existing paths and command. |
 | Preserve training history | [Convert a v0.1.1 cache offline](#convert-v011-message-history-offline). |
-| Switch to registry automatic sorting | [Import each account](#import-settings-into-the-account-registry). Follow the [cutover procedure](#switch-to-registry-automatic-sorting). |
+| Switch to registry automatic sorting | For the first migration, [rehearse offline](#rehearse-the-standalone-migration). Obtain approval before [cutover](#switch-to-registry-automatic-sorting). |
 | Add the API | Follow steps 1–5. Keep the API in dry-run mode while the daemon moves mail. |
 | Upgrade the API | Back up first. Keep the registry, key, tokens and container paths. Skip registration. |
 | Remove the API's dependency on YAML | [Check the image](#2-check-image-compatibility). [Import each account](#import-settings-into-the-account-registry). Keep the daemon's YAML. |
@@ -383,6 +383,10 @@ uses its own YAML.
 
 ### Switch to registry automatic sorting
 
+**First migration from v0.1.1.** Complete the [rehearsal](#rehearse-the-standalone-migration) and obtain separate cutover approval.
+Stop standalone before the final backup. Keep it stopped throughout the switch.
+[Reconcile later actions](#reconcile-actions-before-resuming) before starting provider work or permitting moves.
+
 Check the [published evaluation](usage.md#train-a-registry-account-offline) before you switch.
 Keep a backup of the standalone data directory.
 To recover its training examples, [convert its message history](#convert-v011-message-history-offline).
@@ -395,7 +399,7 @@ moves. The registry cannot detect the standalone daemon or other mail clients.
 3. [Enable scheduled passes in dry-run mode](accounts.md#schedule-automatic-sorting).
 4. [Publish a model and start the sorter in dry-run mode](usage.md#run-registry-automatic-sorting).
 5. Check the proposed move counts, folders and flags.
-6. Stop the standalone daemon for the selected mailbox.
+6. If the standalone daemon still runs for this mailbox, stop it. Verify that it has stopped.
 7. Check that the IMAP server supports native MOVE and UIDPLUS.
 8. Stop the dry-run registry sorter.
 9. Start the registry sorter with `--allow-live-moves`.
@@ -438,13 +442,12 @@ Restrict the registry directory to the service user.
 
 #### Return to the standalone daemon
 
-1. Disable the selected account's schedule.
-2. Wait for any active registry move to finish.
-3. Check and resolve uncertain outcomes before you switch movers.
-4. Block manual approvals for that mailbox with the account dry-run setting.
+1. Block manual approvals and disable the selected account's schedule.
+2. Pause registry indexing, historical fills and other provider workers.
+3. Wait for active operations to finish. Preserve the latest registry and separate key.
+4. [Reconcile all later actions](#reconcile-actions-before-resuming). Stop if any outcome remains uncertain.
 5. Verify the standalone image, YAML and original data mounts.
-6. Start the standalone daemon.
-7. Keep the current registry and its operation history.
+6. Start the standalone daemon as the only mover.
 
 ### Enable manual approvals
 
@@ -488,7 +491,7 @@ uncertain move under a new ID.
 upgraded registry. Keep newer move history intact.
 
 1. Pause approvals.
-2. Stop the registry automatic sorter if it is running.
+2. Stop the registry automatic sorter, indexer and all provider workers.
 3. Wait for active workers to finish.
 4. Inspect unresolved automatic and manual operations.
 5. Stop the API.
@@ -498,7 +501,8 @@ For YAML-backed accounts, [restore legacy settings](#return-to-legacy-imap-setti
 a compatible API with `ISH_DRY_RUN=1`. For imported accounts, follow
 [registry recovery](#recover-or-restore-an-installation).
 
-To resume standalone sorting, check the original image, YAML and data mounts. Run
+Before resuming, [reconcile all later actions](#reconcile-actions-before-resuming).
+Check the original image, YAML and data mounts. Run
 `docker compose start SERVICE` in the original project or `docker start CONTAINER`.
 
 ### Return to legacy IMAP settings
@@ -648,6 +652,7 @@ Check both embedding progress fields in the [index output](usage.md#index-an-imp
 ## Convert v0.1.1 message history offline
 
 Use the one-time converter to keep decoded content and folder evidence.
+For the first migration, [rehearse on a fresh registry](#rehearse-the-standalone-migration) before requesting cutover.
 
 **Caution.** Use private, complete SQLite copies in DELETE journal mode.
 Keep the original backup and the operating registry intact.
@@ -656,7 +661,7 @@ The converter rejects symbolic links and hard-linked registry copies.
 The v0.1.1 backup contains no mailbox identity.
 Verify its source before you assert the binding.
 
-1. Prepare an offline backup and a separate copy of the current account registry.
+1. Prepare an offline backup and a separate registry with the imported account.
 2. Restrict both files to the operator.
 3. Add one `--destination` option for each exact historical destination folder.
 4. Run this command from the source checkout with ISH installed.
@@ -676,12 +681,68 @@ The converter skips the old vectors and models.
 Training can use eligible imported labels after a verified vector is available.
 An exact replay checks retained records and preserves newer label edits.
 The converter refuses a different snapshot for an existing import.
-To roll back before promotion, discard the unpromoted registry copy.
+Discard only disposable offline copies with no outstanding evidence.
+Preserve any real candidate and its separate key, even before promotion.
+[Reconcile later actions](#reconcile-actions-before-resuming) before rollback.
 
 An imported record and an indexed observation can share stored content.
 Each retains its own filing evidence. The converter grants no embedding or move permission.
 
-
-Use a [bounded historical fill](usage.md#fill-registry-embeddings) to generate fresh vectors from retained content.
+After resolving outstanding requests, obtain approval for a [bounded historical fill](usage.md#fill-registry-embeddings).
+Use fresh vectors from retained content.
 Review the [rollback instructions](#roll-back) before you replace an operating registry.
 A registry restore cannot undo mailbox moves or recover claims made after the backup.
+
+## Rehearse the standalone migration
+
+**Caution.** Keep production v0.1.1 running as the sole sorter during rehearsal.
+Keep local #58 stopped. Preserve its archive and separate recovery key.
+Never promote the rehearsal files. A dry run alone cannot prevent external requests.
+
+1. Verify the running image, start time, mounted settings and effective data directory.
+   Compare the host and login privately with the mailbox binding. Stop on a mismatch.
+2. Use SQLite online backup through a read-only connection. Check the source identity and settings again after copying.
+   Verify the copy's checksum, integrity, permissions and journal mode. Do not copy a running database file directly.
+3. Isolate processing from the network. Replace credentials with test values and use a disposable registry key.
+   Keep the effective folder selections, model and threshold settings. Use simulated IMAP and provider calls only.
+4. [Import settings](#import-settings-into-the-account-registry) into a fresh registry. Verify dry-run mode and disabled automatic sorting.
+   Check YAML and environment overrides. Stop on unexpected values.
+   Standalone v0.1.1 requires probability above 0.25 without a gap check.
+   Registry defaults require probability above 0.55 and a runner-up gap of at least 0.15.
+5. [Convert history](#convert-v011-message-history-offline) from the current copy. Compare dry-run, apply and exact replay.
+   Reconcile decoded records, folder associations, labels and exclusions. Verify that replay preserves later edits.
+   Check for empty vector and model stores. Historical UIDs have no verified generation.
+6. [Review exceptions](#reconcile-actions-before-resuming) before simulating a fill. Keep unresolved inputs out of the comparison.
+   Select [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and verify all eligible destinations with the simulated mailbox.
+7. Simulate a bounded fill. Verify one result per distinct permitted input.
+   Fit both classifiers on the same grouped split. Count accepted decisions and errors by true folder on the same held-out rows.
+   Mock features test the procedure only. They cannot predict production quality.
+8. Restart without the converter or standalone cache. Verify history, model identity, training schedule and account isolation.
+   Expect zero body downloads or requests for unchanged, complete inputs.
+   Compare Preview and automatic destinations, scores and reasons. Verify unchanged flags and no dispatch.
+9. Simulate stopping one writer before starting the other in both directions. Restore copies and check permissions and claims.
+   Simulate a request after the snapshot. Confirm the earlier copy lacks the new claim.
+   Keep both writers stopped in the simulation if reconciliation fails.
+
+Report only aggregate findings. Stop for review before any paid generation or cutover.
+At an authorized cutover, stop the outgoing writer before taking the final consistent backup.
+Recheck changes since rehearsal and repeat the import on a new target. Never overlay a different snapshot.
+Follow the [switch procedure](#switch-to-registry-automatic-sorting) with the outgoing writer stopped.
+
+### Reconcile actions before resuming
+
+**Caution.** A database restore cannot reverse a MOVE, cancel charges or recover later claims.
+A fresh account cannot enforce another registry's claims.
+
+- Keep both movers and all senders disabled during actual recovery. Include manual approval endpoints and scheduled jobs.
+- Preserve the latest registry, matching key and later evidence before restoring to another location.
+  Check explicit corrections and later label edits separately. Leave #58-only mail archived.
+- Compare unresolved provider requests by verified mailbox, profile and exact formatted input.
+  Include indexed arrivals and historical fills. Block sends when the old claim cannot be enforced or resolved.
+  Do not release or repeat uncertain requests.
+- Check receipts against the source and destination generations, UIDs, flags and later actions.
+  Require independent evidence for a user correction. Matching text or a historical UID alone cannot prove one.
+  Check reported wrong filings against the original decision and current mailbox before any separately approved repair.
+  Never replay a MOVE to reconstruct history.
+- Stop on missing evidence, unexpected permissions, changed binding, conflicting settings or an incompatible publication.
+  Resume only one authorized writer after resolving exceptions.

@@ -37,8 +37,8 @@ Use the subject-and-body token input unchanged for both dimensions. On this fixt
 
 The [published single-account experiment](architecture-decisions.md#evidence-from-the-pre-58-backup) shortened existing vectors and normalized them. It reported 86.43% accuracy at 512 dimensions and 86.63% at 1,536. That experiment used one input format and held-out sample. It cannot establish the quality of native 512-dimensional text-embedding-3-small output. The same published evidence found a small benefit from longer text in a local classifier. Separate address features in that sample did not test new headers inside an embedding.
 
-## Decide before implementing a profile
+## Production decision
 
-Agree on the quality and cost criteria for input length, address fields and native vector dimension. Agree on the evaluation data and obtain explicit authorization before any provider comparison. Compare native dimensions on identical input and compare input variants at a fixed dimension on a shared holdout. Measure actual service latency and token use only if that evaluation is approved.
-
-If a candidate proceeds, review its exact format, token limit, provider parameters and identity. Preserve the existing profile IDs and retained content. Keep preparation on the current verified cache and claims path. Verify that an interrupted or incomplete candidate fill cannot displace the active model or silently drop a viable destination. Publish the compatible model and selected profile together. The current draft leaves profile selection and runtime integration open.
+The [follow-up comparison](architecture-decisions.md#production-profile-comparison) used provider embeddings and a separate historical dataset.
+ISH will keep [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [existing confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) for the first migration.
+The synthetic command above reproduces only the fixture results.
