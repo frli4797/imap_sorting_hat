@@ -638,11 +638,14 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
     assert run_pass(restarted, account, mailbox, **selected)["embeddings"]["pending"] == 0
 
 
-@pytest.mark.parametrize("damage_source", [False, True])
-def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, damage_source):
+@pytest.mark.parametrize("damage", [None, "altered", "{", b"\xff"], ids=["intact", "altered", "json", "blob"])
+def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, damage):
+    import json
+
     from ish.account_configuration import AccountConfigurationService
     from ish.account_mailbox import mailbox_binding
     from ish.embedding_compatibility import PROFILES
+    from ish.imap import parse_message
     from ish.index_library import indexed_examples
     from ish.move_store import MoveStore
     from ish.registry_embeddings import EmbeddingService, activate_new_messages, training_profile_selection
@@ -683,30 +686,66 @@ def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, 
     with registry._connect() as db:
         db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
                    (destination_uid, operation))
-        if damage_source:
+        if damage is not None:
+            scope, key, payload = db.execute(
+                """SELECT scope, hash, payload FROM index_observations JOIN index_content USING (scope, hash)
+                   WHERE folder='INBOX' AND uid=?""", (source_uid,),
+            ).fetchone()
+            if damage == "altered":
+                fields = json.loads(payload)
+                fields[-1] = "wrong moved body"
+                damage = json.dumps(fields)
             db.execute(
-                """UPDATE index_content SET payload=json_set(payload, '$[3]', 'wrong moved body')
-                   WHERE (scope, hash) IN (SELECT scope, hash FROM index_observations WHERE folder='INBOX' AND uid=?)""",
-                (source_uid,),
+                "UPDATE index_content SET payload=? WHERE scope=? AND hash=?", (damage, scope, key),
             )
-    if damage_source:
+    if damage is not None:
         unrelated = FakeMailboxMessage("Genuine arrival", "sender", "", "Unrelated")
-        mailbox.append("INBOX", unrelated)
+        unrelated_uid = mailbox.append(destination, unrelated)
     mailbox.commands.clear()
     sends.clear()
-    index()
-    if damage_source:
-        from ish.imap import parse_message
-
+    result = index()
+    if damage is not None:
+        assert result["indexed"] == 2
         assert sends == [PROFILES[profile].text(parse_message(unrelated.raw_parts()))]
         assert any(command[0] == "UID FETCH" for command in mailbox.commands)
+        with registry._connect(read_only=True) as db:
+            assert db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone() == (
+                damage,
+            )
+        assert any(row.folder == destination and row.uid == unrelated_uid
+                   for row in indexed_examples(registry, "owner", account))
     else:
         assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     assert mailbox.folders[destination][destination_uid].flags == {b"\\Flagged"}
     item, = (row for row in indexed_examples(registry, "owner", account)
              if row.folder == destination and row.uid == destination_uid)
-    assert "wrong moved body" not in item.message.body
+    assert item.message.body == parse_message(original.raw_parts()).body
     assert item.state == "ish_move" and item.label is None
+    registry = type(registry)(registry.path)
+    mailbox.commands.clear()
+    sends.clear()
+    assert index()["indexed"] == 0
+    assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+
+
+def test_store_content_preserves_an_unreadable_alternate_slot(tmp_path, monkeypatch):
+    from ish.index_library import decoded_content_key, encode_index_content, initialize_library, scoped_id, store_content
+    from ish.message import Message
+    from ish.preview_runner import PreviewError
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    message = Message(8, "sender", None, "Synthetic", "Body")
+    alternate = decoded_content_key(encode_index_content(message))
+    with registry._connect() as db:
+        initialize_library(db)
+        scope, _ = scoped_id(db, registry, "owner", account, create=True)
+        occupied = [(message.hash(), b"\xff"), (alternate, "{")]
+        db.executemany("INSERT INTO index_content VALUES (?, ?, ?)", ((scope, key, data) for key, data in occupied))
+        with pytest.raises(PreviewError, match="index_content_conflict"):
+            store_content(db, scope, message)
+        assert db.execute("SELECT hash, payload FROM index_content WHERE scope=? ORDER BY hash", (scope,)).fetchall() == (
+            sorted(occupied)
+        )
 
 
 def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkeypatch):

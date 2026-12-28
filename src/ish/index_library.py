@@ -158,12 +158,11 @@ def _content_slot(db, scope, message):
     payload = encode_index_content(message)
     if scope is None:
         return key, payload, False
-    fields = json.loads(payload)
     existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
-    if existing is not None and json.loads(existing[0]) != fields:
+    if existing is not None and decode_stored_message(key, existing[0], message.uid) != message:
         key = decoded_content_key(payload)
         existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
-        if existing is not None and json.loads(existing[0]) != fields:
+        if existing is not None and decode_stored_message(key, existing[0], message.uid) != message:
             raise PreviewError("index_content_conflict")
     return key, payload, existing is not None
 
