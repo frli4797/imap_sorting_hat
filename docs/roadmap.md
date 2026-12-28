@@ -8,11 +8,15 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 9. Plan the migration and rollback rehearsal
 
-The Architect will propose the [offline rehearsal](#rehearse-the-one-time-v011-migration) for review by the maintainer and Enterprise Architect.
+Review the proposed [offline rehearsal](#rehearse-the-one-time-v011-migration) with the maintainer and Enterprise Architect.
+Base the migration on a consistent copy of the production v0.1.1 installation and its effective settings.
+Use v0.1.1 behaviour and history to assess cutover and rollback. The earlier evaluation sample does not define the expected import counts.
 Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [existing confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
 The existing implementation supports both.
 
 - Identify the source copies, destination, expected counts, failure cases and rollback checks.
+- Keep local #58 stopped. Check its [secondary evidence](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) for records that need reconciliation.
+- Verify that the outgoing sorter has stopped before enabling its replacement, including during rollback.
 - Explain how to detect incorrect moves and reconcile mailbox changes and outstanding requests after a restore.
 - Define when to stop and what evidence the maintainer needs before cutover.
 
