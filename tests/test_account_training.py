@@ -20,6 +20,10 @@ from test_embedding_recovery import PROFILE
 from test_training_library import DESTINATIONS, LEGACY_SCHEMA, command
 
 
+_INSERT_OBSERVATION = """INSERT INTO index_observations
+    (scope, folder, validity, uid, hash, first_seen, absent) VALUES (?, ?, 1, ?, ?, ?, ?)"""
+
+
 def vector(number, label):
     """Make deterministic, distinct vectors with a learnable folder signal."""
     result = np.zeros(1536, dtype="<f8")
@@ -81,8 +85,8 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
             label = i % 9
             message = indexed_messages[DESTINATIONS[label]][i + 10]
             if i == indexed + 2:
-                db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, ?, ?, ?, 0)",
-                           (scope, DESTINATIONS[(label + 1) % 9], i + 10, message.hash(), i))
+                db.execute(_INSERT_OBSERVATION,
+                           (scope, DESTINATIONS[(label + 1) % 9], i + 10, message.hash(), i, 0))
             if i == indexed:
                 continue
             raw = vector(historical + 1 + i, label).tobytes()
@@ -93,10 +97,8 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
         key = moved.hash()
         db.execute("INSERT INTO index_content VALUES (?, ?, ?)",
                    (scope, key, json.dumps([moved.from_addr, moved.to_addr, moved.subject, moved.body])))
-        old = db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, 2, ?, 1, 2)",
-                         (scope, DESTINATIONS[0], key)).lastrowid
-        new = db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, 2, ?, 2, 0)",
-                         (scope, DESTINATIONS[1], key)).lastrowid
+        old = db.execute(_INSERT_OBSERVATION, (scope, DESTINATIONS[0], 2, key, 1, 2)).lastrowid
+        new = db.execute(_INSERT_OBSERVATION, (scope, DESTINATIONS[1], 2, key, 2, 0)).lastrowid
 
     mailbox = synthetic_mailbox()
     mailbox.append(DESTINATIONS[1], FakeMailboxMessage(moved.subject, moved.from_addr, "", moved.body))
@@ -316,8 +318,7 @@ def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, 
             db.execute("INSERT INTO index_content VALUES (?, ?, ?)", (scope, key, json.dumps(
                 [message.from_addr, message.to_addr, message.subject, message.body],
             )))
-            db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, ?, ?, 0, 0)",
-                       (scope, folder, uid, key))
+            db.execute(_INSERT_OBSERVATION, (scope, folder, uid, key, 0, 0))
     report = AccountTraining(registry, "owner", account).run()
     assert report["status"] == "published"
     assert report["eligible"] == 36
@@ -359,8 +360,7 @@ def test_new_message_activation_excludes_archive_labels(tmp_path, monkeypatch, c
         db.execute("INSERT INTO index_content VALUES (?, ?, ?)", (index, message.hash(), json.dumps(
             [message.from_addr, message.to_addr, message.subject, message.body],
         )))
-        observation = db.execute("INSERT INTO index_observations VALUES (NULL, ?, ?, 1, ?, ?, 0, 0)",
-                                 (index, DESTINATIONS[1], message.uid, message.hash())).lastrowid
+        observation = db.execute(_INSERT_OBSERVATION, (index, DESTINATIONS[1], message.uid, message.hash(), 0, 0)).lastrowid
     assert service.run(force=True)["eligible_by_source"] == {"observed": 1}
     with registry._connect() as db:
         db.execute("DELETE FROM index_observations WHERE id=?", (observation,))

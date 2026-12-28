@@ -14,10 +14,10 @@ from .embedding_recovery import ConflictingVectors, EmbeddingService, openai_pro
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import (
-    decoded_content_key, destination_policy, encode_index_content, initialize_library, moved_messages,
-    prioritize_embedding, scoped_id,
+    destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id, store_observation,
 )
 from .message import Message
+from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, start_scan
 from .preview_runner import PreviewError
 
 PASS_SECONDS = 60
@@ -32,6 +32,7 @@ POLL_EMBEDDINGS_PER_PASS = 64
 _EMBEDDING_QUEUE = 256
 _EMBEDDING_RECHECK = 64
 _FIELDS = [field.replace(b"BODY[", b"BODY.PEEK[", 1) for field in (HEADER_KEY, BODY_KEY)]
+_HAS_INDEXED_COPY = """EXISTS (SELECT 1 FROM index_observations o WHERE o.scope=c.scope AND o.hash=c.hash)"""
 
 
 def _select(imap, folder, deadline):
@@ -162,7 +163,14 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
         initialize_library(db)
         scope, snapshot = scoped_id(db, registry, owner, account, revision=revision, create=True)
         policy = destination_policy(snapshot.values)
-        for (name,) in db.execute("SELECT name FROM index_folders WHERE scope=?", (scope,)).fetchall():
+        previous = db.execute("SELECT name, eligible, listed FROM index_folders WHERE scope=?", (scope,)).fetchall()
+        discover_scan(db, scope, revision, {name for name, _, listed in previous if listed} != folders.keys())
+        for name, was_eligible, _ in previous:
+            if was_eligible != (name in eligible):
+                db.execute(
+                    """UPDATE index_observations SET filing_eligible=?
+                       WHERE scope=? AND folder=? AND filing_eligible IS NULL""", (was_eligible, scope, name),
+                )
             if name not in folders:
                 db.execute(
                     """UPDATE index_folders SET listed=0, verified=0, revision=?,
@@ -201,29 +209,21 @@ def _begin_folder(registry, scope, name, *, rotate):
 
 def _commit_window(registry, owner, account, revision, scope, name, validity, newest,
                    history, first, last, uids, messages, oversized, *, reconcile, verified, verified_high=None,
-                   unreadable=(), quarantined=()):
+                   unreadable=(), quarantined=(), arrival_after=None, generation_changed=False):
     """Persist observations and their exact covered range in one commit."""
     now = time.time()
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if scoped_id(db, registry, owner, account, revision=revision)[0] != scope:
             raise PreviewError("configuration_changed")
+        if generation_changed:
+            reset_generation(db, scope, name)
         for uid, message in messages.items():
-            key = message.hash()
-            payload = encode_index_content(message)
-            existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
-            if existing is not None and json.loads(existing[0]) != json.loads(payload):
-                key = decoded_content_key(payload)
-            db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
-            if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
-                                     (scope, key)).fetchone()[0]) != json.loads(payload):
-                raise PreviewError("index_content_conflict")
+            key, observation = store_observation(db, scope, name, validity, uid, message, now)
             if not reconcile:
                 prioritize_embedding(db, scope, key, 0)
-            db.execute(
-                """INSERT INTO index_observations (scope, folder, validity, uid, hash, first_seen)
-                   VALUES (?, ?, ?, ?, ?, ?)""", (scope, name, validity, uid, key, now),
-            )
+            if arrival_after is not None and uid > arrival_after and observation is not None:
+                record_arrival(db, scope, observation, now)
         db.execute(
             "DELETE FROM index_gaps WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?",
             (scope, name, validity, first, last),
@@ -231,17 +231,17 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
         db.executemany("INSERT INTO index_gaps VALUES (?, ?, ?, ?)",
                        ((scope, name, validity, uid) for uid in oversized))
         _record_unreadable(db, scope, name, validity, first, last, unreadable, quarantined)
-        # Only a successfully read reconciliation window can contribute absence evidence.
+        # Keep the existing absence count for the operator-confirmed correction path.
+        present = json.dumps(list(uids))
         if reconcile:
             db.execute(
-                """UPDATE index_observations SET absent=MIN(2, absent+1)
-                   WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?""",
-                (scope, name, validity, first, last),
+                """UPDATE index_observations SET absent=absent+1
+                   WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ? AND absent<2
+                     AND uid NOT IN (SELECT value FROM json_each(?))""", (scope, name, validity, first, last, present),
             )
-        db.executemany(
-            """UPDATE index_observations SET absent=0
-               WHERE scope=? AND folder=? AND validity=? AND uid=? AND absent<>0""",
-            ((scope, name, validity, uid) for uid in uids),
+        db.execute(
+            """UPDATE index_observations SET absent=0 WHERE scope=? AND folder=? AND validity=? AND absent<>0
+               AND uid IN (SELECT value FROM json_each(?))""", (scope, name, validity, present),
         )
         db.execute(
             """UPDATE index_folders SET validity=?, newest=?, history=?, verified=?, disappeared=0
@@ -251,6 +251,8 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
 
         if verified_high is not None:
             _record_coverage(db, scope, name, validity, newest, verified_high, history, verified, now)
+        if reconcile and verified and verified_high is not None:
+            record_window(db, scope, name, validity, first, last, present, caught_up=newest == verified_high, now=now)
 
 
 def _record_unreadable(db, scope, folder, validity, first, last, unreadable, quarantined):
@@ -350,11 +352,16 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
             observed = last
         if reconcile:
             history = first - 1
-        _commit_window(registry, owner, account, revision, scope, name, validity,
-                       observed, history, first, last, uids, messages, oversized,
-                       reconcile=reconcile,
-                       verified=reconcile and not (errors or oversized or unreadable or quarantined),
-                       verified_high=verified_high, unreadable=unreadable, quarantined=quarantined)
+        complete = not (errors or oversized or unreadable or quarantined)
+        # A deferred body can already belong to a previously verified UID range.
+        arrival_after = previous_high if lane == "arrivals" and complete else None
+        _commit_window(
+            registry, owner, account, revision, scope, name, validity, observed, history,
+            first, last, uids, messages, oversized, reconcile=reconcile,
+            verified=reconcile and complete, verified_high=verified_high, unreadable=unreadable,
+            quarantined=quarantined, arrival_after=arrival_after,
+            generation_changed=previous_validity is not None and previous_validity != validity,
+        )
         count += len(messages)
         if oversized:
             errors.append("index_message_too_large")
@@ -387,8 +394,8 @@ def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, g
         return set()
     queue = (scope, profile, generation)
     completed = db.execute(
-        """SELECT e.hash, c.payload FROM index_embeddings e JOIN index_content c USING (scope, hash)
-           WHERE e.scope=? AND e.profile=? AND e.generation=? AND e.completed=1
+        f"""SELECT e.hash, c.payload FROM index_embeddings e JOIN index_content c USING (scope, hash)
+           WHERE e.scope=? AND e.profile=? AND e.generation=? AND e.completed=1 AND {_HAS_INDEXED_COPY}
            ORDER BY e.attempted, e.hash LIMIT ?""",
         (*queue, _EMBEDDING_RECHECK),
     ).fetchall()
@@ -433,12 +440,12 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
         scoped_id(db, registry, owner, account, revision=revision)
         ensure_archive_input_index(db)
         issues = _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation)
-        queue = """SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
+        queue = f"""SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
                           COALESCE(e.attempted, 0) AS attempted
                    FROM index_content c LEFT JOIN index_embeddings e
                    ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
                    LEFT JOIN index_embedding_priority p ON p.scope=c.scope AND p.hash=c.hash
-                   WHERE c.scope=? AND COALESCE(e.completed, 0)=0"""
+                   WHERE c.scope=? AND COALESCE(e.completed, 0)=0 AND {_HAS_INDEXED_COPY}"""
         # Give each lane space in the sample so blocked inputs cannot hide another lane.
         pending = db.execute(
             f"""WITH pending AS ({queue})
@@ -504,10 +511,10 @@ def _embedding_counts(registry, scope, selection, counts):
     profile, generation = selection or (None, None)
     with registry._connect(read_only=True) as db:
         count, = db.execute(
-            """SELECT (SELECT COUNT(*) FROM index_content WHERE scope=?) -
-                      (SELECT COUNT(*) FROM index_embeddings
-                       WHERE scope=? AND profile=? AND generation=? AND completed=1)""",
-            (scope, scope, profile, generation),
+            f"""SELECT COUNT(*) FROM index_content c WHERE c.scope=? AND {_HAS_INDEXED_COPY}
+                AND NOT EXISTS (SELECT 1 FROM index_embeddings e WHERE e.scope=c.scope AND e.hash=c.hash
+                                AND e.profile=? AND e.generation=? AND e.completed=1)""",
+            (scope, profile, generation),
         ).fetchone()
     return counts | {"pending": count}
 
@@ -541,6 +548,7 @@ def index_account(registry, owner, account, *, connection=account_connection,
         service.authorize(owner, account)
         with service.operation_lock("index-pass", account):
             config, revision = service.network_config(owner, account, require_imported=True)
+            start_scan(registry, owner, account, revision)
             binding = mailbox_binding(config)
             deadline = time.monotonic() + PASS_SECONDS
             indexed, errors, backlog = 0, [], False
@@ -571,11 +579,6 @@ def index_account(registry, owner, account, *, connection=account_connection,
                                 raise
                             failed.add(name)
                             errors.append(exc.code)
-            embeddings, embedding_issues = _process_embeddings(
-                registry, owner, account, scope, binding, revision, select_profile, ensure_embeddings,
-            )
-            backlog |= bool(embeddings["pending"] and (embeddings.get("created") or embeddings.get("reused")))
-            errors.extend(embedding_issues)
             with registry._connect(read_only=True) as db:
                 backlog |= db.execute(
                     "SELECT 1 FROM index_folders WHERE scope=? AND listed=1 AND attempted=0 LIMIT 1", (scope,),
@@ -592,6 +595,17 @@ def index_account(registry, owner, account, *, connection=account_connection,
                 ).fetchone()
             if unreadable:
                 errors.append("index_message_unreadable")
+            if not errors and not gaps:
+                with registry._connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if scoped_id(db, registry, owner, account, revision=revision)[0] != scope:
+                        raise PreviewError("configuration_changed")
+                    db.execute("UPDATE index_scopes SET proof_complete=proof_pass WHERE id=?", (scope,))
+            embeddings, embedding_issues = _process_embeddings(
+                registry, owner, account, scope, binding, revision, select_profile, ensure_embeddings,
+            )
+            backlog |= bool(embeddings["pending"] and (embeddings.get("created") or embeddings.get("reused")))
+            errors.extend(embedding_issues)
             return {"status": "partial" if errors or gaps else "complete", "indexed": indexed,
                     "issues": sorted(set(errors)), "oversized_pending": gaps, "unreadable_pending": unreadable,
                     "embeddings": embeddings, "backlog": backlog}

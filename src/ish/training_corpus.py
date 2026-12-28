@@ -8,10 +8,10 @@ import numpy as np
 
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
-from .embedding_recovery import ConflictingVectors, _candidate, _library, _scope
-from .index_library import discovery_keys, examples_in_scope, scoped_id
-from .message import Message
-from .training_library import TrainingConflict
+from .embedding_recovery import ConflictingVectors, _candidate, _scope
+from .index_library import discovery_keys, scoped_id
+from .message_library import examples_in_library
+from .training_library import TrainingConflict, archive_library
 
 
 @dataclass(frozen=True)
@@ -37,31 +37,9 @@ def resolve_scope(db, registry, owner, account):
            AND eligible=1 AND listed=1 ORDER BY name""", (index, *discovery_keys(settings)),
     ))
     selection = _scope(db, owner, account, binding)
-    archive = _library(db, owner, account, binding) if selection and selection.archive_enabled else None
+    archive = archive_library(db, owner, account, binding) if selection and selection.archive_enabled else None
     scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index, archive)
     return scope, index, settings
-
-
-@dataclass(frozen=True)
-class Example:
-    """One retained label or indexed observation with its provenance."""
-
-    key: str
-    message: Message
-    label: str | None
-    state: str
-    retained: bool
-
-
-def _archive_examples(db, library):
-    """Read preserved labels without editing the import receipt."""
-    if library:
-        for key, sender, to, subject, body, folder, state in db.execute(
-            """SELECT c.msg_hash, c.from_addr, c.to_addr, c.subject, c.body, l.folder, l.state
-               FROM training_content c JOIN training_labels l USING (library_id, msg_hash)
-               WHERE c.library_id=? ORDER BY c.msg_hash""", (library,),
-        ):
-            yield Example(key, Message(None, sender, to, subject, body), folder, state, True)
 
 
 def _label_exclusion(example, corrected, destinations):
@@ -92,14 +70,12 @@ def _missing_vector_reason(db, selection, library, example, digest):
 
 def collect(db, owner, account, scope, index, settings):
     """Count all rows and select at most one label and vector per exact provider input."""
-    archived = _library(db, owner, account, scope.binding)
+    archived = archive_library(db, owner, account, scope.binding)
     library = archived[0] if archived else None
-    copies = [
-        Example(item.message.hash(), item.message, item.label, item.state, False)
-        for item in examples_in_scope(db, index, settings, owner, account)
-    ] if index is not None else []
+    retained, copies = [], []
+    for item in examples_in_library(db, owner, account, index, settings, library, operating=True):
+        (retained if item.retained else copies).append(item)
     corrected = {item.key for item in copies if item.state == "manual_correction"}
-    retained = list(_archive_examples(db, library))
     report = {"retained": len(retained), "indexed": len(copies), "eligible": 0}
     excluded = Counter()
     eligible_by_source = Counter()

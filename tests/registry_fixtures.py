@@ -416,7 +416,8 @@ def prepare_model(fixture, index, *, include_ambiguous=True, source_only=False):
                 db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, json.dumps(
                     [parsed.from_addr, parsed.to_addr, parsed.subject, parsed.body],
                 )))
-                db.execute("INSERT OR IGNORE INTO index_observations VALUES (NULL, ?, ?, ?, ?, ?, 1, 0)",
+                db.execute("INSERT OR IGNORE INTO index_observations "
+                           "(scope, folder, validity, uid, hash, first_seen, absent) VALUES (?, ?, ?, ?, ?, 1, 0)",
                            (scope, name, validity, sample + 10, key))
                 store_vector(db, embedding, parsed, subject, sample / 100)
     index_sources(fixture, index)
