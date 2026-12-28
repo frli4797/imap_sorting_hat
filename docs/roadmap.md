@@ -6,28 +6,23 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 4. Unify the message library
+### PR 4b. Add the one-time v0.1.1 converter
 
-Implement the approved design in [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
-Have the Enterprise Architect review the revised implementation and tests before merge.
-Keep labels on [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) independently of archive activation.
-Preserve filing decisions without reconstructing each message's movements.
+Use the message library from [feature #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
+Follow the [migration decision](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
+Review [draft #67](https://github.com/frli4797/imap_sorting_hat/pull/67).
+Use the [offline converter guide](migration.md#convert-v011-message-history-offline).
 
-- Assess each destination independently. Exclude known or possible ISH placements across registrations of the same mailbox.
-- Propose a [correction](architecture-decisions.md#learn-from-unambiguous-folder-changes) only to retire an existing training label. Leave explicit edits intact.
-  Keep proposals read-only. Preserve independently eligible labels when a link is uncertain.
-  If ISH first sees the destination after the first verified source absence, skip the correction.
-  Test that both eligible labels survive a restart without a new proposal.
-- Reuse observations and folder progress from ordinary polls. Justify any extra storage.
-  Verify the relevant UIDs across passes without rescanning unrelated history or adding a background job.
-- Test repeated scans, copies, competing matches, incomplete reads, folder resets and restarts with small shared fixtures.
-  Verify that a later independent filing can supply a label after an ISH move.
-- Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the revised implementation and tests.
-  Compare the revision with its base and explain what changed since the first draft.
-  Account for fields and update rules that replace the five proposed tables.
-  Compare database writes and poll time for sparse and dense folders.
-  Preserve current training examples, publication, schedule and queue behavior. Add no mailbox or provider calls.
-  Keep imported history out of paid indexing without separate authorization.
+- Keep the converter outside the application. Read an offline copy. Verify the owner, account and mailbox binding before using the shared library writer.
+- Keep the original source key separate from the scoped reference to stored content.
+  Read imported messages through the message library. Keep them out of legacy embedding workflows.
+- Preserve available content, source records, folder evidence, labels and corrections. Retain unresolved history without inventing UIDVALIDITY.
+- Skip all legacy vectors and models. Keep training, publication, queues and outstanding claims unchanged.
+  Make no mailbox or provider calls. Import grants no permission to generate embeddings.
+- Demonstrate a dry run, replay and rollback with synthetic data. Verify account isolation and preserve newer corrections on replay.
+- Test one historical record and one matching indexed observation. Keep both after repeated imports and scans.
+- If a different import exists for this owner, account and mailbox binding, stop without writing.
+- Do not add a migration deduplication mechanism. Reserve overlap estimates for the [offline rehearsal](#rehearse-the-one-time-v011-migration).
 
 ### Simplify embeddings and training before production migration
 
@@ -69,12 +64,11 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 4](#pr-4-unify-the-message-library).
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 4b](#pr-4b-add-the-one-time-v011-converter).
 The step numbers indicate the proposed PR order.
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 4b. Add the one-time converter | Use the library writer from step 4. Support an offline dry run, replay and rollback. Skip all legacy vectors and models. |
 | 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
 | 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
