@@ -24,6 +24,11 @@ Use the [offline converter guide](migration.md#convert-v011-message-history-offl
 - If a different import exists for this owner, account and mailbox binding, stop without writing.
 - Do not add a migration deduplication mechanism. Reserve overlap estimates for the [offline rehearsal](#rehearse-the-one-time-v011-migration).
 
+### PR 5. Simplify embedding management
+
+Review [draft #69](https://github.com/frli4797/imap_sorting_hat/pull/69) against the [PR 5 acceptance criteria](#pr-5-acceptance-criteria).
+Test converter replay and imported history with the indexed registry.
+
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
@@ -69,7 +74,6 @@ The step numbers indicate the proposed PR order.
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
 | 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
