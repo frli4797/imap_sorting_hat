@@ -88,6 +88,38 @@ For critical safeguards, consider disabling one check in an isolated offline run
 Use existing tools and reviewer judgment. Avoid a combined score, universal thresholds or new CI infrastructure.
 Keep specific [roadmap acceptance criteria](roadmap.md#simplify-the-implementation-before-production-migration) in force.
 
+### Give each stored fact one source of truth
+
+**Accepted decision.** Store a fact when it serves a business need or enables safe recovery.
+Every additional copy introduces rules for updates, invalidation and recovery after interruption.
+Prefer a scoped SQLite query when the answer follows from records ISH already maintains.
+
+Use these questions when adding or reviewing a table, field, checkpoint or cache.
+
+| Question | What to establish |
+| --- | --- |
+| What decision depends on this fact? | Identify the authoritative record, its owner and its account or mailbox scope. |
+| Can ISH derive it? | Compare a direct query with the cost and risks of maintaining a second copy. |
+| Who maintains it? | Identify what creates, updates, invalidates and retires it. |
+| What if records disappear or disagree? | Specify which evidence takes precedence, when to stop and how to recover. |
+| Is it needed only for migration? | Identify remaining users and when removal is safe. |
+
+Preserve independent observations, filing decisions and corrections even when messages have identical content.
+Keep an imported record and a matching indexed observation separate. Never deduplicate them during migration.
+
+A verified embedding can save a paid provider call.
+A completion marker can guide scheduling but cannot establish that the vector still exists.
+An unresolved provider request or mailbox move may already have succeeded. Preserve its claim across rebuilds and upgrades.
+
+Require a measured benefit to users before caching data solely for speed, in memory or on disk.
+Compare the complete operation with a direct query. Include invalidation and restart costs.
+Keep temporary data local to the operation when possible.
+
+Judge simplification by the update rules, synchronization and recovery steps it removes.
+Moving the same rules into JSON or wider rows does not simplify them.
+Use table and column counts as indicators. Set no numerical target.
+Apply these principles in the [PR 5b persistence review](roadmap.md#pr-5b-review-and-simplify-persistence).
+
 ## Preserve training history for each account
 
 **Accepted design for registry accounts.** These decisions guide the redesign before production migration.

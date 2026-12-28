@@ -6,23 +6,10 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 4b. Add the one-time v0.1.1 converter
+### PR 5. Simplify embedding management
 
-Use the message library from [feature #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
-Follow the [migration decision](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
-Review [draft #67](https://github.com/frli4797/imap_sorting_hat/pull/67).
-Use the [offline converter guide](migration.md#convert-v011-message-history-offline).
-
-- Keep the converter outside the application. Read an offline copy. Verify the owner, account and mailbox binding before using the shared library writer.
-- Keep the original source key separate from the scoped reference to stored content.
-  Read imported messages through the message library. Keep them out of legacy embedding workflows.
-- Preserve available content, source records, folder evidence, labels and corrections. Retain unresolved history without inventing UIDVALIDITY.
-- Skip all legacy vectors and models. Keep training, publication, queues and outstanding claims unchanged.
-  Make no mailbox or provider calls. Import grants no permission to generate embeddings.
-- Demonstrate a dry run, replay and rollback with synthetic data. Verify account isolation and preserve newer corrections on replay.
-- Test one historical record and one matching indexed observation. Keep both after repeated imports and scans.
-- If a different import exists for this owner, account and mailbox binding, stop without writing.
-- Do not add a migration deduplication mechanism. Reserve overlap estimates for the [offline rehearsal](#rehearse-the-one-time-v011-migration).
+Review [draft #69](https://github.com/frli4797/imap_sorting_hat/pull/69) against the [PR 5 acceptance criteria](#pr-5-acceptance-criteria).
+Test [converter replay](migration.md#convert-v011-message-history-offline) and imported history with the indexed registry.
 
 ### Simplify embeddings and training before production migration
 
@@ -64,12 +51,12 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 4b](#pr-4b-add-the-one-time-v011-converter).
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after [PR 5](#pr-5-simplify-embedding-management).
 The step numbers indicate the proposed PR order.
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 5. Simplify embedding management | Implement the [target embedding flow](architecture-decisions.md#target-embedding-flow). Reduce both production code and test code. Meet the [PR 5 acceptance criteria](#pr-5-acceptance-criteria). |
+| 5b. Review and simplify persistence | [Review the registry after PR 5](#pr-5b-review-and-simplify-persistence). Remove redundant state where this simplifies recovery and maintenance. |
 | 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
@@ -79,6 +66,7 @@ The step numbers indicate the proposed PR order.
 **Checks for the transition**
 
 - **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
+- **PR 5b.** Complete the persistence review and agreed cleanup before starting PR 6.
 - **PR 6.** Replace the old label rules and their obsolete tests together.
   Verify that learning an eligible label requires no inferred move.
   Verify that a correction affects only the linked observations and survives a restart without duplication.
@@ -108,6 +96,32 @@ Verify these outcomes offline with a simulated provider before merge.
 3. Check owner, account, mailbox and profile isolation. Reject stale models and move approvals.
 4. Verify that indexing permission alone cannot send imported history. Enforce request limits, cooldowns and arrival priority.
 5. Preserve outstanding claims across restarts. Verify that uncertain provider requests and mailbox moves are never repeated automatically.
+
+#### PR 5b. Review and simplify persistence
+
+Start from the merged PR 5 revision. Apply the [decision on stored facts](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
+Keep the current training selection and correction rules throughout this step.
+
+1. Compare fresh and upgraded registries with the same features enabled. Count the standalone cache separately.
+2. Inventory every registry table. Record its purpose, authoritative data, writers, dependencies, recovery behavior and retirement conditions.
+3. Identify which facts ISH stores twice. Trace what happens when one copy disappears or becomes stale.
+4. Propose the smallest change that removes unnecessary coordination. Explain what to keep, simplify or defer and why.
+5. Agree on the scope with the Architect and maintainer before implementation. Remove superseded paths and their dedicated tests together.
+
+Review these candidates without assuming that they must share a table.
+
+- Compare embedding completion and priority records with the verified cache and outstanding provider claims.
+  Check which provider limits, cooldowns and credential stops must survive a restart.
+- Compare folder progress with coverage records. Check how gaps and unreadable messages recover.
+- Trace account and mailbox identity across indexing, imported history and embedding profiles.
+- Separate permanent filing evidence from [temporary migration data](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
+  Preserve independent imported and indexed records. Keep the protected backup and all evidence needed for rollback.
+
+**Acceptance.** Report which update rules, writes and recovery steps changed. Explain any remaining duplication.
+Use equivalent offline fixtures for upgrade, interruption, replay and warm restart.
+Verify account isolation, preserved messages, labels and corrections, compatible publications and arrival priority.
+Compare training examples, mailbox operations and provider requests. Verify that upgrades grant no new permissions.
+Verify that unresolved provider and move claims survive without automatic retries.
 
 ### Verify unattended sorting after the redesign
 
