@@ -510,10 +510,11 @@ def _embedding_counts(registry, scope, owner, account, binding, selection, count
     return counts | {"pending": count, "discovery_complete": bool(complete)}
 
 
-def embedding_adapter(*, key_file=None, limit=0):
+def embedding_adapter(*, key_file=None, limit=0, batch_outcomes=None):
     """Select the active profile and process a batch with optional provider access."""
     if key_file:
-        service = EmbeddingService(prepare=openai_provider(key_file), allow_provider=True, limit=limit)
+        service = EmbeddingService(prepare=openai_provider(key_file), allow_provider=True, limit=limit,
+                                   batch_outcomes=batch_outcomes)
     else:
         service = EmbeddingService()
     return training_profile_selection, service.ensure_embeddings

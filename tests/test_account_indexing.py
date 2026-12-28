@@ -229,8 +229,10 @@ def test_index_worker_reports_zero_pending_before_first_sweep_finishes(index_wor
     assert run().items() >= {"pending": 0, "discovery_complete": True}.items()
 
 
-def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("observed", [False, True])
+def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, monkeypatch, observed):
     """Report a true miss offline and fill it once from the stored message."""
+    from collections import Counter
     from unittest.mock import Mock
 
     from ish.account_indexing import embedding_adapter
@@ -249,8 +251,10 @@ def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, mo
     key.write_text("synthetic-provider")
     key.chmod(0o600)
 
+    batches = Counter() if observed else None
+
     def index(registry, *, paid=False):
-        select, ensure = embedding_adapter(key_file=key if paid else None, limit=int(paid))
+        select, ensure = embedding_adapter(key_file=key if paid else None, limit=int(paid), batch_outcomes=batches)
         return run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=ensure)
 
     assert index(registry, paid=True)["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 0}.items()
@@ -269,6 +273,11 @@ def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, mo
     assert index(type(registry)(registry.path), paid=True)["embeddings"].items() >= {"created": 0, "reused": 0, "pending": 0}.items()
     provider.assert_called_once()
     assert all(command[0] not in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+
+    assert batches == ({"response_ok": 2} if observed else None)
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM generated_training_vectors").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
 
 
 def test_progressive_discovery_reaches_late_missing_vector_after_restart(tmp_path, monkeypatch):
@@ -870,9 +879,15 @@ def test_index_cli_requires_provider_opt_in_and_explicit_limit(tmp_path, monkeyp
         assert exc.value.code == 2
     poll.assert_not_called()
     assert index_cli.main(base) == 0
-    assert poll.call_args.kwargs == {"once": command == "once", "key_file": None, "limit": 0}
+    options = dict(poll.call_args.kwargs)
+    assert ("monitor" in options) == (command == "poll")
+    options.pop("monitor", None)
+    assert options == {"once": command == "once", "key_file": None, "limit": 0}
     assert index_cli.main(base + ["--allow-provider", *provider, "--embedding-limit", str(maximum)]) == 0
-    assert poll.call_args.kwargs == {"once": command == "once", "key_file": key, "limit": maximum}
+    options = dict(poll.call_args.kwargs)
+    assert ("monitor" in options) == (command == "poll")
+    options.pop("monitor", None)
+    assert options == {"once": command == "once", "key_file": key, "limit": maximum}
 
 
 def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, monkeypatch):

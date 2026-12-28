@@ -6,16 +6,25 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### Registry observability before the release candidate
+
+Follow [draft PR #78](https://github.com/frli4797/imap_sorting_hat/pull/78) for the monitoring implementation.
+The [registry monitoring guide](registry-monitoring.md) covers restricted Prometheus metrics, read-only claim and model gauges, and allowlisted progress events.
+The implementation covers index, training and automatic passes without mailbox or provider work from monitoring.
+Before cutover, verify VictoriaMetrics and VictoriaLogs collection from the pinned image.
+Test stalled-work and uncertain-outcome alerts. Verify that the collector excludes private recovery evidence.
+
 ### Prepare for the production maintenance window
 
 **Cutover is postponed.** Keep production standalone v0.1.1 running as the sole sorter.
 Wait for the maintainer to approve the maintenance window and authorize the switch.
 Keep local [#58 outside the migration](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades). Leave it stopped and archived.
 
-Prepare the operator checklist using the [offline rehearsal](migration.md#rehearse-the-standalone-migration) from [test PR #76](https://github.com/frli4797/imap_sorting_hat/pull/76).
+Check the operator checklist against the [offline rehearsal](migration.md#rehearse-the-standalone-migration) from [test PR #76](https://github.com/frli4797/imap_sorting_hat/pull/76).
 The rehearsal used simulated services. Never promote its registry or use its counts as final totals.
 
-- Identify the release image, matching converter, fresh registry location and separate key backup.
+- Verify the [CI-built release or release candidate](architecture-decisions.md#share-the-image-and-isolate-staging) and matching converter. Repeat the isolated smoke and registry restore checks on that digest.
+- Confirm the fresh registry location and separate key backup.
 - List checks for settings, mailbox identity, access controls, recovery and the unread backlog.
 - Plan for two to four hours without automatic filing. Agree on a progress check after one hour and a rollback deadline.
 
@@ -34,6 +43,8 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
+| Release candidate | Complete [registry observability](#registry-observability-before-the-release-candidate) before tagging. |
+| Monitoring verification | Before cutover, verify collection in VictoriaMetrics. Test alerts for stalled work and uncertain outcomes with the pinned image. |
 | [Production cutover](#production-cutover) | Wait for the approved window. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 | 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |
@@ -92,8 +103,11 @@ Check for [embedding upgrade holds](usage.md#review-an-embedding-upgrade-hold). 
 #### Observe sorting after cutover
 
 Check the first pass, the first hour and the first daily training cycle.
-Review automatic coverage, confidence, skips, user corrections and arrival-to-prediction time. Check results by folder.
+Review confidence, skips and correction trends by folder. Distinguish explicit corrections from inferred changes.
+Measure coverage on distinct eligible arrivals. Report gaps if repeated scans prevent an accurate count.
 Verify filing decisions before estimating precision. Report the sample size and any limits on the evidence.
+Compare held-out precision and coverage at the configured thresholds with independently reviewed live results.
+Review arrival-to-prediction time, provider token use, cost and database growth before adding more metrics.
 Use the [precision and coverage goals](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) to guide improvements.
 Revisit the profile or thresholds only when observed behaviour justifies further work.
 

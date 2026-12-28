@@ -8,10 +8,12 @@ from pathlib import Path
 import signal
 import sqlite3
 from threading import Event
+from time import monotonic
 
 from .account_configuration import ConfigurationError
 from .account_registry import AccountRegistry
 from .account_training import AccountTraining, DEFAULT_INTERVAL
+from .registry_monitoring import Monitor
 
 LOGGER = logging.getLogger(__name__)
 CHECK_SECONDS = 60
@@ -57,13 +59,16 @@ def main(argv):
         stopped = Event()
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, lambda *_: stopped.set())
+        monitor = Monitor("training")
         while not stopped.is_set():
+            started = monotonic()
             try:
                 result = service.run(interval=args.interval_seconds)
             except sqlite3.Error:
                 result = {"status": "training_storage_error"}
-            if result["status"] != "not_due":
-                LOGGER.info("Account %s %s", args.account, json.dumps(result))
+            if result["status"] == "published":
+                LOGGER.info("Account %s model publication %s", args.account, result["publication"])
+            monitor.observe(result, monotonic() - started)
             stopped.wait(min(CHECK_SECONDS, args.interval_seconds))
     except ConfigurationError as exc:
         LOGGER.error("%s", exc.code)

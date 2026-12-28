@@ -138,6 +138,34 @@ Moving the same rules into JSON or wider rows does not simplify them.
 Use table and column counts as indicators. Set no numerical target.
 [PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) replaced per-input completion records with outstanding work and a bounded scan.
 
+## Monitor registry services for operational decisions
+
+**Accepted decision.** Publish a metric only when it helps the [Operator](codex-playbook.md#operator-evidence) decide what to investigate or escalate.
+The [standalone sorter](../src/ish/app.py) starts the Prometheus exporter. The [registry commands](../src/ish/cli.py) bypass it.
+After cutover, a reachable API alone cannot show whether the indexer, trainer and sorter still make progress.
+
+| Operator question | Evidence to publish | Action |
+| --- | --- | --- |
+| Is each service making progress? | Pass outcomes, duration and last success against the expected schedule. | Investigate stalled work. Distinguish idle periods from failures. |
+| Why did mail stay in place? | Messages examined and decisions by reason. Separate dry runs from live passes. | Check missing inputs, confidence and destination policy. |
+| Did a move succeed? | Actual move outcomes and unresolved move claims, including unknown outcomes and unverified flags. | Check the receipt and mailbox evidence before recovery. |
+| Is indexing catching up? | Known pending embeddings, discovery completion, index gaps and generated versus reused inputs. | Investigate gaps or a growing queue. Zero pending can mean an incomplete scan. |
+| Can paid work proceed safely? | Provider request outcomes and unresolved provider claims. | Investigate failures and remaining claims. Never infer retry permission from a metric. |
+| Can the sorter use its model? | Compatible model availability, publication time and training outcomes. | Check the training report for failures or deferred destinations. |
+
+Reuse the existing Prometheus client, service processes, pass results and registry reports.
+Use VictoriaMetrics for trends, VictoriaLogs for diagnosis and existing infrastructure monitoring for host resources.
+Add no monitoring tables, columns, caches or background jobs. Keep collection independent of mail and provider access.
+Monitoring failures must leave scheduling, permissions, claims and sorting decisions unchanged.
+
+Restrict access to metrics. Use a fixed set of label values, such as service, mode, outcome and reason.
+Exclude mail content, addresses, folder names, identifiers, secrets and raw errors. Preserve account isolation.
+Document counter resets and missing samples. Missing evidence is unknown.
+
+Repeated checks of one unread message can produce several decisions. Pass counts cannot establish coverage of distinct arrivals.
+Keep [held-out evaluation](#evaluate-automatic-sorting-separately-from-classification) separate from live results.
+Estimate production precision from independently reviewed filings. A correction rate alone cannot establish precision.
+
 ## Preserve training history for each account
 
 **Accepted design for registry accounts.** These decisions guide the redesign before production migration.
@@ -866,6 +894,9 @@ path for automatic and manual moves. Applications outside the shared registry ca
 use its locks. A local restore cannot undo IMAP moves.
 
 ## Share the image and isolate staging
+
+For production cutover, use a CI-built image from a tagged release or release candidate.
+Verify the tag, source commit and published digest together. Test that exact image on the target platform.
 
 The standalone sorter, simulation and Gunicorn API use different commands
 from the same compatible published image. Pin the multi-platform index
