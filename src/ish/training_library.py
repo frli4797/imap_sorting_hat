@@ -59,6 +59,8 @@ _SCHEMA = (
     ) WITHOUT ROWID""",
 )
 
+HISTORY_ONLY_FORMAT = "v0.1.1-history-only"
+
 _CONTENT = ("msg_hash", "from_addr", "to_addr", "subject", "body")
 _MAPPING = ("folder", "uid", "msg_hash")
 _LEGACY = ("msg_hash", "data")
@@ -113,7 +115,8 @@ def archive_library(db, owner, account, binding):
     if _library_exists(db):
         return db.execute(
             """SELECT id, source_digest FROM training_libraries
-               WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
+               WHERE owner_id=? AND account_id=? AND binding=? AND source_format<>?""",
+            (owner, account, binding, HISTORY_ONLY_FORMAT),
         ).fetchone()
     return None
 
@@ -207,7 +210,10 @@ def _rows(source, destination, library_id, source_format, destinations, retained
         _match(retained, "content", row)
         messages[key] = set()
         if destination is not None:
-            destination.execute("INSERT INTO training_content VALUES (?, ?, ?, ?, ?, ?)", (library_id, *row))
+            destination.execute(
+                "INSERT INTO training_content (library_id, msg_hash, from_addr, to_addr, subject, body) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (library_id, *row),
+            )
     if not messages:
         raise ValueError("The cache is empty. Locate the original training backup before retrying.")
 
@@ -324,13 +330,15 @@ def import_cache(registry, owner, account, source, *, host, username, destinatio
         installed = _library_exists(db)
         scope = account, owner, binding
         existing = db.execute(
-            """SELECT id, source_digest, destinations, source_provider FROM training_libraries
+            """SELECT id, source_digest, destinations, source_provider, source_format FROM training_libraries
                WHERE account_id = ? AND owner_id = ? AND binding = ?""", scope,
         ).fetchone() if installed else None
         destination = None if dry_run or existing else db
         library_id = existing[0] if existing else str(uuid4())
         selected = json.dumps(destinations)
-        if existing and existing[2:] != (selected, source_provider):
+        if existing and existing[4] == HISTORY_ONLY_FORMAT:
+            raise TrainingConflict("This mailbox already has a history-only import.")
+        if existing and existing[2:4] != (selected, source_provider):
             raise TrainingConflict("A different label selection or source provider is already bound to this library.")
         retained = _retained_rows(db, library_id) if existing else {}
         with _cache_snapshot(source, registry.path) as cache:
@@ -389,8 +397,8 @@ def retained_examples(registry, owner, account, profile=None):
                JOIN training_labels l ON l.library_id = c.library_id AND l.msg_hash = c.msg_hash
                LEFT JOIN training_embeddings e ON e.library_id = c.library_id AND e.msg_hash = c.msg_hash
                    AND e.profile = ? AND e.provider = 'openai' AND l.state = 'imported'
-               WHERE b.account_id = ? AND b.owner_id = ? AND b.binding = ?
-               ORDER BY c.msg_hash""", (profile, account, owner, binding),
+               WHERE b.account_id = ? AND b.owner_id = ? AND b.binding = ? AND b.source_format<>?
+               ORDER BY c.msg_hash""", (profile, account, owner, binding, HISTORY_ONLY_FORMAT),
         ):
             vector = np.frombuffer(row[6], dtype="<f8") if row[6] is not None else None
             message = Message(None, *row[:4])

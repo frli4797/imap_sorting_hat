@@ -641,6 +641,39 @@ Also publish again for a model from the first account training release, which la
 
 The upgrade preserves training history and vectors in the registry.
 
+## Convert v0.1.1 message history offline
+
+Use the one-time converter to keep decoded content and folder evidence.
+
+**Caution.** Use private, complete SQLite copies in DELETE journal mode.
+Keep the original backup and the operating registry intact.
+The v0.1.1 backup contains no mailbox identity.
+Verify its source before you assert the binding.
+
+1. Prepare an offline backup and a separate copy of the current account registry.
+2. Restrict both files to the operator.
+3. Run this command from the source checkout with ISH installed.
+
+```sh
+python3 scripts/convert_v011_history.py \
+  --registry-copy /private/registry-copy.sqlite --source /private/cache.sqlite \
+  --owner OWNER --account ACCOUNT_ID --source-host IMAP_HOST \
+  --source-username IMAP_USERNAME --destination Filed/Work \
+  --assert-mailbox-binding --dry-run
+```
+
+4. Add one `--destination` option for each exact historical destination folder.
+5. Check the message, folder association and label counts.
+6. To apply the conversion to the registry copy, repeat the command without `--dry-run`.
+
+The converter skips the old vectors and models.
+An exact replay checks retained records and preserves newer label edits.
+The converter refuses a different snapshot for an existing import.
+To roll back before promotion, discard the unpromoted registry copy.
+
+An imported record and an indexed observation can share stored content.
+Each retains its own filing evidence. The converter grants no embedding or move permission.
+
 ## Preserve training history from v0.1.1
 
 Import the SQLite cache directly into an existing account registry with

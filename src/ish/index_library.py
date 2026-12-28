@@ -138,17 +138,27 @@ def initialize_library(db):
     )
 
 
-def store_content(db, scope, message):
-    """Keep immutable decoded content without creating a mailbox observation."""
+def _content_slot(db, scope, message):
+    """Resolve the collision-safe content slot without writing."""
     key = message.hash()
     payload = encode_index_content(message)
+    if scope is None:
+        return key, payload, False
+    fields = json.loads(payload)
     existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
-    if existing is not None and json.loads(existing[0]) != json.loads(payload):
+    if existing is not None and json.loads(existing[0]) != fields:
         key = decoded_content_key(payload)
-    db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
-    if json.loads(db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?",
-                             (scope, key)).fetchone()[0]) != json.loads(payload):
-        raise PreviewError("index_content_conflict")
+        existing = db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone()
+        if existing is not None and json.loads(existing[0]) != fields:
+            raise PreviewError("index_content_conflict")
+    return key, payload, existing is not None
+
+
+def store_content(db, scope, message):
+    """Keep immutable decoded content and return its collision-safe key."""
+    key, payload, exists = _content_slot(db, scope, message)
+    if not exists:
+        db.execute("INSERT INTO index_content VALUES (?, ?, ?)", (scope, key, payload))
     return key
 
 

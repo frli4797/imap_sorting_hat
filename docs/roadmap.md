@@ -6,6 +6,13 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### PR 4b. Convert v0.1.1 message history
+
+Use the [offline converter](migration.md#convert-v011-message-history-offline) on a private registry copy.
+Verify dry run, replay and rollback with synthetic mail.
+Keep independent indexed observations and historical labels for the rehearsal.
+
+
 ### PR 4. Unify the message library
 
 Implement the approved design in [draft #65](https://github.com/frli4797/imap_sorting_hat/pull/65).
