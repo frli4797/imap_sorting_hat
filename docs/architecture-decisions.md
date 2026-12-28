@@ -2,7 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-27.
+First recorded 2026-12-14. Updated 2026-12-28.
 
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
@@ -15,6 +15,12 @@ The [roadmap](roadmap.md) owns priorities and remaining work.
 | Enterprise Architect | Review proposals and implementation against these decisions. Discuss gaps and trade-offs with the maintainer. Record agreed principles and send recommendations to the Architect. Leave code and tests unchanged. |
 | Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Check failure scenarios, preserved behavior and regression coverage. |
 | Developer | Own the proposal, implementation, tests, guides and fixes. Simplify the change before review. Raise conflicts before changing behavior. |
+| Operator agent | Investigate production behavior. Maintain historical measurements and report operational risks. Advise the team without approving changes. |
+
+The deployed version can differ from `main`. Use [Operator evidence](codex-playbook.md#operator-evidence) to test assumptions about real workloads and failures.
+The Operator agent cannot exercise the human operator's authority over deployments, recovery or spending.
+The Architect assesses coupling and maintainability. The Enterprise Architect weighs complexity trends against business value.
+Historical measurements supplement the developer's exact PR comparison. They add no review gate.
 
 Use the [developer implementation contract](codex-playbook.md#developer-implementation-contract) for proposals and PR reviews.
 Separate correctness and complexity reviews help catch different failures before they become expensive to fix.
