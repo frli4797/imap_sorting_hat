@@ -10,6 +10,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 Use the [grouped evaluation from PR 6](https://github.com/frli4797/imap_sorting_hat/pull/73) to compare [input formats and vector sizes](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately).
 Keep one active profile per account. Start with the [existing offline evidence](architecture-decisions.md#evidence-from-the-pre-58-backup) and synthetic messages.
+The [offline evaluation](embedding-profile-evaluation.md) records synthetic results and remaining evidence. Profile selection and runtime integration remain open.
 
 **Caution.** Provider experiments send mail externally and can incur charges. Obtain authorization before sending any text.
 
