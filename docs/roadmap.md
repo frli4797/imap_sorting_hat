@@ -8,7 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 6. Train on eligible observations
 
-**Implementation in progress.** Follow the [PR 6 feature branch](https://github.com/frli4797/imap_sorting_hat/compare/main...feature/eligible-training-observations).
+**Implementation in progress.** Follow the [draft PR #73](https://github.com/frli4797/imap_sorting_hat/pull/73).
 Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
 Require [10 distinct eligible messages per destination](architecture-decisions.md#select-destinations-for-each-training-run) at each training run.
 Keep [sorting to existing valid destinations](architecture-decisions.md#keep-sorting-when-a-destination-is-added) when a user adds a folder.
