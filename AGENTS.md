@@ -17,6 +17,12 @@ The standalone `ish` sorter:
 
 ## High-Signal Rules
 
+- Follow the [developer implementation contract](docs/codex-playbook.md#developer-implementation-contract).
+  Keep one developer responsible for the change through verification.
+  Before significant implementation, obtain independent Architect and Enterprise Architect reviews of the proposal.
+  Require both independent reviews of every PR before merge.
+  Launch two separate reviewer agents in parallel when practical. Give both the same revision.
+  Reviewers return findings to the owner. Do not delegate further from a review.
 - Follow the [architecture review roles](docs/architecture-decisions.md#architecture-review-roles).
   The Enterprise Architect reviews decisions with the human maintainer and hands recommendations to the Architect.
   The Enterprise Architect may edit only documentation and agent guidance. Leave code and tests unchanged in this role.

@@ -3,6 +3,76 @@
 Choose the [agent role](architecture-decisions.md#architecture-review-roles) for the task.
 Use implementation prompts with developers. Ask the Enterprise Architect for a review and recommendations.
 
+## Developer implementation contract
+
+Keep one developer responsible for the change and its review evidence.
+Use the task description or PR body for the brief. Link existing decisions and [roadmap criteria](roadmap.md) instead of copying them.
+
+### Before coding
+
+Treat changes to shared rules, persistent state, mailbox safety, provider costs or recovery as significant.
+Also include changes with material effects on complexity or runtime.
+For routine changes, state the scope and verification plan. Skip only the proposal review.
+
+For significant changes, prepare one brief.
+
+1. State the outcome, exclusions, preserved behavior and acceptance criteria.
+2. Identify the existing owner of each rule. Name the code and tests you can reuse or remove.
+3. Describe the simplest viable solution. Explain why any simpler alternative fails a requirement.
+4. Estimate net production and test lines separately. List distinct failure scenarios and shared offline fixtures.
+5. Justify each new abstraction, dependency and stored field. Estimate extra work per poll and external calls where applicable.
+6. Request [both independent reviews](#independent-reviews) of the same brief. Resolve blockers before implementing the affected work.
+
+Use estimates to detect design drift. Never compress code or drop safeguards to meet a line target.
+If the design materially exceeds the estimate, explain why and reassess the simpler option.
+Return changed assumptions to both reviewers before continuing affected work.
+For departures, [obtain explicit maintainer agreement](architecture-decisions.md#discuss-departures-with-the-human-maintainer).
+
+### Before submitting
+
+1. Follow the [validation rules](../AGENTS.md#safe-validation). For documentation alone, review the prose and check links and examples manually.
+   For code changes, start with focused offline tests.
+2. Remove duplicate rules, speculative abstractions, redundant checks and derivable state where safe.
+3. Remove obsolete paths and tests together. Document remaining compatibility users and the removal condition.
+4. Reduce fixture setup and mocks. Test production behavior and preserve each distinct safeguard.
+5. Repeat affected checks after simplification. Report what you removed or why further cuts would lose coverage or behavior.
+6. For significant changes, compare actual costs with the brief. Include the [complexity evidence](architecture-decisions.md#review-complexity-against-business-value) once in the PR.
+
+### Independent reviews
+
+1. Assign an Architect and an Enterprise Architect separate from each other and the developer.
+2. Give both the same proposal or revision, constraints and evidence. For routine work, supply the scope and verification plan.
+3. Start both reviews in parallel when practical. If capacity requires sequential reviews, collect both assessments before sharing findings.
+4. Ask each reviewer for one verdict and one consolidated list. Include evidence, impact and the smallest correction for each finding.
+5. Combine overlapping findings once. Record both verdicts and missing evidence with the task.
+
+For proposals, obtain both verdicts before coding. Keep the reviewed brief with the task until the PR exists.
+
+For PRs, use the following steps.
+
+1. Identify the exact base and head commits for both reviewers.
+2. Record the review results in the PR. Include proposal verdicts when applicable.
+3. Resolve blockers in one pass where practical.
+4. If the revision changes, have both reviewers check the changes and possible regressions.
+5. If assumptions change, reopen the affected design review.
+6. Require both reviewers to clear the final revision before merge. Mark unavailable reviews as pending.
+
+| Reviewer | Proposal | Implementation |
+| --- | --- | --- |
+| Architect | Define boundaries, failure cases and acceptance tests. | Check correctness, isolation, recovery and missing regressions. |
+| Enterprise Architect | Seek simpler alternatives. Challenge new state and expected costs. | Check actual costs, duplicate rules, fixture complexity and removable code. |
+
+| Finding | Developer action |
+| --- | --- |
+| Blocker | Resolve before proceeding with affected work. Escalate conflicts with accepted decisions to the maintainer. |
+| Improvement | Include small changes within scope when practical. |
+| Follow-up | Record independent work separately for prioritization. |
+| Observation | No action required. |
+
+For recurring defects, add a focused regression test or improve the relevant guidance.
+Track first-review blockers and complexity findings, redesigns, lines removed after review, review rounds and escaped defects.
+Use these trends to improve the brief. Separate scope changes from avoidable rework.
+
 ## Good Default Framing
 
 When asking for work, include:
