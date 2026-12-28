@@ -6,16 +6,12 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### Design registry observability before the release candidate
+### Registry observability before the release candidate
 
-Propose the simplest design for one PR covering the [Operator's monitoring needs](architecture-decisions.md#monitor-registry-services-for-operational-decisions).
-Review the design with the maintainer and Enterprise Architect before implementation.
-For each signal, identify its source, owning process, expected reset behavior and the action it supports.
-
-- Cover service health, sorting decisions, move outcomes, embedding backlog, provider failures, unresolved claims and model availability.
-- Reuse existing reports where they answer the question. Keep detailed folder results in restricted reports.
-- Test idle and failed passes, restart, incomplete discovery, dry-run isolation and uncertain outcomes with small offline fixtures.
-- Check that monitoring adds no persistent state, mailbox reads or provider requests. Verify that labels contain no private data.
+The [registry monitoring guide](registry-monitoring.md) covers restricted Prometheus metrics, read-only claim and model gauges, and allowlisted progress events.
+The implementation covers index, training and automatic passes without mailbox or provider work from monitoring.
+Before cutover, verify VictoriaMetrics and VictoriaLogs collection from the pinned image.
+Test stalled-work and uncertain-outcome alerts. Verify that the collector excludes private recovery evidence.
 
 ### Prepare for the production maintenance window
 
@@ -46,7 +42,7 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| Release candidate | Complete [registry observability](#design-registry-observability-before-the-release-candidate) before tagging. |
+| Release candidate | Complete [registry observability](#registry-observability-before-the-release-candidate) before tagging. |
 | Monitoring verification | Before cutover, verify collection in VictoriaMetrics. Test alerts for stalled work and uncertain outcomes with the pinned image. |
 | [Production cutover](#production-cutover) | Wait for the approved window. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |

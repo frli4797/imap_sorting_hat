@@ -202,7 +202,7 @@ def _settle(db, scope, profile, token, call, lease, headers, issue):
 class EmbeddingService:
     """Reuse and fill one cache behind a bounded, explicitly authorized sender."""
 
-    def __init__(self, *, embed=None, prepare=None, allow_provider=False, limit=0):
+    def __init__(self, *, embed=None, prepare=None, allow_provider=False, limit=0, batch_outcomes=None):
         """Limit paid attempts even when several batches use the same service."""
         if allow_provider and ((embed is None) == (prepare is None) or not 1 <= limit <= 100_000):
             raise ValueError("Authorized embedding use requires a provider and a bounded limit.")
@@ -210,6 +210,7 @@ class EmbeddingService:
         self._prepare = prepare
         self._remaining = limit if allow_provider else 0
         self._budget_lock = Lock()
+        self._batch_outcomes = batch_outcomes
 
     def fill(self, registry, owner, account, binding, profile, source, after, size):
         """Fill one explicit page of stored inputs, even for an unpublished profile."""
@@ -379,6 +380,8 @@ class EmbeddingService:
                 if issue:
                     issues.add(issue)
                 if not pending:
+                    if issue and self._batch_outcomes is not None:
+                        self._batch_outcomes[f"local:{issue}"] += 1
                     return reused, issues
                 token = str(uuid4())
                 db.executemany("INSERT INTO embedding_claims (scope_id, profile, input_digest, token) VALUES (?, ?, ?, ?)",
@@ -387,6 +390,8 @@ class EmbeddingService:
                 self._remaining -= len(pending)
         texts = [group[0][3] for group, _ in pending.values()]
         matrix, headers, issue = _send_request(call, profile, texts)
+        if self._batch_outcomes is not None:
+            self._batch_outcomes[issue or "response_ok"] += 1
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             _settle(db, scope.id, profile, token, call, lease, headers, issue)

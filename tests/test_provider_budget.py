@@ -62,9 +62,10 @@ class IndexedCandidates(EmbeddingService):
                                          candidates=candidates, **options)
 
 
-def service(send, *, credential="synthetic", limit=64):
+def service(send, *, credential="synthetic", limit=64, batch_outcomes=None):
     """Use the production scheduler with a fake provider."""
-    return IndexedCandidates(prepare=lambda *_: ProviderCall(credential, send), allow_provider=True, limit=limit)
+    return IndexedCandidates(prepare=lambda *_: ProviderCall(credential, send), allow_provider=True, limit=limit,
+                             batch_outcomes=batch_outcomes)
 
 
 def candidate(subject, body, priority=2):
@@ -337,16 +338,24 @@ def test_rejection_retries_after_restart_and_retry_after(tmp_path, monkeypatch, 
     def throttle(*_):
         raise ProviderRejected("embedding_rate_wait", {"retry-after": "70"})
 
-    assert service(throttle).ensure_embeddings(**scope, candidates=[item]) == ({}, {"embedding_rate_wait"})
+    from collections import Counter
+
+    outcomes = Counter()
+    assert service(throttle, batch_outcomes=outcomes).ensure_embeddings(
+        **scope, candidates=[item],
+    ) == ({}, {"embedding_rate_wait"})
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
     scope["registry"] = AccountRegistry(registry.path)
     clock[0] += 69
-    assert service(lambda *_: pytest.fail("sent during cooldown")).ensure_embeddings(
+    assert service(lambda *_: pytest.fail("sent during cooldown"), batch_outcomes=outcomes).ensure_embeddings(
         **scope, candidates=[item],
     ) == ({}, {"embedding_rate_wait"})
     clock[0] += 1
-    assert service(vectors).ensure_embeddings(**scope, candidates=[item]) == ({item[0]: "created"}, set())
+    assert service(vectors, batch_outcomes=outcomes).ensure_embeddings(
+        **scope, candidates=[item],
+    ) == ({item[0]: "created"}, set())
+    assert outcomes == {"embedding_rate_wait": 1, "local:embedding_rate_wait": 1, "response_ok": 1}
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, None, KeyboardInterrupt])

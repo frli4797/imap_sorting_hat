@@ -279,6 +279,8 @@ Independent training, Preview and automatic prediction use verified vectors for 
 
 ## Registry automatic sorting
 
+See [registry monitoring](registry-monitoring.md) for restricted metrics and central log collection.
+
 The [scheduler](../src/ish/automatic_sorting.py) reads due times from the registry.
 By default, an enabled account becomes due 30 seconds after each pass starts.
 New mail can wait longer for indexing, embedding or a compatible model.

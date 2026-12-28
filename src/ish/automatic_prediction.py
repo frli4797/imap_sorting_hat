@@ -123,6 +123,7 @@ def predict_sorting(registry, owner, account, config, deadline, state, model, th
                   messages_unavailable=reasons["index_pending"])
     return {
         "counts": counts,
+        "decision_reasons": reasons,
         "limit_reached": limited,
         "source_coverage_truncated": limited,
         "decisions": decisions,

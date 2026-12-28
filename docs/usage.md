@@ -287,6 +287,8 @@ For containers, see [Train a registry account in Docker](docker.md#train-a-regis
 
 ## Run registry automatic sorting
 
+See [registry monitoring](registry-monitoring.md) for restricted metrics and central log collection.
+
 Use this daemon to poll [imported accounts](migration.md#import-settings-into-the-account-registry).
 New imports start with scheduled passes off. The daemon starts in dry-run mode.
 An account with no saved interval becomes due 30 seconds after each pass starts.

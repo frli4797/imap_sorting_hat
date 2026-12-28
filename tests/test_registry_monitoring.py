@@ -1,0 +1,127 @@
+"""Registry monitoring must preserve private recovery and operational state."""
+
+import io
+import json
+import sys
+from unittest.mock import Mock
+
+from prometheus_client import generate_latest
+
+from registry_fixtures import (  # noqa: F401
+    automatic_fixture, import_fixture, move_fixture, prepare_model, registry_fixture, settings,
+)
+from ish import registry_monitoring
+
+from ish.registry_monitoring import Monitor, public_pass, registry_snapshot
+
+
+def test_public_pass_rebuilds_an_allowlisted_result():
+    raw = {
+        "status": "complete", "mode": "live", "examined": 4,
+        "decisions": {"low_confidence": 2, "private-folder": 1},
+        "outcomes": [{"status": "applied", "reason": "private-mail"},
+                     {"status": "outcome_unknown", "reason": "private-key"}],
+        "operation_id": "private-operation", "model_publication": "private-model",
+    }
+    result = public_pass("automatic", raw, 1)
+    assert result["counts"]["examined"] == 4
+    assert result["decisions"] == {"low_confidence": 2, "other": 1}
+    assert result["moves"] == {"applied": 1, "outcome_unknown": 1}
+    assert "private" not in json.dumps(result)
+
+
+def test_lost_result_has_no_fabricated_work_and_idle_logs_are_bounded(monkeypatch, capsys):
+    monitor = Monitor("index")
+    monitor.observe(None, 1, failure="deadline_exceeded")
+    for _ in range(90):
+        monitor.idle()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(events) == 2
+    assert events[0]["outcome"] == "unknown"
+    assert events[0]["cause"] == "child_timeout"
+    assert not ({"counts", "moves", "provider_batches", "progress"} & events[0].keys())
+    assert events[1]["kind"] == "idle"
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    monitor.observe({"status": "complete", "embeddings": {"pending": 0, "discovery_complete": False}}, .5)
+    assert json.loads(sys.stdout.getvalue())["progress"] == {"pending": 0, "discovery_complete": 0}
+
+
+def test_read_only_snapshot_preserves_expired_unresolved_move(registry_fixture):
+    fixture = registry_fixture
+    account = fixture.accounts[0].id
+    with fixture.registry._connect() as db:
+        db.execute("""INSERT INTO sorting_previews
+                      (id,account_id,owner_id,binding,expires_at) VALUES ('preview',?,'alice','binding',100)""", (account,))
+        db.execute("""INSERT INTO sorting_operations VALUES
+                      ('operation','preview',?,'binding','key','[]',10,'running')""", (account,))
+        db.execute("""INSERT INTO sorting_proposals VALUES
+                      ('proposal','preview','INBOX',1,1,'Private folder',1)""")
+        db.execute("INSERT INTO sorting_items VALUES ('operation','proposal',0,'sending',NULL,NULL)")
+    before = fixture.registry.path.read_bytes()
+    state = registry_snapshot(fixture.registry, ("alice", account), now=20)
+    assert state["moves"]["expired_sending"] == 1
+    assert state["moves"]["sending"] == 0
+    assert fixture.registry.path.read_bytes() == before
+
+
+def test_scrape_is_dedicated_bounded_and_unknown_when_read_fails(monkeypatch, registry_fixture, capsys):
+    fixture = registry_fixture
+    listen = Mock()
+    monkeypatch.setattr(registry_monitoring, "start_http_server", listen)
+    monkeypatch.delenv("ISH_REGISTRY_METRICS_PORT", raising=False)
+    monitor = Monitor("index")
+    monitor.start(fixture.registry, scope=("alice", fixture.accounts[0].id))
+    listen.assert_not_called()
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_ADDR", "0.0.0.0")
+    monitor.start(fixture.registry, scope=("alice", fixture.accounts[0].id))
+    listen.assert_not_called()
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_ADDR", "127.0.0.1")
+    monitor.start(fixture.registry, scope=("alice", fixture.accounts[0].id))
+    listen.assert_called_once_with(9112, addr="127.0.0.1", registry=monitor.metrics)
+    monitor.observe({"status": "complete", "embeddings": {"pending": 0, "discovery_complete": False}}, .2)
+    exposition = generate_latest(monitor.metrics).decode()
+    assert 'ish_registry_snapshot_available{service="index"} 1.0' in exposition
+    assert 'ish_registry_passes_total{mode="unknown",outcome="complete",service="index"} 1.0' in exposition
+    assert "ish_training_accuracy" not in exposition and "alice" not in exposition
+
+    monkeypatch.setattr(registry_monitoring, "registry_snapshot", Mock(side_effect=OSError("private path")))
+    monitor.observe(None, .3)
+    exposition = generate_latest(monitor.metrics).decode()
+    assert 'ish_registry_snapshot_available{service="index"} 0.0' in exposition
+    assert "ish_registry_provider_claims" not in exposition
+    assert 'ish_registry_index_progress{kind="pending",service="index"} NaN' in exposition
+    assert "private path" not in capsys.readouterr().out + exposition
+    restarted = Monitor("index")
+    restarted.start(fixture.registry, scope=("alice", fixture.accounts[0].id))
+    assert "ish_registry_passes_total{" not in generate_latest(restarted.metrics).decode()
+
+
+def test_models_are_scoped_and_scrapes_do_not_load_artifacts(automatic_fixture, monkeypatch):
+    fixture = automatic_fixture
+    settings(fixture, 0, automatic_sorting=True)
+    prepare_model(fixture, 0)
+    fixture.imap_factory.reset_mock()
+    monkeypatch.setattr("ish.automatic_model.joblib.load", Mock(side_effect=AssertionError("model loaded")))
+    account = fixture.accounts[0].id
+    assert registry_snapshot(fixture.registry, None, now=0)["models"]["compatible"] == 1
+    settings(fixture, 0, ignore_folders=["Ignored"])
+    assert registry_snapshot(fixture.registry, ("alice", account), now=0)["models"] == {
+        "compatible": 0, "awaiting_folder_discovery": 1, "unavailable": 0,
+    }
+    assert registry_snapshot(fixture.registry, ("bob", fixture.accounts[1].id), now=0)["models"]["unavailable"] == 1
+    fixture.imap_factory.assert_not_called()
+
+
+def test_output_failure_and_exporter_failure_leave_observation_non_fatal(monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("private path")
+
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monkeypatch.setattr(registry_monitoring, "start_http_server", fail)
+    monitor = Monitor("automatic")
+    monitor.start(None)
+    assert monitor.metrics is None
+    monkeypatch.setattr("sys.stdout", Mock(write=fail))
+    monitor.observe({"status": "complete", "examined": 2}, 1)
+    monitor.idle()

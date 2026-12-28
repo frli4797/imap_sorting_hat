@@ -1,6 +1,7 @@
 """Run explicit index passes and record operator-confirmed corrections."""
 
 import argparse
+from collections import Counter
 import json
 import logging
 import os
@@ -18,26 +19,35 @@ from .account_indexing import (
 from .account_registry import AccountRegistry
 from .index_library import confirm_correction, indexed_examples
 from .preview_runner import PreviewError, run_bounded
+from .registry_monitoring import Monitor
 
 LOGGER = logging.getLogger(__name__)
 
 
-def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
+def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0, monitor=None):
     """Run isolated passes on the account cadence without involving the sorter."""
     registry.check_schema()
+    if monitor is not None:
+        monitor.start(registry, scope=(owner, account))
     while not stopped.is_set():
         started = time.monotonic()
+        args = [str(registry.path), owner, account, str(key_file) if key_file else None, limit]
+        if monitor is not None:
+            args.append(True)
+        failure = observed = None
         try:
-            result = run_bounded(
-                "ish.index_cli", [str(registry.path), owner, account, str(key_file) if key_file else None, limit],
+            result = observed = run_bounded(
+                "ish.index_cli", args,
                 timeout=PASS_SECONDS + (35 if key_file else 5),
             )
         except PreviewError as exc:
-            result = {"status": exc.code}
+            failure = exc.code
+            result = {"status": failure}
         if once:
             print(json.dumps(result))
             return 0 if result["status"] == "complete" else 1
-        LOGGER.info("Account %s %s", account, json.dumps(result))
+        if monitor is not None:
+            monitor.observe(observed, time.monotonic() - started, failure=failure)
         snapshot = AccountConfigurationService(registry).resolve(owner, account, require_imported=True)
         interval = snapshot.automation["poll_interval_seconds"]
         delay = .1 if result.get("backlog") else interval - (time.monotonic() - started)
@@ -85,8 +95,10 @@ def main(argv):
             stopped = Event()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(signum, lambda *_: stopped.set())
-            return _poll(registry, args.owner, args.account, stopped, once=args.command == "once",
-                         key_file=key_file, limit=limit or 0)
+            options = {"key_file": key_file, "limit": limit or 0}
+            if args.command == "poll":
+                options["monitor"] = Monitor("index")
+            return _poll(registry, args.owner, args.account, stopped, once=args.command == "once", **options)
         if args.command == "reset-provider":
             from .registry_embeddings import reset_provider_stop
 
@@ -112,14 +124,19 @@ def main(argv):
 def _worker():
     """Report only sanitized results from an isolated indexing pass."""
     logging.disable(logging.CRITICAL)
-    path, owner, account, key_file, limit = json.load(sys.stdin)
+    path, owner, account, key_file, limit, *observed = json.load(sys.stdin)
+    batches = Counter() if observed else None
     try:
-        select, ensure = embedding_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
+        select, ensure = embedding_adapter(key_file=Path(key_file) if key_file else None, limit=limit,
+                                           batch_outcomes=batches)
         result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embeddings=ensure)
     except PreviewError as exc:
         result = {"status": exc.code}
     except Exception:
         result = {"status": "index_pass_failed"}
+    if batches is not None:
+        result["provider_batches"] = {name: count for name, count in batches.items() if not name.startswith("local:")}
+        result["provider_deferrals"] = {name[6:]: count for name, count in batches.items() if name.startswith("local:")}
     print(json.dumps({"result": result}, allow_nan=False))
 
 

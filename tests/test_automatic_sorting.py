@@ -747,7 +747,7 @@ def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automat
     assert len(moves) == 5
 
 
-def test_running_daemon_observes_publications_and_failed_fit(automatic_fixture, monkeypatch):
+def test_running_daemon_observes_publications_and_failed_fit(automatic_fixture, monkeypatch, capsys):
     """Use one supervisor across three scheduled passes and two real publications."""
     from threading import Event
     from types import SimpleNamespace
@@ -803,8 +803,15 @@ def test_running_daemon_observes_publications_and_failed_fit(automatic_fixture, 
     monkeypatch.setattr(AutomaticModel, "predict", observe)
     monkeypatch.setattr(automatic_sorting, "_run_child", run_child)
     monkeypatch.setattr(automatic_sorting, "time", SimpleNamespace(time=lambda: now, monotonic=monotonic))
-    automatic_sorting.serve(fixture.registry, allow_live=False,
+    monitor = automatic_sorting.Monitor("automatic")
+    capsys.readouterr()
+    automatic_sorting.serve(fixture.registry, allow_live=False, monitor=monitor,
                             stopped=SimpleNamespace(is_set=stopped.is_set, wait=advance))
+    public = capsys.readouterr().out
+    events = [json.loads(line) for line in public.splitlines()]
+    assert len(events) == 3
+    assert all(event["outcome"] == "dry_run" and event["counts"]["proposed"] == 2 for event in events)
+    assert all(value not in public for value in (account, *publications))
     assert publications[0] != publications[1]
     assert observed == [publications[0], publications[1], publications[1]]
     assert [(result["status"], result["proposed"]) for result in evidence] == [("dry_run", 2)] * 3

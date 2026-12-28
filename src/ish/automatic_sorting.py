@@ -18,6 +18,7 @@ from .account_mailbox import time_remaining
 from .account_registry import AccountRegistry
 from .move_store import APPLY_SECONDS, MoveRequestError, MoveStore
 from .preview_runner import DEADLINE_SECONDS, PreviewError, run_bounded
+from .registry_monitoring import Monitor
 from .settings import resolve_classification_thresholds
 
 WORKERS = 4
@@ -72,6 +73,8 @@ def _sort_account(registry, service, owner, account, snapshot, allow_live):
     time_remaining(deadline)
     summary = {
         "status": "dry_run" if dry_run else "complete",
+        "mode": "dry_run" if dry_run else "live",
+        "decisions": result.get("decision_reasons", {}),
         "model_publication": model.publication,
         "source_coverage_truncated": result["source_coverage_truncated"],
         "limit_reached": result["limit_reached"],
@@ -123,31 +126,40 @@ def _run_child(registry, owner, account, allow_live):
     )
 
 
-def serve(registry, *, allow_live, stopped):
+def serve(registry, *, allow_live, stopped, monitor=None):
     """Supervise independent passes with bounded concurrency until shutdown."""
     running = {}
     with ThreadPoolExecutor(max_workers=WORKERS) as workers:
         while True:
-            for account, task in list(running.items()):
+            for account, (task, started) in list(running.items()):
                 if task.done():
+                    failure = None
                     try:
                         result = task.result()
                     except PreviewError as exc:
-                        result = {"status": exc.code}
-                    LOGGER.info("Account %s %s", account, json.dumps(result))
+                        result = None
+                        failure = exc.code
+                    if result is not None and "model_publication" in result:
+                        # Keep publication-to-decision correlation in restricted stderr.
+                        LOGGER.info("Account %s %s", account, json.dumps(result))
+                    if monitor is not None:
+                        monitor.observe(result, time.monotonic() - started, failure=failure)
                     del running[account]
             if stopped.is_set() and not running:
                 return
             if not stopped.is_set() and len(running) < WORKERS:
                 for owner, account in due_accounts(registry, time.time()):
                     if account not in running and not stopped.is_set():
-                        running[account] = workers.submit(_run_child, registry, owner, account, allow_live)
+                        started = time.monotonic()
+                        running[account] = (workers.submit(_run_child, registry, owner, account, allow_live), started)
                         if len(running) >= WORKERS:
                             break
             if stopped.is_set():
                 # Continue to collect completed work after the signal.
-                wait(running.values(), timeout=1, return_when=FIRST_COMPLETED)
+                wait([task for task, _ in running.values()], timeout=1, return_when=FIRST_COMPLETED)
             else:
+                if monitor is not None and not running:
+                    monitor.idle()
                 stopped.wait(1)
 
 
@@ -166,7 +178,9 @@ def main(argv):
         signal.signal(signum, lambda *_: stopped.set())
     try:
         registry.check_schema()
-        serve(registry, allow_live=args.allow_live_moves, stopped=stopped)
+        monitor = Monitor("automatic")
+        monitor.start(registry)
+        serve(registry, allow_live=args.allow_live_moves, stopped=stopped, monitor=monitor)
     except (OSError, sqlite3.Error, ValueError):
         LOGGER.error("Could not access the account registry.")
         return 1

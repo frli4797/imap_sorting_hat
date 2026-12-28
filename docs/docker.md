@@ -125,6 +125,8 @@ See [Index an imported account](usage.md#index-an-imported-account) for results 
 
 ## Train a registry account in Docker
 
+See [registry monitoring](registry-monitoring.md) for restricted metrics and central log collection.
+
 Use an approved image that includes `ish train`. Mount the existing registry directory with write access.
 The container needs no network, settings file or key mounts.
 
