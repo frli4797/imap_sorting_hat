@@ -307,12 +307,24 @@ def test_changed_snapshot_refused_without_writes(converter, history):
         assert registry.path.read_bytes() == before
 
 
-@pytest.mark.parametrize("vector", [b"invalid", pickle.dumps([0.125] * 1536)], ids=["damaged", "valid"])
-def test_source_reader_never_requests_vector_rows(converter, history, monkeypatch, vector):
-    registry, _, source, message = history
+@pytest.mark.parametrize("vectors", [(), (b"invalid",), (0.125,), (0.125, -0.125)],
+                         ids=["missing", "damaged", "valid", "conflicting"])
+def test_source_reader_never_requests_vector_rows(converter, history, monkeypatch, vectors):
+    """Two filing decisions share a profile A input, regardless of old vector evidence."""
+    import numpy as np
+
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+
+    registry, account, source, message = history
+    other = Message(None, "second@example.test", None, "Independent", message.body)
     with sqlite3.connect(source) as db:
-        db.execute("CREATE TABLE embeddings (msg_hash TEXT, data BLOB)")
-        db.execute("INSERT INTO embeddings VALUES (?, ?)", (message.hash(), vector))
+        db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
+                   (other.hash(), other.from_addr, other.to_addr, other.subject, other.body))
+        db.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[1], 32, other.hash()))
+        db.execute("CREATE TABLE embeddings (msg_hash TEXT PRIMARY KEY, data BLOB)")
+        for item, value in zip((message, other), vectors):
+            data = value if isinstance(value, bytes) else pickle.dumps(np.full(1536, value))
+            db.execute("INSERT INTO embeddings VALUES (?, ?)", (item.hash(), data))
     connect = sqlite3.connect
     reads = set()
 
@@ -332,8 +344,29 @@ def test_source_reader_never_requests_vector_rows(converter, history, monkeypatc
     monkeypatch.setattr(sqlite3, "connect", trace_source)
     assert convert(converter, history)["status"] == "imported"
     assert reads == {"messages_content", "folder_messages"}
+    assert {row.key: row.label for row in message_library(registry, "owner", account)} == {
+        message.hash(): DESTINATIONS[0], other.hash(): DESTINATIONS[1],
+    }
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
     with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM generated_training_vectors").fetchone() == (0,)
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_embeddings'").fetchone() is None
+
+    sent = []
+
+    def generate(selected, texts):
+        assert selected.id == profile and selected.dimension == 1536
+        sent.extend(texts)
+        return [[0.5] * selected.dimension for _ in texts]
+
+    source.unlink()
+    service = EmbeddingService(embed=generate, allow_provider=True, limit=2)
+    for expected in (1, 0):
+        result = service.fill(type(registry)(registry.path), "owner", account, binding, profile, "history", "", 2)
+        assert (result["created"], result["reused"], result["pending"]) == (expected, 2 - expected, 0)
+    assert sent == [message.body]
 
 
 def test_refuses_hard_link_and_accepts_real_registry_copy(converter, history, tmp_path):

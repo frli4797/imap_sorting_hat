@@ -8,7 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 9. Rehearse migration and rollback offline
 
-Run the [offline rehearsal](#rehearse-the-one-time-v011-migration) in a fresh, disposable registry with simulated services.
+Review the [offline rehearsal](migration.md#rehearse-the-standalone-migration) and [acceptance checks](#rehearse-the-one-time-v011-migration) before cutover.
 Use a consistent copy of production v0.1.1 and its effective settings. Leave the production sorter running.
 Use v0.1.1 behaviour and history to assess cutover and rollback. The earlier evaluation sample does not define the expected import counts.
 Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and verify the effective [registry confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
