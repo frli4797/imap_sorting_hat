@@ -71,7 +71,7 @@ Report relevant changes in three short sections. Mark missing measurements and e
 
 | Review area | Evidence to report |
 | --- | --- |
-| Measurements | Separate production and tests, including fixtures. Report lines added, removed and net change. Compare function and class counts, internal dependencies, complex functions, tables and fields. Compare test duration and relevant runtime costs. |
+| Measurements | Separate production and tests, including fixtures. Report lines added, removed and net change. Compare function and class counts, internal dependencies, complex functions and [database complexity](#compare-database-complexity). Compare test duration and relevant runtime costs. |
 | Architecture | Identify the user benefit, responsibilities added or removed and duplicated rules. Trace one likely requirement change. Which components must change together? Explain new state, transitions, failure recovery and when temporary paths can go. |
 | Tests | Map distinct risks to tests that exercise production behavior. Identify redundant tests, complex fixtures, branching, excessive mocks and dependence on private details. Explain which regressions could still escape. |
 
@@ -87,6 +87,24 @@ For critical safeguards, consider disabling one check in an isolated offline run
 
 Use existing tools and reviewer judgment. Avoid a combined score, universal thresholds or new CI infrastructure.
 Keep specific [roadmap acceptance criteria](roadmap.md#simplify-the-implementation-before-production-migration) in force.
+
+### Compare database complexity
+
+Include database complexity in significant PR reviews and comparisons across releases.
+A change can add repeated queries or new recovery rules without changing a table.
+If the database is unaffected, say so briefly. Mark missing measurements as unknown.
+
+Compare the same features and workload on both revisions. Report relevant differences in the existing review sections.
+
+| Area | Evidence to compare |
+| --- | --- |
+| Schema | Count tables, columns, indexes and constraints added or removed. Distinguish the standalone cache from the registry. Compare fresh and upgraded databases separately when they differ. |
+| Queries and writes | Trace an affected operation. Compare joins, scans, rows read or changed, transaction boundaries and time holding write locks. Check whether work grows with the batch or the whole mailbox. |
+| Ownership and recovery | Identify [authoritative records](#give-each-stored-fact-one-source-of-truth), writers and updates that must succeed together. Explain changes to invalidation, upgrades, replay and recovery after interruption. |
+
+For example, a history page can return 20 messages while decoding every earlier message.
+Compare the first and last pages of the same offline fixture to expose that cost.
+Distinguish rows SQLite examines, rows it returns and messages ISH decodes. Label estimates and explain the counting method.
 
 ### Give each stored fact one source of truth
 

@@ -25,7 +25,7 @@ For significant changes, prepare one brief.
 2. Identify the existing owner of each rule. Name the code and tests you can reuse or remove.
 3. Describe the simplest viable solution. Explain why any simpler alternative fails a requirement.
 4. Estimate net production and test lines separately. List distinct failure scenarios and shared offline fixtures.
-5. Justify each new abstraction, dependency and stored field. Estimate extra work per poll and external calls where applicable.
+5. Justify each new abstraction, dependency and stored field. Estimate extra work per poll, including [database work](architecture-decisions.md#compare-database-complexity) and external calls where applicable.
 6. Request [both independent reviews](#independent-reviews) of the same brief. Resolve blockers before implementing the affected work.
 
 Use estimates to detect design drift. Never compress code or drop safeguards to meet a line target.
@@ -122,7 +122,7 @@ Keep development measurements separate from production observations.
 | Size | Count tracked physical lines, including comments and blanks, per language with Git snapshots. Report additions, deletions and net change. |
 | Structure | Count modules, functions, classes and dependencies. Use Python AST for Python. Name the method for browser code. |
 | Control flow | Compare nesting, function length and cyclomatic complexity. Document decision rules and identify functions driving growth. |
-| Persistence | Compare tables, fields and update responsibilities for equivalent schemas. |
+| Database complexity | Apply the [database comparison](architecture-decisions.md#compare-database-complexity) to equivalent workloads. Distinguish SQL declarations in source from verified database structures. Reuse earlier measurements when comparable. |
 | Tests | Compare collected cases, fixture lines and test duration with matching offline fixtures and runners. Report test lines per production line when defined. |
 | Operations | Compare CPU, memory, database size, processing latency, external calls, failures and manual recovery for similar workloads. |
 

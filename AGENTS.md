@@ -207,9 +207,10 @@ and design rationale in the [decision record](docs/architecture-decisions.md).
 - For significant changes, apply the [complexity review criteria](docs/architecture-decisions.md#review-complexity-against-business-value).
   Compare the exact PR base and head using the same scope and offline fixtures.
   Include three short sections in the PR and review.
-  1. **Measurements.** Separate production and test changes. Compare size, control flow, dependencies, stored state and relevant timings.
+  1. **Measurements.** Separate production and test changes. Compare size, control flow, dependencies, stored state, [database complexity](docs/architecture-decisions.md#compare-database-complexity) and relevant timings.
   2. **Architecture.** Explain the business benefit, affected components, added and removed responsibilities, recovery and temporary paths.
   3. **Tests.** Identify distinct safeguards, redundant setup, reliance on implementation details and remaining coverage gaps.
+  Check query work, writers and recovery rules even when the schema stays the same.
   Flag missing evidence. Use existing tools and the applicable roadmap criteria. Avoid a combined complexity score.
 - Raise proposed departures before implementation. Reporting them in a final response or PR is too late.
 - Agents should actively reflect on architecture and design while working, not only on local code correctness.
