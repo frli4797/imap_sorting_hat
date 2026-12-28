@@ -11,12 +11,11 @@ from fake_imap import FakeMailboxMessage
 from ish.account_indexing import _commit_window
 from ish.account_mailbox import mailbox_binding
 from ish.embedding_compatibility import PROFILES
-from ish.registry_embeddings import activate_new_messages, update_embeddings
+from ish.registry_embeddings import activate_new_messages, current_training_binding, update_embeddings
 from ish.index_library import confirm_correction, initialize_library, scoped_id
 from ish.message import Message
 from test_account_indexing import index_connection, register_index_account, synthetic_mailbox
-from test_embedding_recovery import PROFILE
-from test_training_library import DESTINATIONS, LEGACY_SCHEMA, command
+from history_fixtures import DESTINATIONS, LEGACY_SCHEMA, PROFILE, converter_module
 
 
 _INSERT_OBSERVATION = """INSERT INTO index_observations
@@ -31,7 +30,7 @@ def vector(number, label):
     return result
 
 
-def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None):
+def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None, seed_history=True):
     """Seed the index output and migrate an authentic v0.1.1 cache schema."""
     registry, account = register_index_account(tmp_path, monkeypatch)
     if configure is not None:
@@ -49,10 +48,14 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
                        (key, message.from_addr, message.to_addr, message.subject, message.body))
             if label is not None:
                 db.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[label], i + 1, key))
-    assert command(registry, account, source) == 0
-    assert json.loads(capsys.readouterr().out.splitlines()[-1])["preserved_examples"] == historical + 1
-    with registry._connect() as db:
-        binding, = db.execute("SELECT binding FROM training_libraries").fetchone()
+    source.chmod(0o600)
+    result = converter_module().convert_history(
+        registry, "owner", account, source, host="imap.example.test", username="mail@example.test",
+        destinations=DESTINATIONS,
+    )
+    assert result["status"] == "imported"
+    capsys.readouterr()
+    binding = current_training_binding(registry, "owner", account)
     activate_new_messages(registry, "owner", account, binding, PROFILE)
 
     indexed_messages = {folder: {} for folder in DESTINATIONS}
@@ -74,7 +77,7 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
 
     with registry._connect() as db:
         for i, (message, label) in enumerate(archive):
-            if label is not None:
+            if label is not None and seed_history:
                 raw = vector(i, label if message != moved else 1).tobytes()
                 digest = hashlib.sha256(profile.text(message).encode()).hexdigest()
                 db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
@@ -93,7 +96,7 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
                        (embedding_scope, PROFILE, digest, raw,
                         hashlib.sha256(raw).hexdigest() if i != indexed + 1 else "invalid"))
         key = moved.hash()
-        db.execute("INSERT INTO index_content VALUES (?, ?, ?)",
+        db.execute("INSERT OR IGNORE INTO index_content VALUES (?, ?, ?)",
                    (scope, key, json.dumps([moved.from_addr, moved.to_addr, moved.subject, moved.body])))
         old = db.execute(_INSERT_OBSERVATION, (scope, DESTINATIONS[0], 2, key, 1, 2)).lastrowid
         new = db.execute(_INSERT_OBSERVATION, (scope, DESTINATIONS[1], 2, key, 2, 0)).lastrowid

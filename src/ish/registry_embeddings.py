@@ -1,7 +1,6 @@
 """Verify and generate registry embeddings within one bound mailbox."""
 
 import hashlib
-from itertools import islice
 import json
 from threading import Lock
 from typing import NamedTuple
@@ -19,9 +18,9 @@ from .embedding_compatibility import PROFILES, embedding_input, has_embedding_in
 from .embedding_tokens import MAX_INPUT_TOKENS, input_token_bound
 from .embedding_upgrade import held_inputs, resolve_hold
 from .index_library import decode_stored_message, encode_index_content, matches_index_content_key, scoped_id
-from .message_library import examples_in_library
+from .message_library import retained_examples
 from .provider_budget import ProviderCall, ProviderRejected, ProviderResponse
-from .training_library import TrainingConflict, _identity, archive_library
+from .training_library import TrainingConflict, _identity, retained_library
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS training_embedding_scopes (
@@ -219,20 +218,25 @@ class EmbeddingService:
             context = self._context(db, registry, owner, account, binding, profile, None, candidate=True)
             if context is None:
                 raise TrainingConflict("Select a profile for the current unblocked mailbox first.")
-            scope, index, snapshot = context
-            expected = archive_library(db, owner, account, binding) if source == "history" else None
+            scope, index, _ = context
             if source == "history":
-                def history_source(db, index, snapshot):
-                    """Read the same scoped history page when permission is rechecked."""
-                    if archive_library(db, owner, account, binding) != expected or not expected:
-                        return {}
-                    examples = examples_in_library(db, owner, account, None, snapshot, expected[0], operating=True)
-                    return {
-                        row.key: row.message if matches_index_content_key(row.key, row.message) else None
-                        for row in islice((row for row in examples if row.key > after), size)
-                    }
+                expected = retained_library(db, owner, account, binding)
 
-                page = history_source(db, index, snapshot)
+                def history_source(db, index):
+                    """Read the same scoped history page when permission is rechecked."""
+                    if retained_library(db, owner, account, binding) != expected or expected is None:
+                        return {}
+                    rows = {}
+
+                    def report_gap(key):
+                        """Keep the original cursor position for an unavailable input."""
+                        rows[key] = None
+
+                    for row in retained_examples(db, index, expected, after=after, limit=size, on_invalid=report_gap):
+                        rows[row.key] = row.message
+                    return rows
+
+                page = history_source(db, index)
             else:
                 history_source = None
                 page = {} if index is None else {
@@ -333,8 +337,8 @@ class EmbeddingService:
             context = self._context(db, registry, *account_key, profile.id, generation, candidate=replacement)
             if context is None:
                 return {}, set()
-            scope, index, snapshot = context
-            history = history_source(db, index, snapshot) if history_source is not None else None
+            scope, index, _ = context
+            history = history_source(db, index) if history_source is not None else None
             reused, misses, issues = self._inspect(
                 db, scope, index, profile, candidates, history, report_claims=bool(self._remaining),
             )
@@ -356,12 +360,12 @@ class EmbeddingService:
     def _generate_batch(self, registry, account_key, profile, context, candidates, bounds, history_source, replacement):
         """Persist the claims before the call and accept only the matching result."""
         owner, account, _ = account_key
-        scope, index, snapshot = context
+        scope, index, _ = context
         with registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if self._context(db, registry, *account_key, profile.id, scope.generation, candidate=replacement) != context:
                 return {}, set()
-            history = history_source(db, index, snapshot) if history_source is not None else None
+            history = history_source(db, index) if history_source is not None else None
             reused, misses, issues = self._inspect(db, scope, index, profile, candidates, history, report_claims=True)
             if not misses:
                 return reused, issues
@@ -388,7 +392,7 @@ class EmbeddingService:
                 return reused, issues | {issue}
             if self._context(db, registry, *account_key, profile.id, scope.generation, candidate=replacement) != context:
                 return reused, issues | {"embedding_request_uncertain"}
-            history = history_source(db, index, snapshot) if history_source is not None else None
+            history = history_source(db, index) if history_source is not None else None
             claimed = [row[:3] for group, _ in pending.values() for row in group]
             _, current, _ = self._inspect(db, scope, index, profile, claimed, history, report_claims=True, token=token)
             if current != pending:

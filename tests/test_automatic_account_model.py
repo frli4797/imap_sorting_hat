@@ -11,9 +11,10 @@ from ish.account_training import AccountTraining
 from ish.automatic_sorting import run_account
 from ish.embedding_compatibility import PROFILES, embedding_input
 from ish.imap import parse_message
+from ish.registry_embeddings import EmbeddingService
 from test_account_training import corpus, vector
-from test_embedding_recovery import PROFILE
-from test_training_library import DESTINATIONS
+from history_fixtures import PROFILE
+from history_fixtures import DESTINATIONS
 from test_account_indexing import run_pass, synthetic_mailbox
 
 
@@ -39,7 +40,30 @@ def test_unpublished_account_blocks_without_reading_mail(tmp_path, monkeypatch):
 
 def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path, monkeypatch, capsys):
     """Reuse the same small published model for automatic sorting and indexed Preview."""
-    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 36, 36, configure=enable)
+    registry, account, binding = corpus(tmp_path, monkeypatch, capsys, 36, 36, configure=enable, seed_history=False)
+    sent = []
+
+    def generate(_, texts):
+        sent.extend(texts)
+        rows = []
+        for text in texts:
+            if text.startswith("Archive body "):
+                number = int(text.removeprefix("Archive body "))
+                rows.append(vector(number, number % 9))
+            else:
+                rows.append(vector(0, 1))
+        return rows
+
+    after = ""
+    for _ in range(2):
+        service = EmbeddingService(embed=generate, allow_provider=True, limit=20)
+        result = service.fill(registry, "owner", account, binding, PROFILE, "history", after, 20)
+        assert result["pending"] == 0
+        after = result["next_after"]
+    assert after is None and len(sent) == 38
+    warm = EmbeddingService(prepare=lambda *_: pytest.fail("warm fill opened a provider"), allow_provider=True, limit=20)
+    result = warm.fill(type(registry)(registry.path), "owner", account, binding, PROFILE, "history", "", 20)
+    assert result["reused"] == 20
     report = AccountTraining(registry, "owner", account).run(force=True)
     assert report["status"] == "published" and report["eligible"] == 73
     mailbox = synthetic_mailbox()

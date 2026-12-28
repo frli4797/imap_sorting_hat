@@ -13,7 +13,7 @@ affect it.
 | Task | Procedure |
 | --- | --- |
 | Keep automatic sorting | See the [standalone upgrade](sorter-upgrade/README.md) for a single bind mount and fresh cache. For custom mounts, [back up](#1-find-the-existing-mounts-and-back-up) first. Keep the existing paths and command. |
-| Preserve training history | [Import the SQLite cache offline](#preserve-training-history-from-v011). |
+| Preserve training history | [Convert a v0.1.1 cache offline](#convert-v011-message-history-offline). |
 | Switch to registry automatic sorting | [Import each account](#import-settings-into-the-account-registry). Follow the [cutover procedure](#switch-to-registry-automatic-sorting). |
 | Add the API | Follow steps 1–5. Keep the API in dry-run mode while the daemon moves mail. |
 | Upgrade the API | Back up first. Keep the registry, key, tokens and container paths. Skip registration. |
@@ -385,7 +385,7 @@ uses its own YAML.
 
 Check the [published evaluation](usage.md#train-a-registry-account-offline) before you switch.
 Keep a backup of the standalone data directory.
-To recover its training examples, [import the cache](#preserve-training-history-from-v011).
+To recover its training examples, [convert its message history](#convert-v011-message-history-offline).
 
 **Caution** Stop all other automatic mail movers for a mailbox before you permit live
 moves. The registry cannot detect the standalone daemon or other mail clients.
@@ -630,16 +630,16 @@ you can account for every subsequent move and durable claim.
 
 ## Upgrade existing account models
 
-Keep the same private registry when upgrading from the first release with registry automatic sorting.
-Check the publication with [the training report](usage.md#train-a-registry-account-offline).
-A compatible publication keeps its identifier and last successful training time.
+Keep the same private registry during the embedding upgrade.
+Stop older registry writers before you start the upgraded processes.
+Keep a backup of the registry and its matching key.
 
-If the saved discovery predates the current settings or environment, run the [indexer](usage.md#index-an-imported-account).
-The refreshed discovery can restore access to the saved publication when the model identity still matches.
-Publish again if the destinations, UIDVALIDITY values, profile activation, or model runtime differ.
-Also publish again for a model from the first account training release, which lacks the automatic sorter's publication metadata.
-
-The upgrade preserves training history and vectors in the registry.
+The upgrade preserves training history, generated vectors and outstanding claims.
+Previous model publications and their approvals expire at the upgrade.
+Check each mailbox with the [training report](usage.md#train-a-registry-account-offline).
+If the upgrade pauses a mailbox, [review its hold](usage.md#review-an-embedding-upgrade-hold).
+Refresh index discovery when the recorded destination settings differ from the current settings.
+Publish and check a compatible model before you enable moves.
 
 ## Convert v0.1.1 message history offline
 
@@ -669,7 +669,7 @@ python3 scripts/convert_v011_history.py \
 6. To apply the conversion to the registry copy, repeat the command without `--dry-run`.
 
 The converter skips the old vectors and models.
-The converted history stays outside operating training until the planned switch.
+Training can use eligible imported labels after a verified vector is available.
 An exact replay checks retained records and preserves newer label edits.
 The converter refuses a different snapshot for an existing import.
 To roll back before promotion, discard the unpromoted registry copy.
@@ -677,273 +677,7 @@ To roll back before promotion, discard the unpromoted registry copy.
 An imported record and an indexed observation can share stored content.
 Each retains its own filing evidence. The converter grants no embedding or move permission.
 
-## Preserve training history from v0.1.1
 
-Use this archive workflow for legacy embedding verification.
-For the one-time rehearsal, use the [offline history converter](#convert-v011-message-history-offline).
-
-Import the SQLite cache directly into an existing account registry with
-`ish accounts import-training-cache`. Use a build that includes this command.
-You can also import a newer cache with embedding profiles.
-
-This operation reads private mail from a local backup. It makes no IMAP or
-embedding requests. It keeps the old model and the registry's move history.
-[Publish a model](usage.md#train-a-registry-account-offline) before enabling registry automatic moves.
-
-### Prepare offline backups
-
-1. [Back up the installation](#1-find-the-existing-mounts-and-back-up).
-2. Keep the sorter and registry writers stopped during this procedure.
-3. Identify the owner, account ID, historical mailbox login and exact destination folders.
-4. Save a private rollback copy of the current registry and its sidecars.
-5. Keep the matching credential key in a separate private backup.
-6. Prepare one standalone SQLite backup of the mailbox cache.
-
-On a private copy of the cache and its sidecars, use SQLite's backup command.
-Use a new output file. Set DELETE journal mode on the output.
-
-```sh
-umask 077
-sqlite3 ./private/working/cache.sqlite '.backup ./private/training/cache.sqlite'
-sqlite3 ./private/training/cache.sqlite 'PRAGMA journal_mode=DELETE; PRAGMA quick_check;'
-```
-
-Check for `delete` and `ok`. Give the container user read access to the
-backup and write access to the private registry. The import needs a standalone
-cache file without journal sidecars.
-
-If only `msgs*` or `embd*` shelves exist, keep all parts together.
-Pause the upgrade and arrange separate offline recovery from private copies.
-Shelves contain Python pickles. Do not open an untrusted shelf.
-The old converter could discard unmapped content or earlier folder associations.
-Check every record before you use any converted SQLite backup.
-Keep any separate `.bak` cache intact. This command imports one snapshot per
-mailbox binding. Review overlapping records and conflicts separately.
-
-### Preview and import
-
-Use one `--destination` option for each exact historical destination folder.
-The host and username must match the registry's saved mailbox binding.
-The cache cannot verify its own mailbox identity. Confirm the backup's origin
-before you use these options.
-
-For Compose, run the operator command as the API service user.
-
-```sh
-docker compose run --rm --no-deps -T \
-  -v "$PWD/private/training:/training:ro" api \
-  ish accounts import-training-cache \
-  --registry /var/lib/ish/accounts/registry.sqlite \
-  --owner OWNER --account ACCOUNT_ID --source /training/cache.sqlite \
-  --source-host IMAP_HOST --source-username IMAP_USERNAME \
-  --destination Filed/Work --destination Filed/Personal --dry-run
-```
-
-For plain Docker, mount the same registry used by your API. Set the image,
-registry directory and service UID/GID to their installation values.
-
-```sh
-docker run --rm --network none --user "$SERVICE_UID:$SERVICE_GID" \
-  --mount "type=bind,src=$REGISTRY_DIR,dst=/var/lib/ish/accounts" \
-  --mount "type=bind,src=$PWD/private/training,dst=/training,readonly" \
-  "$ISH_IMAGE" ish accounts import-training-cache \
-  --registry /var/lib/ish/accounts/registry.sqlite \
-  --owner OWNER --account ACCOUNT_ID --source /training/cache.sqlite \
-  --source-host IMAP_HOST --source-username IMAP_USERNAME \
-  --destination Filed/Work --destination Filed/Personal --dry-run
-```
-
-1. Check the dry-run report against the source counts.
-2. Repeat the command without `--dry-run` to commit.
-3. Compare the import report with the dry-run report.
-4. Repeat the import after restart to verify that the records show as reused.
-
-An interrupted import can be retried with the same backup and options.
-The command commits the library in one transaction.
-On a repeat, it checks the retained content, folder evidence and embeddings.
-It also checks that the label records exist and keeps later label corrections.
-A mismatch returns exit code 3. Preserve the affected registry for recovery.
-
-### Read the verification report
-
-| Field | What to check |
-| --- | --- |
-| `records` | Each record type has source, imported, reused and unresolved counts. Imported plus reused must equal source. Dry-run imported counts are planned writes. |
-| `snapshot`, `binding` | Private scope identifiers for embedding recovery. |
-| `preserved_examples` | Count of distinct messages with historical folder evidence. Unmapped content is also retained. |
-| `labeled_examples` | Count of source messages with one unambiguous historical destination. Cross-folder evidence needs review. |
-| `decodable_embeddings` | Count of vectors that pass the format and dimension checks for a known structured profile. This count can include unverified providers. |
-| `immediately_usable_examples` | Count with an eligible label and a usable vector for the requested profile. |
-
-Every historical folder observation is unresolved for live use because the
-source lacks UIDVALIDITY. Identical content does not prove that a message moved.
-
-v0.1.1 vectors have no provider or model metadata. The report counts them as
-unresolved. Their original bytes remain in the library. Current settings cannot
-establish compatibility.
-
-Newer cache profiles record the input format and model name.
-They do not record which service produced the vectors.
-Use `--source-provider openai` only if historical records verify that OpenAI
-produced all structured vectors in the snapshot.
-Leave the provider unverified if the cache used another endpoint or if its history is unclear.
-Use the same provider assertion and destination list on a repeat.
-
-Select an exact profile to report usable examples.
-For example, use `--embedding-profile structured-message-v1:text-embedding-ada-002`.
-The importer checks the encoding and vector length.
-It preserves unsupported vectors for review.
-Without a selected profile and verified provider, the usable count is zero.
-
-### Assess and activate recovered embeddings
-
-Use a build with `ish accounts training-embeddings`. Use the same private registry
-and owner as the import. Get the `snapshot` and `binding` values from a repeat import
-with `--dry-run`. Keep reports and evidence with the private backup.
-
-1. Choose one profile based on the input and model that your historical records identify.
-2. Run `assess` to count the retained examples and estimate provider work.
-3. If you have evidence for specific records, prepare the manifest below.
-4. Run `verify --evidence /training/evidence.json` to record the attestation.
-5. Check the report again.
-6. Run `activate` to validate eligible vectors and select the profile.
-
-```sh
-ish accounts training-embeddings \
-  --registry ./private/accounts.sqlite --owner OWNER --account ACCOUNT_ID \
-  --snapshot SNAPSHOT --profile openai/body-only-8192/text-embedding-ada-002/v1 \
-  assess
-```
-
-| Input profile segment | Input to the canonical OpenAI endpoint |
-| --- | --- |
-| `body-only-8192` | First 8,192 Unicode characters of the decoded body, as in v0.1.1. |
-| `structured-message-v1` | First 8,192 Unicode characters of the formatted sender, recipients, subject and body. |
-
-Use the API model name in the profile. Supported models are
-`text-embedding-ada-002` and `text-embedding-3-small` at 1,536 dimensions,
-and `text-embedding-3-large` at 3,072 dimensions. Both profiles use decoded message parts.
-
-Use an independent historical record that identifies the canonical endpoint,
-model, input format and each covered vector. Use only records with clear provenance. Revoke the old attestation before you assert a different origin for a record.
-The current configuration, encoding, vector length and similarity cannot establish provenance.
-The command records your attestation. You must check the historical evidence.
-
-Use the following manifest shape. Replace every placeholder with the matching private value.
-Use the archive's message key and SHA-256 of the original embedding blob.
-Use the empty source profile for a direct v0.1.1 import.
-
-```json
-{
-  "version": 1,
-  "owner": "OWNER",
-  "account": "ACCOUNT_ID",
-  "binding": "BINDING",
-  "snapshot": "SNAPSHOT",
-  "profile": "openai/body-only-8192/text-embedding-ada-002/v1",
-  "reference": "historical-run-record-id",
-  "records": {
-    "MESSAGE_KEY": {"source_profile": "", "sha256": "ORIGINAL_VECTOR_SHA256"}
-  }
-}
-```
-
-| Assessment field | Meaning |
-| --- | --- |
-| `retained` | Messages in the selected snapshot, including unresolved labels. |
-| `decodable` | Messages with an archived vector that decodes at the selected dimension. |
-| `verified_compatible` | Messages with an attested vector or a validated response for this profile. |
-| `unknown` | Messages with a decodable candidate that still needs historical evidence. |
-| `incompatible_or_damaged` | Messages with archived bytes and no decodable candidate for this profile. |
-| `missing` | Messages without archived or verified vectors. |
-| `active` | Eligible messages with a usable vector under the selected active profile. |
-| `estimated_reembed` | Distinct inputs for eligible messages that still need vectors. |
-| `uncertain_inputs` | Claimed inputs awaiting review after a request without a committed result. |
-| `unavailable_input` | Eligible messages that need vectors and lack input for this profile. |
-| `vector_conflict` | Retained messages whose exact input has different verified vector values. |
-
-Assessment, verification and activation require no network. Activation makes
-verified vectors available for indexing, training, Preview and automatic sorting.
-Repeat the same archive activation to check the approved evidence.
-If the evidence is unchanged, the compatible model and training schedule stay in use.
-If active approvals change or approved bytes fail integrity checks, the prior model becomes incompatible.
-This applies even if activation reports a failure.
-Run training to publish a model for the current selection.
-An approved archive record can supply a vector for another message with the same provider input.
-For example, the body-only profile can match messages with different sender headers.
-
-The registry checks the active profile, mailbox scope, original vector fingerprint and exact input.
-Equivalent vectors can share one input. When verified vectors disagree, check the evidence before further provider work.
-Revoke incorrect attestations, then verify the remaining evidence before you reactivate the archive.
-Run training again to include newly reusable indexed examples in the next publication.
-
-### Fill gaps from retained content
-
-**Caution** This command sends message content to the canonical OpenAI
-endpoint and can incur charges. Mount the registry key that can open the account's
-import receipt or managed IMAP credential. The default uses the sealed embedding
-credential for the selected model. To override it, add `--key-file PATH`. Use a
-separate operator-owned embedding key file with mode `0600`.
-
-1. If this profile is active, run `deactivate` first.
-2. Replace `assess` with `reembed --allow-provider --limit 100 --batch-size 16`.
-3. Run `assess` after processing and check the remaining counts.
-4. Run `activate` when you accept the verified coverage.
-
-Repeat the command to resume. Each complete batch commits before the next request.
-If the provider reports a temporary rate limit, wait and run the command again.
-For quota, billing and credential stops, see [Authorize embedding requests](usage.md#authorize-embedding-requests).
-If the outcome is uncertain or the process stops during a request, the inputs stay claimed.
-Later recovery and indexing passes skip those inputs. Review provider usage before you allow another request.
-If you accept the possible duplicate charges, run
-`acknowledge-uncertain --binding BINDING` with the same profile and without `--snapshot`.
-This clears the outstanding claims for that mailbox and profile.
-
-For Compose, use the API service's registry mount. Mount the evidence directory
-read-only for verification.
-
-```sh
-docker compose run --rm --no-deps -T \
-  -v "$PWD/private/training:/training:ro" api \
-  ish accounts training-embeddings \
-  --registry /var/lib/ish/accounts/registry.sqlite \
-  --owner OWNER --account ACCOUNT_ID --snapshot SNAPSHOT \
-  --profile openai/body-only-8192/text-embedding-ada-002/v1 \
-  verify --evidence /training/evidence.json
-```
-
-For `reembed`, use the API service's registry key mount. If you use an override,
-mount its key file read-only and use its container path.
-
-To withdraw historical approvals, run `revoke`. To pause reuse and keep the
-approvals, run `deactivate`. To return to a previous profile, activate it again.
-These operations preserve the import, corrected labels, and generated vectors.
-
-### Select a profile for new messages
-
-Use `activate-new` for an account that has no training snapshot or eligible
-archive vectors. This selects the profile for newly indexed messages. It leaves
-archive evidence inactive and requires separate authorization for provider use.
-
-1. Run `ish accounts training-embeddings --registry PATH --owner OWNER --account ACCOUNT_ID binding`.
-2. Copy the reported binding from the offline registry.
-3. Run the same command with `--profile PROFILE activate-new --binding BINDING` in place of `binding`.
-
-Use `deactivate --binding BINDING` to clear the selection without a snapshot.
-Use `revoke --binding BINDING` to also withdraw historical attestations under that profile.
-A selection change requires a new publication before automatic sorting resumes.
-Repeat the same new-message selection to keep the compatible model and training schedule.
-
-### Roll back the training import
-
-Keep registry writers stopped until you accept the verification report.
-If you roll back, first save a copy of the attempted registry and its sidecars.
-Move the attempted registry and its sidecars out of the service directory.
-Restore the pre-import registry and its sidecars together.
-Use the matching key. Keep ownership and permissions from the backup.
-Check the account and its operation history before you resume writers.
-
-If any registry writer ran after the backup, preserve the current registry.
-Reconcile subsequent operations before a restore. An older copy can lose
-approvals and durable dispatch records. The standalone sorter can resume
-with its original mounts and data.
+Use a [bounded historical fill](usage.md#fill-registry-embeddings) to generate fresh vectors from retained content.
+Review the [rollback instructions](#roll-back) before you replace an operating registry.
+A registry restore cannot undo mailbox moves or recover claims made after the backup.

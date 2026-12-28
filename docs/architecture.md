@@ -107,9 +107,9 @@ classification.
 ## Training data today
 
 The registry holds an offline [training library](../src/ish/training_library.py).
-The [cache import](migration.md#preserve-training-history-from-v011) scopes it
-to the registry, owner, account ID and saved mailbox binding.
-It stores content, folder observations, labels and embeddings separately.
+The [offline history converter](migration.md#convert-v011-message-history-offline) preserves content, folder observations and labels.
+It scopes history to the registry, owner, account ID and saved mailbox binding.
+The registry stores generated embeddings separately.
 
 ### From message to embedding
 

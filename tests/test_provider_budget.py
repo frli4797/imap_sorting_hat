@@ -250,24 +250,31 @@ def test_indexed_only_v7_registry_reopens_without_an_archive_library(tmp_path, m
     )
 
 
-def test_history_fill_shares_cache_and_requires_separate_permission(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("converted", [False, True])
+def test_history_fill_shares_cache_and_requires_separate_permission(tmp_path, monkeypatch, converted):
     from ish.message_library import message_library
-    from test_training_library import DESTINATIONS, LEGACY_SCHEMA, command
+    from history_fixtures import DESTINATIONS, LEGACY_SCHEMA, converter_module, existing_history
 
     registry, account = register_index_account(tmp_path, monkeypatch)
     scope = activate(registry, "owner", account)
     shared = candidate("shared", "indexed and retained")
     history = candidate("retained", "only in history")
-    source = tmp_path / "cache.sqlite"
-    with sqlite3.connect(source) as db:
-        db.executescript(LEGACY_SCHEMA)
-        for uid, (key, message, _) in enumerate((shared, history), 1):
-            db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
-                       (key, message.from_addr, message.to_addr, message.subject, message.body))
-            db.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[0], uid, key))
-            db.execute("INSERT INTO embeddings VALUES (?, ?)", (key, pickle.dumps([0.75] * 1536)))
-    assert command(registry, account, source) == 0
-    capsys.readouterr()
+    if converted:
+        source = tmp_path / "cache.sqlite"
+        with sqlite3.connect(source) as db:
+            db.executescript(LEGACY_SCHEMA)
+            for uid, (key, message, _) in enumerate((shared, history), 1):
+                db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
+                           (key, message.from_addr, message.to_addr, message.subject, message.body))
+                db.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[0], uid, key))
+                db.execute("INSERT INTO embeddings VALUES (?, ?)", (key, pickle.dumps([0.75] * 1536)))
+        source.chmod(0o600)
+        convert = converter_module().convert_history
+        arguments = dict(host="imap.example.test", username="mail@example.test", destinations=DESTINATIONS)
+        assert convert(registry, "owner", account, source, **arguments)["status"] == "imported"
+    else:
+        existing_history(registry, "owner", account, scope["binding"],
+                         [(shared[1], DESTINATIONS[0]), (history[1], DESTINATIONS[0])])
     sends = []
 
     def send(profile, texts):
@@ -291,13 +298,19 @@ def test_history_fill_shares_cache_and_requires_separate_permission(tmp_path, mo
     with registry._connect() as db:
         db.execute("UPDATE training_labels SET folder=? WHERE msg_hash=?", (DESTINATIONS[1], history[0]))
     scope["registry"] = AccountRegistry(registry.path)
+    if converted:
+        assert convert(scope["registry"], "owner", account, source, **arguments)["status"] == "unchanged"
     assert fill()["reused"] == 2 and len(sends) == 2
     preserved = list(message_library(registry, "owner", account))
     assert update_embeddings(registry, "owner", account, scope["binding"], "rebuild") == {"invalidated": 2}
     assert fill()["created"] == 2 and len(sends) == 3
     assert list(message_library(registry, "owner", account)) == preserved
     with registry._connect() as db:
-        db.execute("UPDATE training_content SET body='damaged history' WHERE msg_hash=?", (history[0],))
+        if converted:
+            db.execute("UPDATE index_content SET payload=json_set(payload, '$[3]', 'damaged history') WHERE hash=?",
+                       (history[0],))
+        else:
+            db.execute("UPDATE training_content SET body='damaged history' WHERE msg_hash=?", (history[0],))
     result = fill()
     assert (result["created"], result["reused"], result["pending"]) == (0, 1, 1)
     assert result["issues"] == ["embedding_input_unavailable"]

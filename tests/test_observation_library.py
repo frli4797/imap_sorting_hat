@@ -3,7 +3,7 @@
 import pytest
 
 from test_account_indexing import register_index_account, run_pass, synthetic_mailbox
-from test_training_library import DESTINATIONS
+from history_fixtures import DESTINATIONS
 
 
 @pytest.fixture
@@ -815,7 +815,7 @@ def test_competing_arrival_in_last_folder_vetoes_pending_retirement(scenario):
 
 def test_embedding_cooldown_does_not_break_verified_mailbox_evidence(scenario):
     from ish.registry_embeddings import activate_new_messages, current_training_binding, training_profile_selection
-    from test_embedding_recovery import PROFILE
+    from history_fixtures import PROFILE
 
     registry, account, mailbox, clock = scenario
     activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)

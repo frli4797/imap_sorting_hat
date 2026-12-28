@@ -8,7 +8,7 @@ import pytest
 
 from fake_imap import FakeImapClient, FakeMailboxMessage
 from ish.imap import BODY_KEY, HEADER_KEY
-from test_training_library import DESTINATIONS
+from history_fixtures import DESTINATIONS
 
 
 class IndexMailbox(FakeImapClient):
@@ -707,29 +707,6 @@ def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, 
              if row.folder == destination and row.uid == destination_uid)
     assert "wrong moved body" not in item.message.body
     assert item.state == "ish_move" and item.label is None
-
-
-def test_v011_import_reverification_after_indexing(tmp_path, monkeypatch, capsys):
-    import json
-    from ish.index_library import indexed_examples
-    from ish.training_library import retained_examples
-    from test_training_library import command, legacy_cache
-
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    source = tmp_path / "cache.sqlite"
-    legacy_cache(source, count=18, historic=9)
-    original = source.read_bytes()
-    capsys.readouterr()
-    assert command(registry, account, source) == 0
-    capsys.readouterr()
-    before = list(retained_examples(registry, "owner", account))
-    mailbox = synthetic_mailbox()
-    assert run_pass(registry, account, mailbox)["indexed"] == 9
-    assert len(list(indexed_examples(registry, "owner", account))) == 9
-    assert command(registry, account, source) == 0
-    assert json.loads(capsys.readouterr().out)["records"]["content"]["reused"] == 19
-    assert list(retained_examples(registry, "owner", account)) == before
-    assert source.read_bytes() == original
 
 
 def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkeypatch):
