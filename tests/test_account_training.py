@@ -512,3 +512,27 @@ def test_split_retry_protects_working_classes_on_the_third_publication(tmp_path,
     assert outcomes[fourth]["reason"] == "insufficient_messages"
     assert trainer.report() == stable
     assert trainer.run()["next_at"] == stable["published_at"] + 86_400
+
+
+def test_unresolved_retained_states_never_supply_a_training_label(tmp_path, monkeypatch, capsys):
+    """Treat the import state as authoritative when a verified vector happens to exist."""
+    from ish.account_training import AccountTraining
+    from ish.message_library import message_library
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    trainer = AccountTraining(registry, "owner", account)
+    baseline = trainer.run(force=True)
+    records = [row for row in message_library(registry, "owner", account)
+               if row.retained and row.state == "imported"][:3]
+    assert baseline["eligible_by_source"]["retained"] == 19
+    assert len(records) == 3 and all(record.label for record in records)
+    states = ("unmapped", "not_destination", "ambiguous")
+    with registry._connect() as db:
+        db.executemany("UPDATE training_labels SET state=? WHERE msg_hash=?",
+                       ((state, record.key) for state, record in zip(states, records, strict=True)))
+    checked = trainer.run(force=True)
+    assert checked["status"] == "published"
+    assert checked["eligible_by_source"]["retained"] == 16
+    excluded = {row.state: row.label for row in message_library(registry, "owner", account)
+                if row.retained and row.state in states}
+    assert excluded == dict.fromkeys(states)

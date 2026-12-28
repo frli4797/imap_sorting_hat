@@ -77,7 +77,7 @@ def retained_examples(db, scope, library, *, after="", limit=-1, on_invalid=None
                 raise
             on_invalid(key)
             continue
-        yield LibraryExample(key, message, folder, state)
+        yield LibraryExample(key, message, folder if state == "imported" else None, state)
 
 
 def examples_in_library(db, owner, account, scope, settings, *, on_invalid=None):
