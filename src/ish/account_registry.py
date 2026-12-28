@@ -17,10 +17,11 @@ import yaml
 from .account_configuration import (
     ConfigurationError, migrate_automatic_bindings, migrate_imap_configuration, normalize_host,
 )
+from .embedding_upgrade import migrate_embeddings
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
-REGISTRY_SCHEMA_VERSION = 7
+REGISTRY_SCHEMA_VERSION = 8
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -38,13 +39,6 @@ def _digest(token: str) -> bytes | None:
     if not _TOKEN.fullmatch(token):
         return None
     return hashlib.sha256(token.encode("ascii")).digest()
-
-
-def ensure_archive_input_index(db):
-    """Index attestations by scope and exact provider input on existing registries."""
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive_embedding_attestations'").fetchone():
-        db.execute("""CREATE INDEX IF NOT EXISTS archive_attestations_by_input
-                      ON archive_embedding_attestations (library_id, profile, input_digest)""")
 
 
 class AccountRegistry:
@@ -145,8 +139,10 @@ class AccountRegistry:
             db.execute("PRAGMA user_version = 6")
         if db.execute("PRAGMA user_version").fetchone()[0] == 6:
             migrate_automatic_bindings(db)
+            db.execute("PRAGMA user_version = 7")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 7:
+            migrate_embeddings(db)
             db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
-        ensure_archive_input_index(db)
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:
         """Check the legacy YAML account fields without loading sorter settings."""

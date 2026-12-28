@@ -1,25 +1,19 @@
 """Small offline fixtures for the removable history converter."""
 
-import importlib.util
 import pickle
 import sqlite3
-from pathlib import Path
 
 import pytest
 
 from ish.message import Message
 from ish.message_library import message_library
 from test_account_indexing import register_index_account
-from test_training_library import DESTINATIONS, LEGACY_SCHEMA
+from history_fixtures import DESTINATIONS, LEGACY_SCHEMA, converter_module, existing_history
 
 
 @pytest.fixture
 def converter():
-    path = Path(__file__).resolve().parents[1] / "scripts" / "convert_v011_history.py"
-    spec = importlib.util.spec_from_file_location("convert_v011_history", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return converter_module()
 
 
 @pytest.fixture
@@ -53,7 +47,7 @@ def test_dry_run_apply_and_replay_without_vectors(converter, history):
     assert (item.message, item.label, item.observation) == (message, DESTINATIONS[0], None)
     with registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM index_observations").fetchone() == (0,)
-        assert db.execute("SELECT COUNT(*) FROM training_embeddings").fetchone() == (0,)
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_embeddings'").fetchone() is None
         db.execute("UPDATE training_labels SET folder=?", (DESTINATIONS[1],))
     reopened = (type(registry)(registry.path), *history[1:])
     assert convert(converter, reopened)["status"] == "unchanged"
@@ -141,23 +135,18 @@ def test_failure_rolls_back_receipt_content_and_schema(converter, history, monke
 
 
 def test_history_and_legacy_archives_remain_separate(converter, history, tmp_path, monkeypatch):
-    from ish.account_mailbox import mailbox_binding
-    from ish.training_library import archive_library, import_cache, retained_examples
-    from test_training_library import legacy_cache
+    from ish.registry_embeddings import current_training_binding
 
-    registry, account, _, _ = history
+    registry, account, _, archived = history
     _, other = register_index_account(tmp_path, monkeypatch, owner="other")
     convert(converter, history)
-    legacy = tmp_path / "legacy.sqlite"
-    legacy_cache(legacy)
-    import_cache(registry, "other", other, legacy, host="imap.example.test", username="mail@example.test",
-                 destinations=DESTINATIONS, profile=None)
-    with registry._connect(read_only=True) as db:
-        binding = mailbox_binding({"host": "imap.example.test", "username": "mail@example.test"})
-        assert archive_library(db, "owner", account, binding) is None
-        assert archive_library(db, "other", other, binding)
-    assert not list(retained_examples(registry, "owner", account))
-    assert list(retained_examples(registry, "other", other))
+    legacy = Message(None, "synthetic", None, "Older registry", "Retained body")
+    binding = current_training_binding(registry, "other", other)
+    existing_history(registry, "other", other, binding, [(legacy, DESTINATIONS[1])])
+    first, = message_library(registry, "owner", account)
+    second, = message_library(registry, "other", other)
+    assert (first.message, first.label) == (archived, DESTINATIONS[0])
+    assert (second.message, second.label) == (legacy, DESTINATIONS[1])
 
 
 def test_history_preserves_cache_only_ambiguous_and_non_destination_evidence(converter, history):
@@ -175,7 +164,7 @@ def test_history_preserves_cache_only_ambiguous_and_non_destination_evidence(con
     }
     assert len(list(message_library(registry, "owner", account))) == 3
     with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM training_embeddings").fetchone() == (0,)
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_embeddings'").fetchone() is None
         assert db.execute("SELECT uid, uidvalidity FROM training_observations ORDER BY uid").fetchall() == [
             (31, None), (99, None), (1002, None),
         ]
@@ -209,8 +198,8 @@ def test_refuses_unusable_source(converter, history, problem):
 def test_history_only_keeps_ordinary_paid_queue_empty(converter, history):
     from unittest.mock import Mock
 
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from test_account_indexing import IndexMailbox, run_pass
 
     profile = "openai/body-only-8192/text-embedding-ada-002/v1"
@@ -230,6 +219,76 @@ def test_history_only_keeps_ordinary_paid_queue_empty(converter, history):
     assert poll() == before
     assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     provider.assert_not_called()
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("late_page", [False, True])
+def test_authorized_history_fill_decodes_only_its_page(converter, history, monkeypatch, late_page):
+    from ish import message_library as library
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+
+    registry, account, source, _ = history
+    with sqlite3.connect(source) as db:
+        for number in range(24):
+            message = Message(None, "synthetic", None, "History", f"History body {number}")
+            db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
+                       (message.hash(), message.from_addr, message.to_addr, message.subject, message.body))
+        ordered = db.execute("SELECT msg_hash, body FROM messages_content ORDER BY msg_hash").fetchall()
+    convert(converter, history)
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
+    decode = library.verified_history_message
+    decoded, sent = [], []
+
+    def observe(key, *args):
+        decoded.append(key)
+        return decode(key, *args)
+
+    def generate(selected, texts):
+        sent.extend(texts)
+        return [[0.125] * selected.dimension for _ in texts]
+
+    monkeypatch.setattr(library, "verified_history_message", observe)
+    after = ordered[-6][0] if late_page else ""
+    expected = ordered[-5:] if late_page else ordered[:5]
+    service = EmbeddingService(embed=generate, allow_provider=True, limit=5)
+    filled = service.fill(registry, "owner", account, binding, profile, "history", after, 5)
+    assert (filled["created"], filled["pending"]) == (5, 0)
+    assert sent == [body for _, body in expected]
+    assert set(decoded) == {key for key, _ in expected}
+    assert len(decoded) <= 4 * len(expected)
+
+
+def test_damaged_converted_payload_cannot_send_or_poison_training(converter, history):
+    from ish.account_training import AccountTraining
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+
+    registry, account, source, original = history
+    healthy = Message(None, "synthetic", None, "History", "Healthy history")
+    with sqlite3.connect(source) as db:
+        db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
+                   (healthy.hash(), healthy.from_addr, healthy.to_addr, healthy.subject, healthy.body))
+    convert(converter, history)
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    binding = current_training_binding(registry, "owner", account)
+    activate_new_messages(registry, "owner", account, binding, profile)
+    with registry._connect() as db:
+        db.execute("UPDATE index_content SET payload=json_set(payload, '$[3]', 'unverified text') WHERE hash=?",
+                   (original.hash(),))
+    sent = []
+
+    def generate(selected, texts):
+        sent.extend(texts)
+        return [[0.125] * selected.dimension for _ in texts]
+
+    service = EmbeddingService(embed=generate, allow_provider=True, limit=2)
+    filled = service.fill(registry, "owner", account, binding, profile, "history", "", 2)
+    assert (filled["created"], filled["pending"]) == (1, 1)
+    assert sent == [healthy.body]
+    trainer = AccountTraining(registry, "owner", account)
+    assert trainer.run()["excluded"]["incompatible_input"] == 1
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
 
@@ -274,7 +333,7 @@ def test_source_reader_never_requests_vector_rows(converter, history, monkeypatc
     assert convert(converter, history)["status"] == "imported"
     assert reads == {"messages_content", "folder_messages"}
     with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM training_embeddings").fetchone() == (0,)
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='training_embeddings'").fetchone() is None
 
 
 def test_refuses_hard_link_and_accepts_real_registry_copy(converter, history, tmp_path):

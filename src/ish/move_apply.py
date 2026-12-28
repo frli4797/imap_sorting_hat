@@ -155,7 +155,7 @@ def apply_operation(registry, operation, *, allow_automatic=False):
 
     def verify_revision(db):
         """Check effective settings without decrypting at each write boundary."""
-        latest = service.resolve(owner, account, db, require_imported=training is not None)
+        latest = service.resolve(owner, account, db, require_imported=True)
         if automatic and (
             not allow_automatic or not latest.automatic_live_moves_possible or latest.live_binding != binding
         ):
@@ -164,12 +164,11 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             raise StaleMove("dry_run_enabled")
         if latest.revision != revision:
             raise StaleMove("configuration_changed")
-        if training is not None:
-            from .automatic_model import verify_publication
+        from .automatic_model import verify_publication
 
-            scope = verify_publication(db, registry, owner, account, revision, publication)
-            if scope.binding != binding or scope.generations != generations:
-                raise StaleMove("model_changed")
+        scope = verify_publication(db, registry, owner, account, revision, publication)
+        if scope.binding != binding or scope.generations != generations:
+            raise StaleMove("model_changed")
 
     def verify_current():
         """Check settings and publication in one short read snapshot."""
@@ -178,12 +177,11 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             verify_revision(db)
 
     try:
-        if training is not None:
-            metadata = json.loads(training)
-            if not isinstance(metadata, dict) or not isinstance(metadata.get("publication"), str):
-                raise StaleMove("model_incompatible")
-            automatic = metadata.get("automatic", True)
-            generations, publication = metadata["generations"], metadata["publication"]
+        metadata = json.loads(training) if training is not None else None
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("publication"), str):
+            raise StaleMove("model_incompatible")
+        automatic = metadata.get("automatic", True)
+        generations, publication = metadata["generations"], metadata["publication"]
         if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
         with service.write_lock(owner, account), service.operation_lock("mailbox", binding):
@@ -202,14 +200,14 @@ def apply_operation(registry, operation, *, allow_automatic=False):
                     return
 
                 folders = discover_folders(imap, config, deadline)
-                training_names = verify_training_folders(imap, folders, generations, deadline) if generations is not None else None
+                training_names = verify_training_folders(imap, folders, generations, deadline)
                 for current in items:
                     _validate_item(imap, folders, _imap_item(current, training_names), deadline, readonly=True)
 
                 for current in items:
                     verify_current()
                     folders = discover_folders(imap, config, deadline)
-                    training_names = verify_training_folders(imap, folders, generations, deadline) if generations is not None else None
+                    training_names = verify_training_folders(imap, folders, generations, deadline)
                     item = _imap_item(current, training_names)
                     source_flags = _validate_item(imap, folders, item, deadline, readonly=False)
                     time_remaining(deadline)

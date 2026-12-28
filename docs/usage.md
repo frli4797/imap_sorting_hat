@@ -149,12 +149,64 @@ The embedding queue leaves invalid records pending and processes its valid input
 | `embedding_credential_rejected` | Check the key, file permissions and project access. |
 | `embedding_quota_exhausted` or `embedding_billing_required` | Resolve the quota or billing issue in the provider project. |
 | `embedding_provider_rejected` | Check the provider project and the selected model. |
-| `embedding_request_uncertain` | Review provider usage before you [release claims](migration.md#fill-gaps-from-retained-content). |
+| `embedding_request_uncertain` | Review provider usage before you [release claims](#fill-registry-embeddings). |
 | `embedding_input_too_large` | Leave the input pending. The index keeps the profile text intact. |
-| `vector_conflict` or `embedding_cache_invalid` | [Review the archive evidence](migration.md#assess-and-activate-recovered-embeddings). |
+| `embedding_cache_invalid` | Check the stored message. An invalid input stays pending while other inputs continue. |
 
 After you resolve a provider stop, replace `once` with `reset-provider --embedding-key-file PATH`.
 This clears the stop for that key across the registry. It leaves uncertain input claims in place.
+
+### Fill registry embeddings
+
+Select an existing profile before the first fill.
+Use the mailbox binding returned by the `binding` command.
+
+```sh
+ish accounts training-embeddings --registry "$registry" --owner "$owner" --account "$account" binding
+ish accounts training-embeddings --registry "$registry" --owner "$owner" --account "$account" \
+  --profile "$profile" activate-new --binding "$binding"
+```
+
+**Caution.** An authorized fill can send retained mail text to OpenAI and incur charges.
+Use `--source history` for imported mail.
+Use `--source indexed` for stored indexed mail.
+Each command authorizes one page and at most the specified number of inputs.
+
+```sh
+ish accounts training-embeddings --registry "$registry" --owner "$owner" --account "$account" \
+  --profile "$profile" fill --binding "$binding" --source history --allow-provider --limit 20
+```
+
+Pass `next_after` as `--after` to continue.
+Review issues before you repeat a page with pending inputs.
+A repeated page reuses valid results.
+Use `acknowledge-uncertain --binding "$binding"` after you verify possible charges for the specified profile.
+This releases that profile's unresolved claims for the mailbox.
+
+For a replacement profile, fill using the target profile.
+Run the trainer to fit and publish the replacement.
+ISH switches the profile and model together after a successful evaluation.
+
+```sh
+ish train --registry "$registry" --owner "$owner" --account "$account" once --candidate-profile "$profile"
+```
+
+**Caution.** An explicit rebuild makes the current model unavailable until training publishes a replacement.
+Run `rebuild --binding "$binding"` to invalidate the active profile's generated vectors.
+Use ordinary index passes and bounded fills to rebuild them from stored text.
+Run training before resuming moves.
+
+### Review an embedding upgrade hold
+
+Stop the old registry processes before the schema upgrade.
+If the upgrade pauses a mailbox, run `review-upgrade --binding "$binding"` to list the affected input references.
+Review those references with an offline copy of the pre-upgrade registry.
+Use `resolve-upgrade --binding "$binding"` with one `--keep-input` or `--discard-input` for each listed reference.
+Keep a reference only after you verify its generated vector.
+Discard a reference when you confirm it requires replacement.
+While a reference remains unresolved, keep the mailbox paused.
+Resolution preserves pending provider claims and does not grant provider permission.
+This procedure applies until all supported mixed registries complete the upgrade.
 
 ### Confirm a manual filing or correction
 
@@ -189,8 +241,7 @@ It works with an empty inbox.
 The training process uses only the registry. It requires no YAML file, IMAP connection or provider key.
 
 1. [Index the imported account](#index-an-imported-account).
-2. [Activate the embedding profile](migration.md#assess-and-activate-recovered-embeddings).
-   To include retained labels, activate the archive for that profile.
+2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
 3. Make sure two or more destinations each have at least two eligible examples.
 4. Make sure every indexed destination meets that minimum.
 5. Run training as the registry owner.

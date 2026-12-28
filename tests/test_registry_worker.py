@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from ish import account_cli
 from ish.account_api import create_app
 from registry_fixtures import (
-    approve, historical_preview, import_account, message, prepare_model, preview, proposals, request_preview, settings,
+    approve, historical_attempt, historical_preview, import_account, message, prepare_model, preview, proposals, request_preview, settings,
 )
 
 
@@ -205,7 +205,7 @@ def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, m
     create_app(registry.path)
     create_app(registry.path)
     with registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall() == prior
         assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
     read_yaml.assert_not_called()
@@ -307,7 +307,7 @@ def test_import_preserves_manual_move_history_and_invalidates_old_proposals(move
         completed_preview = historical_preview(fixture)
         stale_preview = historical_preview(fixture)
         selected = [proposals(completed_preview)[1]]
-        completed = approve(client, fixture, completed_preview, selected).json
+        completed = historical_attempt(fixture, completed_preview, 1, destination_uid=3)
         assert completed["items"][0]["status"] == "applied"
 
         assert import_account(fixture.registry.path, path) == 0
@@ -316,7 +316,7 @@ def test_import_preserves_manual_move_history_and_invalidates_old_proposals(move
         fixture.imap_factory.reset_mock()
         assert approve(client, fixture, completed_preview, selected).json == completed
         rejected = approve(client, fixture, stale_preview, [proposals(stale_preview)[2]], key="before-migration").json
-        assert rejected["items"][0]["reason"] == "dry_run_enabled"
+        assert rejected["items"][0]["reason"] == "model_incompatible"
         fixture.imap_factory.assert_not_called()
     with fixture.registry._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 1

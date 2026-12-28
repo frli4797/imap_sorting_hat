@@ -13,9 +13,8 @@ from .embedding_compatibility import PROFILES
 
 def manifest_for(scope, owner, account):
     """Describe the effective training identity and the runtime that reads the artifact."""
-    return dict(version=3, owner=owner, account=account, binding=scope.binding,
+    return dict(version=4, owner=owner, account=account, binding=scope.binding,
                 destinations=list(scope.destinations), generations=scope.generations, index_scope=scope.index,
-                archive=list(scope.archive) if scope.archive else None,
                 profile=scope.selection.profile if scope.selection else None,
                 generation=scope.selection.generation if scope.selection else None,
                 embedding_scope=scope.selection.id if scope.selection else None,
@@ -26,21 +25,13 @@ def manifest_for(scope, owner, account):
 def compatible_manifest(raw, scope, owner, account):
     """Return a known manifest that matches the current indexed model scope."""
     expected = manifest_for(scope, owner, account)
-    if (expected["profile"] not in PROFILES or len(scope.destinations) < 2
+    if (expected["profile"] not in PROFILES or scope.selection.held or len(scope.destinations) < 2
             or any(type(value) is not int or not 1 <= value < 2 ** 32 for value in scope.generations.values())):
         return None
     try:
         saved = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    if not isinstance(saved, dict):
-        return None
-    if saved.get("version") == 2:
-        # #55 recorded the complete model identity as well as an operational revision.
-        revision = saved.get("revision")
-        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
-            return None
-        expected = dict(expected, version=2, revision=revision)
     return saved if saved == expected else None
 
 

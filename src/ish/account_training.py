@@ -1,6 +1,7 @@
 """Fit, evaluate and atomically publish an offline account model."""
 
 from collections import Counter
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -11,11 +12,12 @@ from uuid import uuid4
 import joblib
 import numpy as np
 
-from .account_registry import ensure_archive_input_index
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
+from .embedding_compatibility import PROFILES
 from .index_library import preserve_legacy_discovery
 from .model_training import balanced_forest
+from .registry_embeddings import set_profile
 from .training_corpus import collect, resolve_scope
 
 DEFAULT_INTERVAL = 24 * 60 * 60
@@ -111,14 +113,16 @@ class AccountTraining:
             scope, _, _ = self._scope(db)
             return self._compatible_report(db, scope) or {"status": "no_compatible_model"}
 
-    def run(self, *, force=False, interval=DEFAULT_INTERVAL):
+    def run(self, *, force=False, interval=DEFAULT_INTERVAL, candidate_profile=None):
         """Train on demand or when due, and keep the prior model on failure."""
         if type(interval) is not int or interval <= 0:
             raise ValueError("The training interval must be a positive number of seconds.")
+        if candidate_profile is not None and candidate_profile not in PROFILES:
+            raise ValueError("Select an existing embedding profile.")
         self.config.authorize(self.owner, self.account)
         try:
             with self.config.operation_lock("training", self.account):
-                return self._run(force, interval)
+                return self._run(force, interval, candidate_profile)
         except ConfigurationError as exc:
             if exc.code != "configuration_busy":
                 raise
@@ -131,12 +135,19 @@ class AccountTraining:
         scope, index, settings = self._scope(db)
         return version, scope, index, settings
 
-    def _run(self, force, interval):
+    def _run(self, force, interval, candidate_profile):
         """Fit outside a write transaction and reject changed training inputs."""
         with self.registry._connect() as db:
-            ensure_archive_input_index(db)
             version, scope, index, settings = self._read(db)
-            saved = None if force else self._compatible_report(db, scope)
+            starting = scope
+            selection = scope.selection
+            if selection and selection.held:
+                return {"status": "embedding_upgrade_held"}
+            changing = candidate_profile is not None and selection and selection.profile not in (None, candidate_profile)
+            if changing:
+                scope = replace(scope, selection=selection._replace(profile=candidate_profile,
+                                                                  generation=selection.generation + 1))
+            saved = None if force or changing else self._compatible_report(db, scope)
             if saved:
                 due = saved["published_at"] + interval
                 if self.clock() < due:
@@ -163,9 +174,9 @@ class AccountTraining:
             # effective corpus only if this connection observed another commit.
             if db.execute("PRAGMA data_version").fetchone()[0] != version:
                 version, current, index, settings = self._read(db)
-                if current != scope:
+                if current != starting:
                     return dict(report, status="stale_inputs")
-                _, _, fresh_report, fresh_digest = collect(db, self.owner, self.account, current, index, settings)
+                _, _, fresh_report, fresh_digest = collect(db, self.owner, self.account, scope, index, settings)
                 db.rollback()
                 if fresh_digest != digest or any(report[key] != value for key, value in fresh_report.items()):
                     return dict(report, status="stale_inputs")
@@ -176,10 +187,12 @@ class AccountTraining:
                 # Coordinate the publication with native move dispatch, leaving the fit independent.
                 with self.config.write_lock(self.owner, self.account):
                     db.execute("BEGIN IMMEDIATE")
-                    if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != scope:
+                    if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != starting:
                         return dict(report, status="stale_inputs")
                     report.update(status="published", published_at=self.clock())
                     preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
+                    if changing:
+                        set_profile(db, selection, candidate_profile)
                     self._publish(db, scope.binding, artifact, report)
                     db.commit()
             except (sqlite3.Error, ConfigurationError):

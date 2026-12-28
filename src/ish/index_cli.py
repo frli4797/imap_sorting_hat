@@ -13,7 +13,7 @@ import time
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_indexing import (
-    EMBEDDINGS_PER_PASS, PASS_SECONDS, POLL_EMBEDDINGS_PER_PASS, index_account, recovery_adapter, retry_unreadable,
+    EMBEDDINGS_PER_PASS, PASS_SECONDS, POLL_EMBEDDINGS_PER_PASS, embedding_adapter, index_account, retry_unreadable,
 )
 from .account_registry import AccountRegistry
 from .index_library import confirm_correction, indexed_examples
@@ -24,6 +24,7 @@ LOGGER = logging.getLogger(__name__)
 
 def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
     """Run isolated passes on the account cadence without involving the sorter."""
+    registry.check_schema()
     while not stopped.is_set():
         started = time.monotonic()
         try:
@@ -84,7 +85,7 @@ def main(argv):
             return _poll(registry, args.owner, args.account, stopped, once=args.command == "once",
                          key_file=key_file, limit=limit or 0)
         if args.command == "reset-provider":
-            from .embedding_recovery import reset_provider_stop
+            from .registry_embeddings import reset_provider_stop
 
             reset_provider_stop(registry, args.owner, args.account, args.embedding_key_file)
         elif args.command == "retry-unreadable":
@@ -110,7 +111,7 @@ def _worker():
     logging.disable(logging.CRITICAL)
     path, owner, account, key_file, limit = json.load(sys.stdin)
     try:
-        select, ensure = recovery_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
+        select, ensure = embedding_adapter(key_file=Path(key_file) if key_file else None, limit=limit)
         result = index_account(AccountRegistry(path), owner, account, select_profile=select, ensure_embeddings=ensure)
     except PreviewError as exc:
         result = {"status": exc.code}

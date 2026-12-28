@@ -8,7 +8,7 @@ import pytest
 
 from fake_imap import FakeImapClient, FakeMailboxMessage
 from ish.imap import BODY_KEY, HEADER_KEY
-from test_training_library import DESTINATIONS
+from history_fixtures import DESTINATIONS
 
 
 class IndexMailbox(FakeImapClient):
@@ -122,7 +122,7 @@ def index_worker(tmp_path, monkeypatch, capsys):
     import json
     from unittest.mock import Mock
 
-    from ish import embedding_recovery, index_cli
+    from ish import registry_embeddings, index_cli
     from ish.account_indexing import index_account
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -131,16 +131,16 @@ def index_worker(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(index_cli, "index_account", partial(index_account, connection=index_connection(mailbox)))
     monkeypatch.setattr(index_cli, "logging", Mock())
     send = Mock(side_effect=lambda _, profile, texts: [[0.125] * profile.dimension for _ in texts])
-    monkeypatch.setattr(embedding_recovery, "_send_embeddings", send)
+    monkeypatch.setattr(registry_embeddings, "_send_embeddings", send)
     download = Mock(wraps=mailbox.fetch)
     monkeypatch.setattr(mailbox, "fetch", download)
 
     key = tmp_path / "provider-key"
     key.write_text("synthetic-provider-only")
     key.chmod(0o600)
-    binding = embedding_recovery.current_training_binding(registry, "owner", account)
+    binding = registry_embeddings.current_training_binding(registry, "owner", account)
     profile = "openai/body-only-8192/text-embedding-ada-002/v1"
-    embedding_recovery.activate_new_messages(registry, "owner", account, binding, profile)
+    registry_embeddings.activate_new_messages(registry, "owner", account, binding, profile)
 
     def append(*bodies):
         """Use a new sender per delivery so matching inputs have distinct content keys."""
@@ -202,8 +202,8 @@ def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, mo
     """Report a true miss offline and fill it once from the stored message."""
     from unittest.mock import Mock
 
-    from ish.account_indexing import recovery_adapter
-    from ish.embedding_recovery import activate_new_messages, current_training_binding
+    from ish.account_indexing import embedding_adapter
+    from ish.registry_embeddings import activate_new_messages, current_training_binding
     from ish.imap import parse_message
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -213,13 +213,13 @@ def test_completed_input_with_deleted_vector_recovers_after_restart(tmp_path, mo
     binding = current_training_binding(registry, "owner", account)
     activate_new_messages(registry, "owner", account, binding, profile)
     provider = Mock(return_value=[[0.125] * 1536])
-    monkeypatch.setattr("ish.embedding_recovery._send_embeddings", provider)
+    monkeypatch.setattr("ish.registry_embeddings._send_embeddings", provider)
     key = tmp_path / "synthetic-provider-key"
     key.write_text("synthetic-provider")
     key.chmod(0o600)
 
     def index(registry, *, paid=False):
-        select, ensure = recovery_adapter(key_file=key if paid else None, limit=int(paid))
+        select, ensure = embedding_adapter(key_file=key if paid else None, limit=int(paid))
         return run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=ensure)
 
     assert index(registry, paid=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
@@ -244,9 +244,9 @@ def test_completion_check_rotates_bounded_work_across_restarts(tmp_path, monkeyp
     """Reach a later missing vector without opening a provider or downloading bodies."""
     from unittest.mock import Mock
 
-    from ish import embedding_recovery
-    from ish.account_indexing import recovery_adapter
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
+    from ish import registry_embeddings
+    from ish.account_indexing import embedding_adapter
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
 
     registry, account = register_index_account(tmp_path, monkeypatch)
     mailbox = IndexMailbox({"INBOX": {}})
@@ -258,12 +258,12 @@ def test_completion_check_rotates_bounded_work_across_restarts(tmp_path, monkeyp
     activate_new_messages(registry, "owner", account, binding, profile)
     provider = Mock(return_value=[[0.125] * 1536] * 3)
     service = EmbeddingService(embed=provider, allow_provider=True, limit=3)
-    select, offline = recovery_adapter()
+    select, offline = embedding_adapter()
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=service.ensure_embeddings)["embeddings"]["created"] == 3
     provider.assert_called_once()
-    verify = Mock(wraps=embedding_recovery._verified_input)
-    monkeypatch.setattr(embedding_recovery, "_verified_input", verify)
+    verify = Mock(wraps=registry_embeddings._cached_row)
+    monkeypatch.setattr(registry_embeddings, "_cached_row", verify)
     monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
 
     def check(pending):
@@ -292,8 +292,8 @@ def test_new_uid_rechecks_completed_content_outside_background_audit(tmp_path, m
     """Treat an actual arrival as current work even when its content was already indexed."""
     from unittest.mock import Mock
 
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from ish.imap import parse_message
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -329,13 +329,13 @@ def test_new_uid_rechecks_completed_content_outside_background_audit(tmp_path, m
     assert provider.call_args.args[1] == [parse_message(mail.raw_parts()).body]
 
 
-@pytest.mark.parametrize("damage", ["json", "vector_type", "content_key"])
+@pytest.mark.parametrize("damage", ["json", "content_key"])
 def test_invalid_completed_input_never_blocks_or_bills_later_arrivals(tmp_path, monkeypatch, damage):
     """Skip corrupt entries during rechecks and during subsequent pending work."""
     from unittest.mock import Mock
 
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from ish.imap import parse_message
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -357,8 +357,6 @@ def test_invalid_completed_input_never_blocks_or_bills_later_arrivals(tmp_path, 
     with registry._connect() as db:
         if damage == "json":
             db.execute("UPDATE index_content SET payload='malformed json'")
-        elif damage == "vector_type":
-            db.execute("UPDATE generated_training_vectors SET vector='wrong storage type'")
         else:
             db.execute("UPDATE index_content SET payload=json_set(payload, '$[3]', 'different body')")
 
@@ -374,7 +372,6 @@ def test_invalid_completed_input_never_blocks_or_bills_later_arrivals(tmp_path, 
         assert [command[0] for command in mailbox.commands].count("UID FETCH") == 1
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
-        assert db.execute("SELECT COUNT(*) FROM training_embedding_audit WHERE action='claim'").fetchone() == (3,)
 
 
 def test_matching_decoded_index_key_allows_distinct_structured_inputs(tmp_path, monkeypatch):
@@ -382,8 +379,8 @@ def test_matching_decoded_index_key_allows_distinct_structured_inputs(tmp_path, 
     from unittest.mock import Mock
 
     from ish.embedding_compatibility import PROFILES, embedding_input
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from ish.imap import parse_message
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -465,8 +462,8 @@ def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
 
 
 def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, monkeypatch):
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from ish.index_library import confirm_correction, indexed_examples
     from ish.preview_runner import PreviewError
 
@@ -641,21 +638,42 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
     assert run_pass(restarted, account, mailbox, **selected)["embeddings"]["pending"] == 0
 
 
-def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damage", [None, "altered", "{", b"\xff"], ids=["intact", "altered", "json", "blob"])
+def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, damage):
+    import json
+
     from ish.account_configuration import AccountConfigurationService
     from ish.account_mailbox import mailbox_binding
+    from ish.embedding_compatibility import PROFILES
+    from ish.imap import parse_message
     from ish.index_library import indexed_examples
     from ish.move_store import MoveStore
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, training_profile_selection
 
     registry, account = register_index_account(tmp_path, monkeypatch)
     mailbox = synthetic_mailbox()
     destination = DESTINATIONS[0]
-    source_uid = mailbox.append("INBOX", FakeMailboxMessage("Sorted", "a@example.test", "", "Synthetic"))
-    run_pass(registry, account, mailbox)
+    original = FakeMailboxMessage("Sorted", "a@example.test", "", "Synthetic", {b"\\Flagged"})
+    source_uid = mailbox.append("INBOX", original)
     store = MoveStore(registry)
     config = AccountConfigurationService(registry).resolve("owner", account)
+    binding = mailbox_binding(config.values)
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    activate_new_messages(registry, "owner", account, binding, profile)
+    sends = []
+
+    def embed(selected, texts):
+        sends.extend(texts)
+        return [[0.125] * selected.dimension for _ in texts]
+
+    def index():
+        service = EmbeddingService(embed=embed, allow_provider=True, limit=20)
+        return run_pass(registry, account, mailbox, select_profile=training_profile_selection,
+                        ensure_embeddings=service.ensure_embeddings)
+
+    assert index()["status"] == "complete"
     result = store.publish("owner", account, {
-        "_mailbox_binding": mailbox_binding(config.values), "_configuration_revision": config.revision,
+        "_mailbox_binding": binding, "_configuration_revision": config.revision,
         "_destination_generations": {destination: 1}, "decisions": [
             {"source_folder": "INBOX", "uidvalidity": 1, "uid": source_uid, "destination": destination},
         ],
@@ -668,72 +686,66 @@ def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
     with registry._connect() as db:
         db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
                    (destination_uid, operation))
+        if damage is not None:
+            scope, key, payload = db.execute(
+                """SELECT scope, hash, payload FROM index_observations JOIN index_content USING (scope, hash)
+                   WHERE folder='INBOX' AND uid=?""", (source_uid,),
+            ).fetchone()
+            if damage == "altered":
+                fields = json.loads(payload)
+                fields[-1] = "wrong moved body"
+                damage = json.dumps(fields)
+            db.execute(
+                "UPDATE index_content SET payload=? WHERE scope=? AND hash=?", (damage, scope, key),
+            )
+    if damage is not None:
+        unrelated = FakeMailboxMessage("Genuine arrival", "sender", "", "Unrelated")
+        unrelated_uid = mailbox.append(destination, unrelated)
     mailbox.commands.clear()
-    run_pass(registry, account, mailbox)
-    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    sends.clear()
+    result = index()
+    if damage is not None:
+        assert result["indexed"] == 2
+        assert sends == [PROFILES[profile].text(parse_message(unrelated.raw_parts()))]
+        assert any(command[0] == "UID FETCH" for command in mailbox.commands)
+        with registry._connect(read_only=True) as db:
+            assert db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone() == (
+                damage,
+            )
+        assert any(row.folder == destination and row.uid == unrelated_uid
+                   for row in indexed_examples(registry, "owner", account))
+    else:
+        assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    assert mailbox.folders[destination][destination_uid].flags == {b"\\Flagged"}
     item, = (row for row in indexed_examples(registry, "owner", account)
              if row.folder == destination and row.uid == destination_uid)
+    assert item.message.body == parse_message(original.raw_parts()).body
     assert item.state == "ish_move" and item.label is None
+    registry = type(registry)(registry.path)
+    mailbox.commands.clear()
+    sends.clear()
+    assert index()["indexed"] == 0
+    assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
 
 
-def test_v011_import_reverification_after_indexing(tmp_path, monkeypatch, capsys):
-    import json
-    from ish.index_library import indexed_examples
-    from ish.training_library import retained_examples
-    from test_training_library import command, legacy_cache
-
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    source = tmp_path / "cache.sqlite"
-    legacy_cache(source, count=18, historic=9)
-    original = source.read_bytes()
-    capsys.readouterr()
-    assert command(registry, account, source) == 0
-    capsys.readouterr()
-    before = list(retained_examples(registry, "owner", account))
-    mailbox = synthetic_mailbox()
-    assert run_pass(registry, account, mailbox)["indexed"] == 9
-    assert len(list(indexed_examples(registry, "owner", account))) == 9
-    assert command(registry, account, source) == 0
-    assert json.loads(capsys.readouterr().out)["records"]["content"]["reused"] == 19
-    assert list(retained_examples(registry, "owner", account)) == before
-    assert source.read_bytes() == original
-
-
-def test_embedding_adapter_reuses_and_keeps_new_content_pending(tmp_path, monkeypatch, capsys):
-    """Reuse approved legacy vectors while leaving new inputs pending offline."""
-    import json
-    from ish import embedding_recovery
-    from ish.account_indexing import recovery_adapter
-    from ish.imap import parse_message
-    from test_training_library import command, legacy_cache
-
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    mailbox = synthetic_mailbox()
-    historical = parse_message(mailbox.folders[DESTINATIONS[0]][1].raw_parts())
-    source = tmp_path / "cache.sqlite"
-    legacy_cache(source, count=1)
-    # Match the indexed body while keeping the legacy content and observation identity distinct.
-    import sqlite3
+def test_store_content_preserves_an_unreadable_alternate_slot(tmp_path, monkeypatch):
+    from ish.index_library import decoded_content_key, encode_index_content, initialize_library, scoped_id, store_content
     from ish.message import Message
-    with sqlite3.connect(source) as db:
-        legacy = Message(None, "v011@example.test", None, "Original", historical.body)
-        old_hash, = db.execute("SELECT msg_hash FROM folder_messages").fetchone()
-        db.execute("UPDATE messages_content SET msg_hash=?, from_addr=?, subject=?, body=? WHERE msg_hash=?",
-                   (legacy.hash(), legacy.from_addr, legacy.subject, legacy.body, old_hash))
-        db.execute("UPDATE folder_messages SET msg_hash=? WHERE msg_hash=?", (legacy.hash(), old_hash))
-        db.execute("UPDATE embeddings SET msg_hash=? WHERE msg_hash=?", (legacy.hash(), old_hash))
-    capsys.readouterr()
-    assert command(registry, account, source) == 0
-    imported = json.loads(capsys.readouterr().out)
-    recovery = embedding_recovery.EmbeddingRecovery(
-        registry, "owner", account, imported["snapshot"], "openai/body-only-8192/text-embedding-ada-002/v1",
-    )
-    recovery.reembed(lambda profile, texts: [[0.25] * profile.dimension for _ in texts], limit=1, batch_size=1)
-    recovery.activate()
-    resolve, ensure = recovery_adapter()
-    result = run_pass(registry, account, mailbox, select_profile=resolve, ensure_embeddings=ensure)
-    assert result["embeddings"] == {"reused": 1, "created": 0, "pending": 8}
-    assert command(registry, account, source) == 0
+    from ish.preview_runner import PreviewError
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    message = Message(8, "sender", None, "Synthetic", "Body")
+    alternate = decoded_content_key(encode_index_content(message))
+    with registry._connect() as db:
+        initialize_library(db)
+        scope, _ = scoped_id(db, registry, "owner", account, create=True)
+        occupied = [(message.hash(), b"\xff"), (alternate, "{")]
+        db.executemany("INSERT INTO index_content VALUES (?, ?, ?)", ((scope, key, data) for key, data in occupied))
+        with pytest.raises(PreviewError, match="index_content_conflict"):
+            store_content(db, scope, message)
+        assert db.execute("SELECT hash, payload FROM index_content WHERE scope=? ORDER BY hash", (scope,)).fetchall() == (
+            sorted(occupied)
+        )
 
 
 def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkeypatch):
@@ -824,109 +836,6 @@ def test_reactivation_never_uses_stale_completed_queue_entries(tmp_path, monkeyp
     assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
     selection = ("test/profile/v1", 2)
     assert run_pass(registry, account, mailbox, select_profile=select)["embeddings"]["pending"] == 9
-
-
-@pytest.mark.parametrize("with_archive", [False, True])
-def test_indexes_new_messages_under_explicit_activation(tmp_path, monkeypatch, capsys, with_archive):
-    """Cover new generation, retrieval, offline corrections and binding isolation."""
-    from indexed_vectors import stored_generated_vector
-    from ish import embedding_recovery as recovery
-    from ish.account_configuration import AccountConfigurationService
-    from ish.account_mailbox import mailbox_binding
-    from ish.account_registry import AccountRegistry
-    from ish.account_indexing import recovery_adapter
-    from ish.index_library import confirm_correction, indexed_examples
-    from test_training_library import command, legacy_cache
-
-    registry, account = register_index_account(tmp_path, monkeypatch)
-    if with_archive:
-        source = tmp_path / "cache.sqlite"
-        legacy_cache(source, count=0)
-        capsys.readouterr()
-        assert command(registry, account, source) == 0
-
-    old_folder, new_folder = DESTINATIONS[:2]
-    mailbox = IndexMailbox({"INBOX": {}, old_folder: {1: FakeMailboxMessage(
-        "First new training example", "a@example.test", "b@example.test", "Synthetic", {imapclient.SEEN},
-    )}, new_folder: {}})
-    configuration = AccountConfigurationService(registry)
-    binding = mailbox_binding(configuration.resolve("owner", account).values)
-    profile = "openai/body-only-8192/text-embedding-ada-002/v1"
-    provider_calls = []
-
-    def embed(selected, texts):
-        provider_calls.extend(texts)
-        assert selected.id == profile
-        with registry._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-        return [[0.125] * selected.dimension for _ in texts]
-
-    key_path = tmp_path / "provider-key"
-    key_path.write_text("synthetic-provider-only")
-    key_path.chmod(0o600)
-    monkeypatch.setattr(recovery, "_send_embeddings", lambda secret, profile, texts: embed(profile, texts))
-    select, offline = recovery_adapter()
-    _, authorized = recovery_adapter(key_file=key_path, limit=1)
-    assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embeddings=authorized)["embeddings"]["pending"] == 1
-    recovery.activate_new_messages(registry, "owner", account, binding, profile)
-    assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embeddings=offline)["embeddings"]["pending"] == 1
-    # Exercise the canonical provider preflight with an equivalent registry key file.
-    rejected_key = tmp_path / "rejected-provider-key"
-    rejected_key.write_bytes((tmp_path / "credential-key").read_bytes())
-    rejected_key.chmod(0o600)
-    _, rejected = recovery_adapter(key_file=rejected_key, limit=1)
-    failed = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=rejected)
-    assert failed["status"] == "partial" and failed["issues"] == ["embedding_credential_rejected"]
-    assert failed["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
-    with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
-    assert not provider_calls
-
-    if with_archive:
-        from ish.training_library import retained_examples
-
-        archived, = retained_examples(registry, "owner", account)
-        assert offline(registry=registry, owner="owner", account=account, binding=binding, profile=profile,
-                       candidates=[(archived.message.hash(), archived.message, 0)]) == ({}, set())
-
-    registry = AccountRegistry(registry.path)
-    result = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=authorized)
-    assert result["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
-    original, = indexed_examples(registry, "owner", account)
-    request = dict(registry=registry, owner="owner", account=account, binding=binding,
-                   candidates=[(original.message.hash(), original.message, 0)], profile=profile)
-    assert stored_generated_vector(registry, "owner", account, binding, profile, original.message).tolist() == [0.125] * 1536
-
-    mailbox.append(new_folder, mailbox.folders[old_folder].pop(1))
-    for _ in range(2):
-        run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=authorized)
-    replacement, = [item for item in indexed_examples(registry, "owner", account) if item.folder == new_folder]
-    confirm_correction(registry, "owner", account, original.observation_id, replacement.observation_id, 10,
-                           connection=index_connection(mailbox))
-    assert len(provider_calls) == 1
-    assert {item.label for item in indexed_examples(registry, "owner", account)} == {None, new_folder}
-
-    recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "deactivate")
-    assert offline(**request) == ({}, set())
-    assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embeddings=offline)["embeddings"]["pending"] == 1
-    recovery.activate_new_messages(registry, "owner", account, binding, profile)
-    rechecked = run_pass(registry, account, mailbox, select_profile=select, ensure_embeddings=offline)
-    assert rechecked["embeddings"]["reused"] == 1
-    recovery.update_mailbox_embeddings(registry, "owner", account, binding, profile, "revoke")
-    assert offline(**request) == ({}, set())
-    assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embeddings=offline)["embeddings"]["pending"] == 1
-    recovery.activate_new_messages(registry, "owner", account, binding, profile)
-
-    old = configuration.resolve("owner", account)
-    configuration.update("owner", account, old.revision, dict(username="rebound", password="synthetic"))
-    assert offline(**request) == ({}, set())
-    assert run_pass(registry, account, mailbox, select_profile=select,
-                    ensure_embeddings=authorized)["embeddings"]["pending"] == 1
-    assert len(provider_calls) == 1
 
 
 def test_scheduled_index_uses_account_cadence_without_move_settings(tmp_path, monkeypatch):
@@ -1167,8 +1076,8 @@ def test_underreported_bodies_finish_across_restart_without_refetching_cached_pr
 
 def test_bad_uid_is_bounded_and_later_mail_is_indexed_after_restart(tmp_path, monkeypatch):
     from ish.account_registry import AccountRegistry
-    from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
-    from ish.embedding_recovery import training_profile_selection
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+    from ish.registry_embeddings import training_profile_selection
     from ish.index_cli import main
     from ish.index_library import indexed_examples
 

@@ -33,7 +33,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (1, 2, 3, 4, 5, 6, 7):
+    if version in (1, 2, 3, 4, 5, 6, 7, 8):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
