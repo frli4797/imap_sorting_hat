@@ -6,25 +6,17 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 7. Select and implement the embedding profile
+### PR 9. Plan the migration and rollback rehearsal
 
-Use the offline comparison from [PR #74](https://github.com/frli4797/imap_sorting_hat/pull/74).
-Use the [grouped evaluation from PR 6](https://github.com/frli4797/imap_sorting_hat/pull/73) to compare [input formats and vector sizes](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately).
-Keep one active profile per account. Start with the [existing offline evidence](architecture-decisions.md#evidence-from-the-pre-58-backup) and synthetic messages.
-The [offline evaluation](embedding-profile-evaluation.md) records synthetic results and remaining evidence. Profile selection and runtime integration remain open.
+The Architect will propose the [offline rehearsal](#rehearse-the-one-time-v011-migration) for review by the maintainer and Enterprise Architect.
+Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [existing confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
+The existing implementation supports both.
 
-**Caution.** Provider experiments send mail externally and can incur charges. Obtain authorization before sending any text.
+- Identify the source copies, destination, expected counts, failure cases and rollback checks.
+- Explain how to detect incorrect moves and reconcile mailbox changes and outstanding requests after a restore.
+- Define when to stop and what evidence the maintainer needs before cutover.
 
-1. Compare the current input with the subject and decoded body. Test plain text, HTML fallback and imported messages.
-   Include the subject once. Compare the current 8,192-character limit with up to 8,192 tokens. Test sender and recipient fields separately.
-2. Compare 512 dimensions with the current 1,536 dimensions on unchanged input.
-   Shortening existing vectors cannot test omitted text, new headers or a different input limit.
-3. Use the same evaluation messages for every candidate. If any candidate produces identical inputs, keep those messages in one partition.
-   Report errors, precision and automatic coverage by folder and message length. Measure latency, storage and rebuild cost.
-   Identify estimates and comparisons that still need provider results.
-4. Record the profile choice and compatibility rules. Verify that training, Preview and automatic sorting use the same profile.
-   Switch the profile and model together. Keep the existing publication if preparation fails.
-   Preserve provider permissions, outstanding claims and move checks. Test recovery without live calls.
+Wait for the maintainer’s approval before implementation or rehearsal. Production cutover and paid generation require separate approval.
 
 ### Simplify embeddings and training before production migration
 
@@ -37,28 +29,21 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
   Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
 
-### Select automatic sorting thresholds
-
-1. Choose an acceptable error rate and minimum useful [automatic coverage](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
-2. Select thresholds on separate data from the final evaluation. Keep identical inputs together across all candidate formats.
-3. Test on later mail with verified dates when available. Report accepted predictions, errors, precision and coverage by folder.
-   Include the share of all evaluated mail that ISH would file correctly without intervention.
-4. Document which results support live use. Keep the existing move permissions and safety checks.
-
 ## Next
 
 ### Simplify the implementation before production migration
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
 
-### Steps after PR 7
+### Migration sequence
 
 Follow the rows in order. The step numbers identify the original work items.
 Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
+| 9. Rehearse migration and rollback | After plan approval, complete the [offline rehearsal](#rehearse-the-one-time-v011-migration). Review the results before cutover. |
+| Production cutover | Obtain separate approval. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 | 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |
 
@@ -93,10 +78,11 @@ Follow the [IMAP decision](architecture-decisions.md#adapt-imap-reads-and-keep-m
 2. Reconcile content, filing history, labels and corrections by account. Include unlabelled mail, unresolved associations and messages absent from IMAP.
    Verify account isolation with overlapping UIDs.
 3. Repeat with missing, valid and conflicting legacy vectors. Verify identical history and an empty embedding cache in each fresh registry.
-4. Rebuild from retained content with a simulated provider. Report inputs that cannot be reconstructed. Verify that labels and corrections survive.
+4. Rebuild from retained content with a simulated provider using profile A. Report unavailable inputs. Verify that labels and corrections survive.
 5. Restart without the legacy cache or script. With unchanged mail and a complete cache, expect zero body downloads and zero embedding requests.
 6. Compare the standalone and registry sorters on the same held-out messages. Count incorrect confident predictions by folder.
 7. Rehearse cutover and rollback. Verify restored history, mailbox isolation, permissions and outstanding claims before resuming work.
+   Restoring a database cannot undo mailbox moves or provider requests. Reconcile later actions before resuming. Never repeat uncertain operations automatically.
 
 ### Protect multiple owners and accounts during future upgrades
 
@@ -109,9 +95,16 @@ Use these checks for each future registry schema change.
 
 ### After production migration
 
+#### Observe sorting after cutover
+
+Review automatic coverage, confidence, skips, user corrections and arrival-to-prediction time. Check results by folder.
+Verify filing decisions before estimating precision. Report the sample size and any limits on the evidence.
+Use the [precision and coverage goals](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) to guide improvements.
+Revisit the profile or thresholds only when observed behaviour justifies further work.
+
 #### Prioritize arrivals
 
-After retiring the migration tooling, set an arrival-to-prediction target. Measure time to an eligible move separately.
+After retiring the migration tooling, use measured delays to decide whether to optimize arrival handling. Measure time to an eligible move separately.
 Check delays and lock contention during initial indexing, catch-up, embedding replacement and training.
 Verify that [new mail and background work](architecture-decisions.md#sort-new-mail-before-background-work) both progress. Preserve all move checks.
 

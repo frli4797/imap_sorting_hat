@@ -159,16 +159,18 @@ Apply these priorities in order. Account isolation and authorization apply throu
 8. Minimize storage consumption.
 
 Require a measured benefit before adding complexity. A small gain in overall accuracy alone is insufficient.
+When the existing design is safe and reversible, prefer it over further research with uncertain benefits.
+Use observed production behaviour to decide which changes warrant investigation.
 
 ### Agreed direction and open choices
 
 | Area | Agreed direction | Still open |
 | --- | --- | --- |
 | [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
-| [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Rebuild from retained content under one active profile. | Final input format, token limit and dimensions. |
+| [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Use profile A for the first registry migration. | Whether production evidence justifies a later change. |
 | [Training](#select-destinations-for-each-training-run) | Require 10 eligible messages per destination and a grouped split. | Evidence window for inferred corrections. |
 | [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
-| [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Evaluate errors and coverage separately. Preserve move checks. | Production precision target and thresholds. |
+| [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Keep the existing confidence thresholds and move checks. | Whether observed errors or abstentions warrant recalibration. |
 
 ### Separate message content, mailbox observations and training labels
 
@@ -358,21 +360,21 @@ A rebuild need not reproduce identical vector bytes or predictions. Evaluate the
 
 ### Choose the embedding input and vector size separately
 
-**Accepted design.** Keep the complete available decoded content independent of the embedding limit.
-Prefer usable plain text within a MIME alternative. Otherwise convert its HTML representation.
-Include the subject once.
-For imported text, preserve a subject already present in the body when the separate field is missing.
-Old decoded text cannot recover separate MIME alternatives.
+**Accepted for the first production migration.** Use profile A for indexing, training, Preview and automatic sorting.
+Keep the existing [registry profile](../src/ish/embedding_compatibility.py) `openai/body-only-8192/text-embedding-3-small/v1` with 1,536 dimensions.
+Use the first 8,192 Unicode characters of the [stored body](architecture.md#from-message-to-embedding), including any existing subject prefix.
+Do not add headers or rewrite the subject. Keep the provider token check and preserve the complete available decoded content.
 
-Apply a token limit to the formatted input. Increasing output dimensions cannot recover omitted text.
-Version the provider, endpoint, model, formatting rules, input limit and output dimensions together.
-Changing any of these requires a compatibility check before reuse.
+The [profile comparison](#production-profile-comparison) found little difference in automatic sorting at the existing thresholds.
+Keeping A avoids a new formatter and compatibility rules. Lower storage use alone does not justify switching to 512 dimensions.
+Keep one active profile per account. [Exclude v0.1.1 vectors and models](#separate-the-one-time-v011-import-from-future-upgrades).
 
-**Baseline for evaluation.** Use the subject and decoded text. Preserve sender and recipients in the library.
-Test their inclusion separately before making them required embedding inputs.
-Compare up to 8,192 tokens and 512 dimensions with the [current profile](architecture.md#from-message-to-embedding).
-The current 8,192-character limit and the proposed token limit use different units.
-The [offline findings](#evidence-from-the-pre-58-backup) do not select a production profile.
+If a future change warrants evaluation, vary input format and dimension separately.
+Keep usable plain text, HTML fallback and subject handling in the [experimental comparison](embedding-profile-evaluation.md).
+Retained decoded text cannot recover the original MIME alternatives.
+Check the provider, endpoint, model, format, limit and dimensions before reuse.
+Prepare compatible vectors and a replacement model before switching them together.
+Keep the current compatible model if preparation fails or loses an eligible destination.
 
 ### Count distinct labelled messages during training
 
@@ -515,11 +517,34 @@ When live sorting is enabled, move each qualifying message as soon as the checks
 These offline measures estimate decisions. A recorded label can be wrong, and a confident prediction can still fail a live move check.
 Report accepted counts, errors, per-folder results and missing inputs separately.
 Also report the share of all evaluated messages that pass both checks and match the recorded label.
-Agree on a minimum useful coverage alongside the error limit. Reject settings that meet only one requirement.
-If no setting meets both requirements, leave uncertain mail in place and review the model.
+
+**Accepted for production.** Retain the existing [defaults and override rules](../src/ish/settings.py).
+At the defaults, the [confidence check](../src/ish/sorting_decision.py) requires a top probability above 0.55 and a runner-up gap of at least 0.15.
+Keep uncertain messages in place. Passing both checks still requires separate [move authorization](#separate-prediction-from-permission-to-move).
+
+Aim for 98% automatic precision with at least 60% automatic coverage. These are improvement goals.
+Migration can proceed even if both goals remain unmet. Preserve model evaluation, compatibility checks and the rollback rehearsal.
 Distinguish automatic coverage from index coverage, which measures how much of a mailbox ISH has scanned.
-A high overall score can hide poor results for small folders.
-The production precision target and thresholds remain open. No experiment authorizes a live move.
+Review errors and skips by folder after cutover. A lack of corrections cannot establish that a filing was correct.
+Use fresh evaluation data before changing thresholds.
+
+### Production profile comparison
+
+The follow-up to [PR #74](https://github.com/frli4797/imap_sorting_hat/pull/74) used fresh embeddings for 13,649 eligible historical and indexed records from one account.
+All candidates used the same split for fitting (7,677 records), tuning (2,559) and testing (3,413).
+Records with identical inputs under any candidate stayed together in one partition.
+The table uses the existing thresholds and weights test results by each true folder’s share of eligible records.
+
+| Profile | Input | Dimensions | Automatic precision | Automatic coverage | Wrong per 1,000 evaluated |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A (selected) | Stored body, 8,192 characters | 1,536 | 95.14% | 58.37% | 28.37 |
+| B | Subject once and decoded body, 8,192 tokens | 1,536 | 95.18% | 57.90% | 27.93 |
+| C | Same input as B | 512 | 94.78% | 57.14% | 29.82 |
+
+Without weighting, A accepted 1,673 test messages and disagreed with 82 recorded labels.
+No tested setting reached both goals. A stricter setting for B reached 96.68% weighted precision at 49.38% coverage.
+The historical sample was incomplete. Its filing labels and folder mix may differ from future incoming mail.
+The comparison supports a reversible starting choice. It grants no permission to rebuild production data or move mail.
 
 ### Evidence from the pre-58 backup
 
