@@ -277,7 +277,7 @@ If a folder reports `unverified_identity`, finish indexing it.
 
 A new destination becomes available for predictions after a model includes it.
 The existing model can continue sorting to its published destinations while they remain authorized and keep their identities.
-Run an ordinary index pass after upgrading an older registry before replacing exact destinations with a recursive selection.
+Run an ordinary index pass after upgrading an older registry before rewriting destination selections to use a recursive parent.
 If you make the edit first, the next successful discovery can restore the compatible model and its original training due time.
 A skipped or unsuccessful training run preserves the last compatible model and its training schedule.
 Training skips replacement if a split conflict would drop a qualified destination from that model.

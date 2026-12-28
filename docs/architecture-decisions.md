@@ -442,8 +442,9 @@ Never use evaluation scores to choose a partition.
 The fitted classes must match the published destination list exactly.
 Every published destination must remain authorized in the current hierarchy with the same verified `UIDVALIDITY`.
 Additional destinations alone leave the model and its training schedule valid, including before the next index pass.
-Use the hierarchy delimiter from the last index discovery to prove that a new recursive selector covers an old exact selector.
-Preserve existing recursive permissions and ignore selections. Carry forward only proven destination identities.
+Use the delimiter from the last index discovery to verify that the new selectors cover all previously proven destination leaves.
+A broader recursive selection must still cover each old recursive branch. Exact selections alone cannot prove this.
+Keep ignore selections unchanged. Carry forward only proven destination identities.
 Keep coverage and new folders for ordinary discovery.
 An older registry must complete an index pass to learn the delimiter.
 If an edit depends on missing evidence, the next successful discovery can restore the original model and its due time.

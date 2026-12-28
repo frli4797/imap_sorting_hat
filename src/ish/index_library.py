@@ -225,23 +225,29 @@ def _additive_destinations(db, evidence, previous, current):
     old_roots = _folder_selections(previous, "destination_folders")
     new_roots = _folder_selections(current, "destination_folders")
     recursive = {name for name, descendants in new_roots if descendants}
-    removed = old_roots - (new_roots | {(name, False) for name in recursive})
-    if not removed:
+    exact = {name for name, _ in new_roots}
+    if old_roots <= new_roots | {(name, False) for name in recursive}:
         return True
-    if not recursive or any(descendants for _, descendants in removed):
-        return False
     if not db.execute("SELECT 1 FROM pragma_table_info('index_folders') WHERE name='hierarchy_delimiter'").fetchone():
         return False
-    names = {name for name, _ in removed}
-    witnesses = {
-        name for name, delimiter in db.execute(
-            f"""SELECT name, hierarchy_delimiter FROM index_folders WHERE {_PROVEN_DESTINATIONS}
-                AND hierarchy_delimiter IS NOT NULL AND name IN (SELECT value FROM json_each(?))""",
-            (*evidence, json.dumps(sorted(names))),
-        )
-        if any(ImapFolder(name, delimiter, ()).is_descendant_of(root) for root in recursive)
-    }
-    return witnesses == names
+
+    leaves = [ImapFolder(name, delimiter, ()) for name, delimiter in db.execute(
+        f"SELECT name, hierarchy_delimiter FROM index_folders WHERE {_PROVEN_DESTINATIONS}", evidence,
+    )]
+    if not leaves or any(leaf.name not in exact and not any(leaf.is_descendant_of(root) for root in recursive)
+                         for leaf in leaves):
+        return False
+
+    # A branch still needs recursive permission even if all its current leaves are selected exactly.
+    for branch in {name for name, descendants in old_roots if descendants} - recursive:
+        delimiters = {leaf.delimiter for leaf in leaves if leaf.delimiter
+                      and (leaf.name == branch or leaf.is_descendant_of(branch))}
+        if not delimiters or not any(
+            all(ImapFolder(branch, delimiter, ()).is_descendant_of(root) for delimiter in delimiters)
+            for root in recursive
+        ):
+            return False
+    return True
 
 
 def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=None, next_values=None):
