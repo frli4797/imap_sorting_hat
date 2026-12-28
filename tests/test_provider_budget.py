@@ -296,6 +296,14 @@ def test_history_fill_shares_cache_and_requires_separate_permission(tmp_path, mo
     assert update_embeddings(registry, "owner", account, scope["binding"], "rebuild") == {"invalidated": 2}
     assert fill()["created"] == 2 and len(sends) == 3
     assert list(message_library(registry, "owner", account)) == preserved
+    with registry._connect() as db:
+        db.execute("UPDATE training_content SET body='damaged history' WHERE msg_hash=?", (history[0],))
+    result = fill()
+    assert (result["created"], result["reused"], result["pending"]) == (0, 1, 1)
+    assert result["issues"] == ["embedding_input_unavailable"]
+    assert len(sends) == 3
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
 
 
 def test_rejection_retries_after_restart_and_retry_after(tmp_path, monkeypatch, clock):

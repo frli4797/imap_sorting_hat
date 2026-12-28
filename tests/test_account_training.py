@@ -325,6 +325,7 @@ def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, 
 
 
 def test_replacement_profile_reuses_staged_vectors_and_keeps_old_model_until_publish(tmp_path, monkeypatch, capsys):
+    from ish.account_cli import main
     from ish.account_training import AccountTraining
     from ish.registry_embeddings import EmbeddingService
 
@@ -332,6 +333,20 @@ def test_replacement_profile_reuses_staged_vectors_and_keeps_old_model_until_pub
     trainer = AccountTraining(registry, "owner", account, clock=lambda: 100)
     first = trainer.run()
     target = "openai/structured-message-v1/text-embedding-3-small/v1"
+    with registry._connect() as db:
+        db.execute("""INSERT INTO embedding_claims (scope_id, profile, input_digest, token)
+                      SELECT id, active_profile, 'uncertain-input', 'unresolved' FROM training_embedding_scopes""")
+        saved = db.execute("SELECT COUNT(*) FROM generated_training_vectors").fetchone()
+    assert main(["training-embeddings", "--registry", str(registry.path), "--owner", "owner",
+                 "--account", account, "--profile", target, "rebuild", "--binding", binding]) == 1
+    assert "active profile" in capsys.readouterr().err
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM generated_training_vectors").fetchone() == saved
+        assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("unresolved",)]
+        assert db.execute("SELECT generation FROM training_embedding_scopes").fetchone() == (
+            first["compatibility"]["generation"],
+        )
+    assert trainer.report() == first
     assert trainer.run(candidate_profile=target)["status"] == "insufficient_examples"
     assert trainer.report() == first
     assert trainer.run() == {"status": "not_due", "next_at": 86_500}
@@ -359,3 +374,27 @@ def test_replacement_profile_reuses_staged_vectors_and_keeps_old_model_until_pub
     assert activate_new_messages(registry, "owner", account, binding, target)["generation"] == (
         replaced["compatibility"]["generation"]
     )
+
+
+@pytest.mark.parametrize("replacement", ["malformed", None])
+def test_scheduled_training_skips_damaged_scoped_input(tmp_path, monkeypatch, capsys, replacement):
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    now = [100]
+    trainer = AccountTraining(registry, "owner", account, clock=lambda: now[0])
+    first = trainer.run()
+    with registry._connect() as db:
+        key, payload = db.execute(
+            "SELECT hash, payload FROM index_content WHERE json_extract(payload, '$[3]')='Indexed body 0'",
+        ).fetchone()
+        if replacement is None:
+            fields = json.loads(payload)
+            fields[-1] = "Indexed body 1"
+            replacement = json.dumps(fields)
+        db.execute("UPDATE index_content SET payload=? WHERE hash=?", (replacement, key))
+    now[0] = 86_500
+    second = trainer.run()
+    assert second["status"] == "published" and second["eligible"] == first["eligible"] - 1
+    assert second["excluded"]["incompatible_input"] == 1
+    assert second["folders"][DESTINATIONS[1]]["eligible"] == first["folders"][DESTINATIONS[1]]["eligible"]

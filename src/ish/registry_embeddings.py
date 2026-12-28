@@ -140,6 +140,8 @@ def update_embeddings(registry, owner, account, binding, action, *, profile=None
                                (scope.id, profile)).rowcount
             return {"released": count}
         if action == "rebuild" and not scope.held and scope.profile:
+            if profile is not None and (profile not in PROFILES or profile != scope.profile):
+                raise TrainingConflict("Rebuild applies only to the active profile.")
             count = db.execute("DELETE FROM generated_training_vectors WHERE scope_id=? AND profile=?",
                                (scope.id, scope.profile)).rowcount
             set_profile(db, scope, scope.profile)
@@ -225,7 +227,10 @@ class EmbeddingService:
                     if archive_library(db, owner, account, binding) != expected or not expected:
                         return {}
                     examples = examples_in_library(db, owner, account, None, snapshot, expected[0], operating=True)
-                    return {row.key: row.message for row in islice((row for row in examples if row.key > after), size)}
+                    return {
+                        row.key: row.message if matches_index_content_key(row.key, row.message) else None
+                        for row in islice((row for row in examples if row.key > after), size)
+                    }
 
                 page = history_source(db, index, snapshot)
             else:

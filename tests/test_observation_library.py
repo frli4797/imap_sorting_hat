@@ -352,7 +352,8 @@ def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_
     import json
 
     from fake_imap import FakeMailboxMessage
-    from ish.index_library import matches_index_content_key
+    from ish.index_library import matches_index_content_key, move_label_guards, scoped_id
+    from ish.account_mailbox import mailbox_binding
     from ish.message import Message
     from ish.message_library import message_library
 
@@ -383,9 +384,17 @@ def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_
         assert not matches_index_content_key(key, Message(None, *fields))
         db.execute("UPDATE index_content SET payload=? WHERE scope=? AND hash=?", (json.dumps(fields), scope, key))
     restart_poll(registry, shared, mailbox, clock, owner="other")
-    placed, = (row for row in message_library(registry, "other", shared)
-               if row.observation.folder == destination and row.message.uid == 2)
-    assert placed.label is None
+    placed = [row for row in message_library(registry, "other", shared)
+              if row.observation.folder == destination and row.message.uid == 2]
+    with registry._connect(read_only=True) as db:
+        scope, settings = scoped_id(db, registry, "other", shared)
+        observation_id, = db.execute(
+            "SELECT id FROM index_observations WHERE scope=? AND folder=? AND validity=2 AND uid=2",
+            (scope, destination),
+        ).fetchone()
+        _, _, unresolved = move_label_guards(db, scope, shared, mailbox_binding(settings.values))
+    assert observation_id in unresolved
+    assert [row.label for row in placed] == ([] if side == "target" else [None])
 
 
 def test_pending_placement_withholds_library_label(scenario):

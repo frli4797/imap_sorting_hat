@@ -118,7 +118,7 @@ def matches_index_content_key(key, message):
         if key.startswith("decoded-v1:"):
             return key == decoded_content_key(encode_index_content(message))
         return key == message.hash()
-    except UnicodeEncodeError:
+    except (TypeError, UnicodeEncodeError):
         return False
 
 
@@ -351,7 +351,7 @@ def move_label_guards(db, scope, account, binding):
 def moved_messages(db, scope, name, validity, first, last):
     """Reuse exact source inputs for destinations identified by native MOVE receipts."""
     rows = db.execute(
-        """SELECT i.destination_uid, c.payload
+        """SELECT i.destination_uid, c.hash, c.payload
            FROM index_scopes s
            JOIN sorting_previews v ON v.owner_id=s.owner AND v.account_id=s.account
            JOIN sorting_operations op ON op.preview_id=v.id AND op.account_id=s.account
@@ -366,14 +366,15 @@ def moved_messages(db, scope, name, validity, first, last):
            AND (CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END)=?
            AND p.destination_uidvalidity=? AND i.destination_uid BETWEEN ? AND ?
            AND i.status IN ('acknowledged', 'applied', 'flags_unverified')
-           GROUP BY i.destination_uid HAVING COUNT(DISTINCT c.payload)=1""",
+           GROUP BY i.destination_uid HAVING COUNT(DISTINCT c.hash)=1 AND COUNT(DISTINCT c.payload)=1""",
         (scope, name, validity, first, last),
     )
-    return {uid: Message(uid, *json.loads(payload)) for uid, payload in rows}
+    return {uid: message for uid, key, payload in rows
+            if (message := decode_stored_message(key, payload, uid)) is not None}
 
 
-def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_labels=False):
-    """Read live-copy labels and retain old observations without changing import rows."""
+def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_labels=False, on_invalid=None):
+    """Read intact observation payloads and report damaged copies to the caller."""
     binding = mailbox_binding(snapshot.values)
     receipts = _move_receipts(db, owner, account, binding)
     withheld = set()
@@ -386,21 +387,26 @@ def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_la
     stored_label = "COALESCE(o.filing_eligible, f.eligible)" if labels_available else "f.eligible"
     policy_clause = "" if include_library_labels else "AND f.revision IN (?, ?)"
     params = (scope,) if include_library_labels else (scope, *discovery_keys(snapshot))
-    for (observation, folder, validity, uid, payload, absent, eligible, retired, corrected,
+    for (observation, folder, validity, uid, key, payload, absent, eligible, retired, corrected,
          ambiguous, owned) in db.execute(
-        f"""SELECT o.id, o.folder, o.validity, o.uid, c.payload, o.absent, f.eligible,
+        f"""SELECT o.id, o.folder, o.validity, o.uid, o.hash, c.payload, o.absent, f.eligible,
                   outgoing.previous IS NOT NULL, incoming.replacement IS NOT NULL,
                   EXISTS (SELECT 1 FROM index_observations peer
                           WHERE peer.scope=o.scope AND peer.hash=o.hash AND peer.id<>o.id
                           AND NOT EXISTS (SELECT 1 FROM index_corrections retired
                                           WHERE retired.scope=peer.scope AND retired.previous=peer.id)),
                   {stored_label}
-           FROM index_observations o JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
+           FROM index_observations o LEFT JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
            JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
            LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
            LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
            WHERE o.scope=? {policy_clause} ORDER BY o.id""", params,
     ):
+        message = decode_stored_message(key, payload, uid)
+        if message is None:
+            if on_invalid is not None:
+                on_invalid()
+            continue
         if retired:
             state = "retired"
         elif corrected:
@@ -414,9 +420,7 @@ def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_la
         label = folder if eligible and state in ("observed", "manual_correction") else None
         independently_eligible = owned and state not in ("retired", "ish_move") and observation not in withheld
         library_label = folder if include_library_labels and (corrected or independently_eligible) and not retired else None
-        yield IndexedExample(
-            observation, folder, validity, uid, Message(uid, *json.loads(payload)), absent, state, label, library_label,
-        )
+        yield IndexedExample(observation, folder, validity, uid, message, absent, state, label, library_label)
 
 
 def indexed_examples(registry, owner, account, *, include_library_labels=False):

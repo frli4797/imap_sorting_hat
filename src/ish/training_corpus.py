@@ -8,8 +8,8 @@ import numpy as np
 
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
-from .index_library import discovery_keys, scoped_id
-from .message_library import examples_in_library
+from .index_library import discovery_keys, examples_in_scope, matches_index_content_key, scoped_id
+from .message_library import LibraryExample, examples_in_library
 from .registry_embeddings import Selection, cached_vector, selection_in_scope
 from .training_library import archive_library
 
@@ -57,18 +57,28 @@ def collect(db, owner, account, scope, index, settings):
     """Count all rows and select at most one label and vector per exact provider input."""
     archived = archive_library(db, owner, account, scope.binding)
     library = archived[0] if archived else None
-    retained, copies = [], []
-    for item in examples_in_library(db, owner, account, index, settings, library, operating=True):
-        (retained if item.retained else copies).append(item)
-    corrected = {item.key for item in copies if item.state == "manual_correction"}
-    report = {"retained": len(retained), "indexed": len(copies), "eligible": 0}
     excluded = Counter()
+
+    def invalid_observation():
+        """Count a damaged copy without letting it influence the training labels."""
+        excluded["incompatible_input"] += 1
+
+    retained = list(examples_in_library(db, owner, account, None, settings, library, operating=True))
+    copies = [
+        LibraryExample(copy.message.hash(), copy.message, copy.label, copy.state, copy)
+        for copy in examples_in_scope(db, index, settings, owner, account, on_invalid=invalid_observation)
+    ] if index is not None else []
+    corrected = {item.key for item in copies if item.state == "manual_correction"}
+    report = {"retained": len(retained), "indexed": len(copies) + excluded["incompatible_input"], "eligible": 0}
     eligible_by_source = Counter()
     ambiguous_keys = {item.key for item in copies if item.state == "ambiguous"} - corrected
     groups = defaultdict(list)
     selection = scope.selection
     profile = PROFILES.get(selection.profile) if selection and not selection.held else None
     for example in retained + copies:
+        if example.retained and not matches_index_content_key(example.key, example.message):
+            excluded["incompatible_input"] += 1
+            continue
         reason = _label_exclusion(example, corrected, scope.destinations)
         if reason is None:
             if example.key in ambiguous_keys:

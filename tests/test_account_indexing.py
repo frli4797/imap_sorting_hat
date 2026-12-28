@@ -638,21 +638,39 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
     assert run_pass(restarted, account, mailbox, **selected)["embeddings"]["pending"] == 0
 
 
-def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damage_source", [False, True])
+def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, damage_source):
     from ish.account_configuration import AccountConfigurationService
     from ish.account_mailbox import mailbox_binding
+    from ish.embedding_compatibility import PROFILES
     from ish.index_library import indexed_examples
     from ish.move_store import MoveStore
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, training_profile_selection
 
     registry, account = register_index_account(tmp_path, monkeypatch)
     mailbox = synthetic_mailbox()
     destination = DESTINATIONS[0]
-    source_uid = mailbox.append("INBOX", FakeMailboxMessage("Sorted", "a@example.test", "", "Synthetic"))
-    run_pass(registry, account, mailbox)
+    original = FakeMailboxMessage("Sorted", "a@example.test", "", "Synthetic", {b"\\Flagged"})
+    source_uid = mailbox.append("INBOX", original)
     store = MoveStore(registry)
     config = AccountConfigurationService(registry).resolve("owner", account)
+    binding = mailbox_binding(config.values)
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    activate_new_messages(registry, "owner", account, binding, profile)
+    sends = []
+
+    def embed(selected, texts):
+        sends.extend(texts)
+        return [[0.125] * selected.dimension for _ in texts]
+
+    def index():
+        service = EmbeddingService(embed=embed, allow_provider=True, limit=20)
+        return run_pass(registry, account, mailbox, select_profile=training_profile_selection,
+                        ensure_embeddings=service.ensure_embeddings)
+
+    assert index()["status"] == "complete"
     result = store.publish("owner", account, {
-        "_mailbox_binding": mailbox_binding(config.values), "_configuration_revision": config.revision,
+        "_mailbox_binding": binding, "_configuration_revision": config.revision,
         "_destination_generations": {destination: 1}, "decisions": [
             {"source_folder": "INBOX", "uidvalidity": 1, "uid": source_uid, "destination": destination},
         ],
@@ -665,11 +683,29 @@ def test_known_automatic_move_is_not_a_manual_label(tmp_path, monkeypatch):
     with registry._connect() as db:
         db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
                    (destination_uid, operation))
+        if damage_source:
+            db.execute(
+                """UPDATE index_content SET payload=json_set(payload, '$[3]', 'wrong moved body')
+                   WHERE (scope, hash) IN (SELECT scope, hash FROM index_observations WHERE folder='INBOX' AND uid=?)""",
+                (source_uid,),
+            )
+    if damage_source:
+        unrelated = FakeMailboxMessage("Genuine arrival", "sender", "", "Unrelated")
+        mailbox.append("INBOX", unrelated)
     mailbox.commands.clear()
-    run_pass(registry, account, mailbox)
-    assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    sends.clear()
+    index()
+    if damage_source:
+        from ish.imap import parse_message
+
+        assert sends == [PROFILES[profile].text(parse_message(unrelated.raw_parts()))]
+        assert any(command[0] == "UID FETCH" for command in mailbox.commands)
+    else:
+        assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    assert mailbox.folders[destination][destination_uid].flags == {b"\\Flagged"}
     item, = (row for row in indexed_examples(registry, "owner", account)
              if row.folder == destination and row.uid == destination_uid)
+    assert "wrong moved body" not in item.message.body
     assert item.state == "ish_move" and item.label is None
 
 
