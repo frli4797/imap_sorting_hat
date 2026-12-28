@@ -3,7 +3,7 @@
 Run the [synthetic comparison](../scripts/evaluate_embedding_profile.py) from the source checkout after installing the package dependencies.
 
 ```sh
-python -m scripts.evaluate_embedding_profile
+PYTHONPATH=src python -m scripts.evaluate_embedding_profile
 ```
 
 The command creates 56 synthetic records and prints a JSON report. It reads no mailbox, account registry, backup or provider credentials. It uses local hashed text features to exercise the registry forest and confidence rules. The scores describe the fixture and this proxy. They provide no estimate of provider embedding quality.
