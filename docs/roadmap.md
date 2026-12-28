@@ -6,29 +6,27 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 5b. Review and simplify persistence
+### PR 6. Design training on eligible observations
 
-Review [draft #72](https://github.com/frli4797/imap_sorting_hat/pull/72).
-Replace generation-specific completion rows with one outstanding queue per mailbox.
-Check up to 64 stored content keys per ordinary poll to discover and repair missing vectors.
-Preserve pending urgency, provider claims, move claims and current training selection.
-Use the [stored facts decision](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
-Compare fresh and upgraded synthetic registries against [#69](https://github.com/frli4797/imap_sorting_hat/pull/69).
-Verify interruption, restart, repeated profile changes and bounded arrival work before completing review.
+**Design review only.** Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
+Review the Architect's proposal with the Enterprise Architect and maintainer before implementation.
+Require [10 distinct eligible messages per destination](architecture-decisions.md#select-destinations-for-each-training-run) at each training run.
+Keep [sorting to existing valid destinations](architecture-decisions.md#keep-sorting-when-a-destination-is-added) when a user adds a folder.
+
+- Propose a deterministic grouped split that keeps established folders available when a new folder has too little evidence.
+- Check how often ordinary polls can verify [inferred corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes) within five minutes of the last verified presence.
+  Agree on the evidence window before implementation. Five minutes is a candidate.
+- Identify obsolete production paths and tests. Compare code, tests and [database complexity](architecture-decisions.md#compare-database-complexity).
 
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
 Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-backup) as a baseline for these remaining choices.
 
-- Use [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) as training examples. Accept occasional duplicates.
-  Agree on the time limit for [inferring corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes).
-  Check how often normal indexing can verify both folders within that limit.
 - Check for [embedding upgrade holds](usage.md#review-an-embedding-upgrade-hold) before migration.
   Keep affected mailboxes paused until the operator resolves the disputed inputs.
 - Identify the authoritative records for later corrections and unresolved provider or move claims.
   Agree on the scope and spending limit before authorizing embeddings for historical mail.
-- Define when the first model can train. Handle folders with too few independent input groups for evaluation.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
 - Set an arrival-to-prediction target. Measure time to an eligible move separately.
 
@@ -57,25 +55,30 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 ### Simplify the implementation before production migration
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
-Complete [PR 5b](#pr-5b-review-and-simplify-persistence) before starting PR 6.
 
-#### Steps after PR 5b
+#### PR 6 acceptance checks
+
+1. Count each eligible import and each eligible observation once. Verify replay adds nothing and matching inputs can retain different labels.
+2. Keep identical formatted inputs together across partitions. Report actual example and group counts per folder.
+3. Test an empty folder, nine eligible messages, ten with one input group, and ten with a feasible split.
+   Verify that only the last case qualifies. Check automatic inclusion on the next successful training run.
+4. Report deferred folders and reasons. Verify that fewer than two qualifying folders prevent a new publication.
+5. Add a destination between polls. Check uninterrupted Preview and sorting to existing valid folders before and after indexing.
+   Verify that removal, changed `UIDVALIDITY`, revoked permission and stale approvals still block unsafe moves.
+6. Preserve a compatible model and its due time after a failed fit. Verify that only a successful replacement enables new predictions.
+7. Learn independent labels without requiring a move link. Exclude known or possible ISH placements.
+   Record a verified retirement once during indexing. Check explicit corrections, ambiguity, restart and unrelated identical observations.
+8. Remove superseded label selection and its dedicated tests together. Preserve the 16,000-example capacity check.
+   Keep the embedding profile, confidence thresholds and schedules unchanged. Require no additional mailbox or provider calls.
+
+#### Steps after PR 6
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 6. Train on eligible observations | Count each eligible observation once. Apply verified label retirements automatically. Remove exclusions and limits based solely on shared content or input. |
 | 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
-
-**PR 6 checks**
-
-- Replace the old label rules and their obsolete tests together.
-- Verify that learning an eligible label requires no inferred move.
-- Verify that a correction affects only the linked observations and survives a restart without duplication.
-- Keep identical inputs together across training, threshold selection and final evaluation.
-- Agree on minimum evidence per folder before publication.
 
 ### Verify unattended sorting after the redesign
 
