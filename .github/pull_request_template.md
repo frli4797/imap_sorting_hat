@@ -17,12 +17,13 @@ See docs/codex-playbook.md#developer-implementation-contract. For routine work, 
 <!-- If production assumptions matter, summarize sanitized Operator evidence or gaps.
 Include version, period, workload and effect on the decision. -->
 - Method and offline fixtures for the reviewed commits
-- Production and test changes separately, control flow, dependencies, state and timings
+- Production and test changes separately, control flow, dependencies and timings
+- Database complexity, including schema changes and query or write costs for the same workload. State if unaffected.
 
 ## Architecture
 
 - Benefit, responsibilities reused or removed, simpler alternatives and deviations
-- Coupled changes, recovery and compatibility removal conditions
+- Coupled changes, authoritative records, writers, recovery and compatibility removal conditions
 
 ## Tests
 
