@@ -6,19 +6,23 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 6. Train on eligible observations
+### PR 7. Select and implement the embedding profile
 
-**Implementation in progress.** Follow the [draft PR #73](https://github.com/frli4797/imap_sorting_hat/pull/73).
-Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
-Require [10 distinct eligible messages per destination](architecture-decisions.md#select-destinations-for-each-training-run) at each training run.
-[Wait for folder discovery](architecture-decisions.md#rediscover-folders-after-destination-or-ignore-edits) after any destination or ignore selection changes.
-Remove stored hierarchy delimiters, special cases for additions and tests for uninterrupted sorting during edits.
+Use the [grouped evaluation from PR 6](https://github.com/frli4797/imap_sorting_hat/pull/73) to compare [input formats and vector sizes](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately).
+Keep one active profile per account. Start with the [existing offline evidence](architecture-decisions.md#evidence-from-the-pre-58-backup) and synthetic messages.
 
-- [Reconsider deferred destinations](architecture-decisions.md#reconsider-deferred-destinations) and flag repeated deferrals.
-- Protect established destinations when trying another grouped split.
-- Verify [inferred corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes) within the selected 300-second window.
-  The offline assessment covered ordinary cadence, reversed folder order, backlog, sparse ranges and gaps.
-- Identify obsolete production paths and tests. Compare code, tests and [database complexity](architecture-decisions.md#compare-database-complexity).
+**Caution.** Provider experiments send mail externally and can incur charges. Obtain authorization before sending any text.
+
+1. Compare the current input with the subject and decoded body. Test plain text, HTML fallback and imported messages.
+   Include the subject once. Compare the current 8,192-character limit with up to 8,192 tokens. Test sender and recipient fields separately.
+2. Compare 512 dimensions with the current 1,536 dimensions on unchanged input.
+   Shortening existing vectors cannot test omitted text, new headers or a different input limit.
+3. Use the same evaluation messages for every candidate. If any candidate produces identical inputs, keep those messages in one partition.
+   Report errors, precision and automatic coverage by folder and message length. Measure latency, storage and rebuild cost.
+   Identify estimates and comparisons that still need provider results.
+4. Record the profile choice and compatibility rules. Verify that training, Preview and automatic sorting use the same profile.
+   Switch the profile and model together. Keep the existing publication if preparation fails.
+   Preserve provider permissions, outstanding claims and move checks. Test recovery without live calls.
 
 ### Simplify embeddings and training before production migration
 
@@ -31,18 +35,6 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
   Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
 - Set an arrival-to-prediction target. Measure time to an eligible move separately.
-
-### Evaluate message length and embedding size
-
-Choose one [input format and vector size](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) for the account.
-Existing vectors support offline dimension comparisons. They cannot represent previously omitted text or new headers.
-
-**Caution.** Provider experiments send mail externally and can incur charges. Obtain authorization before sending any text.
-
-1. Test plain-text and HTML alternatives with synthetic messages. Check that the subject appears once, including for imported text.
-2. Compare subject and text with the current input on the same held-out messages. Test longer text and address fields separately.
-3. Check results by folder and message length. Measure latency, storage and rebuild cost.
-4. Record the selected profile and compatibility rules before rebuilding production data.
 
 ### Select automatic sorting thresholds
 
@@ -58,31 +50,10 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
 
-#### PR 6 acceptance checks
-
-1. Count each eligible import and each eligible observation once. Verify replay adds nothing and matching inputs can retain different labels.
-2. Keep identical formatted inputs together across partitions. Report actual example and group counts per folder.
-3. Test an empty folder, nine eligible messages, ten with one input group, and ten with a feasible split.
-   Verify that only the last case qualifies. Check automatic inclusion on the next successful training run.
-4. Report deferred folders and reasons. Verify that fewer than two qualifying folders prevent a new publication.
-   Repeat training after a restart. Verify that another split can include a previously deferred folder.
-   Check that unresolved conflicts stay visible without displacing established destinations or splitting identical inputs.
-5. Change a destination or ignore selection between polls. Include a simple addition and a recursive change.
-   Verify that Preview and automatic sorting wait for discovery, even after a restart or failed `LIST`.
-   Confirm that unrelated settings edits do not trigger this pause. Reject stale approvals after a settings change.
-6. After discovery, resume with the same compatible model and due time, even with an empty new folder.
-   Check that a failed fit preserves the model. Require a new publication before predicting the new folder.
-   Verify that removing a model destination, changing its `UIDVALIDITY` or revoking permission still blocks unsafe moves.
-7. Learn independent labels without requiring a move link. Exclude known or possible ISH placements.
-   Record a verified retirement once during indexing. Check explicit corrections, ambiguity, restart and unrelated identical observations.
-8. Remove superseded label selection and its dedicated tests together. Preserve the 16,000-example capacity check.
-   Keep the embedding profile, confidence thresholds and schedules unchanged. Require no additional mailbox or provider calls.
-
-#### Steps after PR 6
+#### Steps after PR 7
 
 | Proposed step | Scope and acceptance criteria |
 | --- | --- |
-| 7. Select and implement the embedding profile | Use the [input and dimension evaluation](#evaluate-message-length-and-embedding-size). Verify compatibility before switching the profile and model together. |
 | 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
@@ -133,6 +104,30 @@ Use these checks for each future registry schema change.
 4. Test rollback and safe restart. Verify that an unresolved account stays paused and cannot expose another account's data.
 
 ### After production migration
+
+#### Revisit database complexity
+
+After production migration, review the findings with the maintainer using the [database review criteria](architecture-decisions.md#compare-database-complexity).
+Continue to review database changes in each PR.
+Check fresh and upgraded registries for unused fields, repeated facts and tables that share one lifecycle.
+
+- Check who reads correction times, import times, label provenance and assignment times.
+  Include operator tools that use `embedding_claims.claimed_at` to investigate uncertain requests.
+- Check whether `index_coverage` and `automatic_previews` need separate tables. Compare the update and recovery rules before combining records.
+- Verify that any simplification preserves message history, correction evidence, mailbox isolation and recovery after interruption.
+- Compare direct queries with stored results, including legacy mailbox alias checks. Preserve dispatch claims and verified aliases.
+
+#### Simplify cache use after the database review
+
+Apply the [cache criteria](architecture-decisions.md#give-each-stored-fact-one-source-of-truth) in a separate refactor.
+
+- Check [standalone mailbox identity](architecture.md#storage-and-model-compatibility) when the server reuses a UID after a generation change.
+- Remove the second full-folder vector read once selected UID lookups cover complete, partial and missing results.
+  Verify that a damaged vector outside the selection cannot interrupt training.
+- Compare direct verified lookups with the per-request prediction dictionary. Keep it only if representative workloads show a material benefit.
+- Verify unchanged labels, predictions, move decisions and external request counts. Preserve restart progress and uncertain claims.
+
+#### Extend the web UI
 
 Extend the [web UI for setup, review and correction](architecture-decisions.md#use-the-web-ui-for-setup-review-and-correction).
 Build on the [existing account controls and Preview](accounts.md).
