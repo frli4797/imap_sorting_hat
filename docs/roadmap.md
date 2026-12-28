@@ -6,34 +6,20 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 9. Rehearse migration and rollback offline
+### Prepare for the production maintenance window
 
-Review [draft test PR #76](https://github.com/frli4797/imap_sorting_hat/pull/76), the [offline rehearsal](migration.md#rehearse-the-standalone-migration) and [acceptance checks](#rehearse-the-one-time-v011-migration) before cutover.
-Use a consistent copy of production v0.1.1 and its effective settings. Leave the production sorter running.
-Use v0.1.1 behaviour and history to assess cutover and rollback. The earlier evaluation sample does not define the expected import counts.
-Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and verify the effective [registry confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
-Document the change from the standalone probability threshold of 0.25 without a runner-up gap.
+**Cutover is postponed.** Keep production standalone v0.1.1 running as the sole sorter.
+Wait for the maintainer to approve the maintenance window and authorize the switch.
+Keep local [#58 outside the migration](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades). Leave it stopped and archived.
 
-- Identify the source copies, destination, expected counts, failure cases and rollback checks.
-- Keep local #58 stopped. Leave its unique messages in the [protected archive](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
-- Report any unresolved provider requests, move outcomes or explicit corrections that need a decision.
-- Simulate stopping the outgoing sorter before enabling its replacement, including during rollback.
-- Explain how to detect incorrect moves and reconcile mailbox changes and outstanding requests after a restore.
-- Define when to stop and what evidence the maintainer needs before cutover.
+Prepare the operator checklist using the [offline rehearsal](migration.md#rehearse-the-standalone-migration) from [test PR #76](https://github.com/frli4797/imap_sorting_hat/pull/76).
+The rehearsal used simulated services. Never promote its registry or use its counts as final totals.
 
-Review the rehearsal findings with the maintainer and Enterprise Architect. Never promote the rehearsal registry.
-Production cutover and paid generation require separate approval.
+- Identify the release image, matching converter, fresh registry location and separate key backup.
+- List checks for settings, mailbox identity, access controls, recovery and the unread backlog.
+- Plan for two to four hours without automatic filing. Agree on a progress check after one hour and a rollback deadline.
 
-### Simplify embeddings and training before production migration
-
-Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
-Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-backup) as a baseline for these remaining choices.
-
-- Check for [embedding upgrade holds](usage.md#review-an-embedding-upgrade-hold) before migration.
-  Keep affected mailboxes paused until the operator resolves the disputed inputs.
-- Identify the authoritative records for later corrections and unresolved provider or move claims.
-  Agree on the scope and spending limit before authorizing embeddings for historical mail.
-- Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
+Preparation does not authorize production changes, live mailbox access, provider requests or moves.
 
 ## Next
 
@@ -48,14 +34,29 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration). Review the results before cutover. |
-| Production cutover | Obtain separate approval. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
+| [Production cutover](#production-cutover) | Wait for the approved window. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 | 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |
 
+### Production cutover
+
+**Caution.** A restore cannot reverse moves or charges. [Reconcile later actions](migration.md#reconcile-actions-before-resuming) before restarting either sorter.
+
+1. During the approved window, stop v0.1.1 and prevent automatic restart. Verify that no sorter can move mail.
+   Take a final consistent backup. Import only v0.1.1 settings and history into a fresh registry.
+   Verify the import and replay against the frozen source.
+2. Verify [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [registry thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
+   Standalone requires a score above 0.25. The registry requires a score above 0.55 and a gap of at least 0.15.
+3. Obtain permission for live mailbox reads. Request separate approval for bounded provider use.
+   Count distinct inputs and estimate charges before sending. Keep historical and ongoing indexing permissions separate.
+4. Verify mailbox coverage, outstanding requests, [eligible labels](architecture-decisions.md#count-distinct-labelled-messages-during-training) and the published model.
+   Check restart and compare Preview with automatic dry-run decisions. Review older unread messages before enabling moves.
+5. Obtain approval for one supervised move with automatic sorting disabled. Verify the destination, flags and receipt.
+   Require a separate decision before [enabling unattended sorting](migration.md#switch-to-registry-automatic-sorting).
+
 ### Verify unattended sorting after the redesign
 
-Keep the [shared prediction service](architecture-decisions.md#share-account-data-between-preview-and-automatic-sorting) from #58 and [bounded indexing](architecture.md#registry-indexing) from #59.
+Keep the [shared prediction service](architecture-decisions.md#share-account-data-between-preview-and-automatic-sorting) and [bounded indexing](architecture.md#registry-indexing).
 
 1. [Rebuild embeddings and models](architecture-decisions.md#rebuild-embeddings-and-models-from-message-history) from retained messages and labels under one active profile per account.
 2. Count each eligible observation once before sampling. Verify label corrections and prevent overlap between training and evaluation.
@@ -76,23 +77,10 @@ Follow the [IMAP decision](architecture-decisions.md#adapt-imap-reads-and-keep-m
   changes and lost move acknowledgements with simulated servers.
   Verify that recovery preserves flags and never repeats an uncertain move.
 
-### Rehearse the one-time v0.1.1 migration
-
-**Caution.** Keep the original private backup intact. Use an offline copy, simulated services and no live mailbox or provider access.
-
-1. Run the [one-time history import](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) twice on the same destination. Verify that replay preserves newer corrections without duplicating records.
-2. Reconcile content, filing history, labels and corrections by account. Include unlabelled mail, unresolved associations and messages absent from IMAP.
-   Verify account isolation with overlapping UIDs.
-3. Repeat with missing, valid and conflicting legacy vectors. Verify identical history and an empty embedding cache in each fresh registry.
-4. Rebuild from retained content with a simulated provider using profile A. Report unavailable inputs. Verify that labels and corrections survive.
-5. Restart without the legacy cache or script. With unchanged mail and a complete cache, expect zero body downloads and zero embedding requests.
-6. Compare the standalone and registry sorters on the same held-out messages. Count incorrect confident predictions by folder.
-7. Rehearse cutover and rollback. Verify restored history, mailbox isolation, permissions and outstanding claims before resuming work.
-   Restoring a database cannot undo mailbox moves or provider requests. Reconcile later actions before resuming. Never repeat uncertain operations automatically.
-
 ### Protect multiple owners and accounts during future upgrades
 
 Use these checks for each future registry schema change.
+Check for [embedding upgrade holds](usage.md#review-an-embedding-upgrade-hold). Keep affected mailboxes paused until the operator resolves the disputed inputs.
 
 1. Test multiple owners and multiple accounts per owner. Include identical messages and overlapping UIDs across mailboxes.
 2. Interrupt and resume the upgrade. Repeat it and verify that no records or move attempts are duplicated.
@@ -103,6 +91,7 @@ Use these checks for each future registry schema change.
 
 #### Observe sorting after cutover
 
+Check the first pass, the first hour and the first daily training cycle.
 Review automatic coverage, confidence, skips, user corrections and arrival-to-prediction time. Check results by folder.
 Verify filing decisions before estimating precision. Report the sample size and any limits on the evidence.
 Use the [precision and coverage goals](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) to guide improvements.

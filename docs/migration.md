@@ -402,6 +402,8 @@ moves. The registry cannot detect the standalone daemon or other mail clients.
 6. If the standalone daemon still runs for this mailbox, stop it. Verify that it has stopped.
 7. Check that the IMAP server supports native MOVE and UIDPLUS.
 8. Stop the dry-run registry sorter.
+   For the [first production cutover](roadmap.md#production-cutover), obtain approval for one supervised manual move.
+   Verify the result and disable manual moves again. Obtain separate approval for unattended sorting.
 9. Start the registry sorter with `--allow-live-moves`.
 10. Turn off dry-run and allow automatic moves for the selected account.
 11. Check the first move operation, destination and message flags.
@@ -734,9 +736,12 @@ Follow the [switch procedure](#switch-to-registry-automatic-sorting) with the ou
 **Caution.** A database restore cannot reverse a MOVE, cancel charges or recover later claims.
 A fresh account cannot enforce another registry's claims.
 
+For this cutover, apply these checks to production v0.1.1 and the new registry.
+The [one-time decision on local #58](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) closes its historical review. Leave that archive and key untouched.
+
 - Keep both movers and all senders disabled during actual recovery. Include manual approval endpoints and scheduled jobs.
 - Preserve the latest registry, matching key and later evidence before restoring to another location.
-  Check explicit corrections and later label edits separately. Leave #58-only mail archived.
+  Check explicit corrections and later label edits separately.
 - Compare unresolved provider requests by verified mailbox, profile and exact formatted input.
   Include indexed arrivals and historical fills. Block sends when the old claim cannot be enforced or resolved.
   Do not release or repeat uncertain requests.
