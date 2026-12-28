@@ -13,8 +13,13 @@ The [roadmap](roadmap.md) owns priorities and remaining work.
 | --- | --- |
 | Human maintainer | Decide whether to change architectural principles or priorities and whether to grant exceptions. |
 | Enterprise Architect | Review proposals and implementation against these decisions. Discuss gaps and trade-offs with the maintainer. Record agreed principles and send recommendations to the Architect. Leave code and tests unchanged. |
-| Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Review delivery against the decisions. |
-| Developer | Implement the agreed scope. Update tests and guides. Raise conflicts before changing behavior. |
+| Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Check failure scenarios, preserved behavior and regression coverage. |
+| Developer | Own the proposal, implementation, tests, guides and fixes. Simplify the change before review. Raise conflicts before changing behavior. |
+
+Use the [developer implementation contract](codex-playbook.md#developer-implementation-contract) for proposals and PR reviews.
+Separate correctness and complexity reviews help catch different failures before they become expensive to fix.
+The Architect checks behavior and recovery. The Enterprise Architect challenges unnecessary responsibilities, state and test complexity.
+Each reviewer assesses the same revision independently. Run both reviews in parallel when practical.
 
 Reviewers should identify the affected decision, show evidence of the gap and recommend the smallest change that resolves it.
 Routine implementation choices within the agreed design remain with the Architect and developers.
