@@ -9,7 +9,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from registry_fixtures import (
-    ApprovalMailbox, PreviewMailbox, approve, historical_preview, import_account, index_sources, message,
+    ApprovalMailbox, PreviewMailbox, approve, historical_attempt, historical_preview, import_account, index_sources, message,
     prepare_model, preview, proposals, request_preview, settings,
 )
 
@@ -59,7 +59,7 @@ def test_scheduled_dry_run_uses_only_indexed_inputs(automatic_fixture, monkeypat
     for method in ("fetch", "move", "copy", "add_flags", "remove_flags", "uid_expunge"):
         monkeypatch.setattr(mailbox, method, unexpected)
     monkeypatch.setattr("sklearn.ensemble.RandomForestClassifier.fit", unexpected)
-    monkeypatch.setattr("ish.embedding_recovery.openai_provider", unexpected)
+    monkeypatch.setattr("ish.registry_embeddings.openai_provider", unexpected)
     monkeypatch.setattr("ish.move_apply.apply_operation", unexpected)
     monkeypatch.setattr("ish.move_store.MoveStore.publish", unexpected)
     result = tick(fixture, 1000)[account]
@@ -366,10 +366,9 @@ def test_v5_upgrade_keeps_history_and_leaves_automation_off(automatic_fixture, m
     fixture = automatic_fixture
     settings(fixture, 0, dry_run=False)
     account = fixture.accounts[0].id
-    with fixture.app.test_client() as client:
-        proposal = historical_preview(fixture)
-        applied = approve(client, fixture, proposal, [proposals(proposal)[1]])
-        assert applied.json["items"][0]["status"] == "applied"
+    proposal = historical_preview(fixture)
+    applied = historical_attempt(fixture, proposal, 1, destination_uid=3)
+    assert applied["items"][0]["status"] == "applied"
 
     with fixture.registry._connect() as db:
         db.execute("DROP TABLE automatic_previews")
@@ -385,7 +384,7 @@ def test_v5_upgrade_keeps_history_and_leaves_automation_off(automatic_fixture, m
         headers = {"Authorization": f"Bearer {fixture.tokens[0]}"}
         current = client.get(f"/v1/accounts/{account}/imap", headers=headers).json
         assert current["automatic_sorting"] is current["automatic_live_moves"] is False
-        assert client.get(f"/v1/accounts/{account}/operations/approval-key", headers=headers).json == applied.json
+        assert client.get(f"/v1/accounts/{account}/operations/approval-key", headers=headers).json == applied
     with fixture.registry._connect() as db:
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == before
     read_yaml.assert_not_called()
@@ -812,11 +811,11 @@ def test_running_daemon_observes_publications_and_failed_fit(automatic_fixture, 
     assert not fixture.mailboxes[0].native_moves
 
 
-@pytest.mark.parametrize("change,status", [("revoke", "model_incompatible"), ("publish", "model_changed")])
+@pytest.mark.parametrize("change,status", [("rebuild", "model_incompatible"), ("publish", "model_changed")])
 def test_model_change_during_inference_prevents_claim(automatic_fixture, monkeypatch, change, status):
     from ish.account_training import AccountTraining
     from ish.automatic_model import AutomaticModel
-    from ish.embedding_recovery import update_mailbox_embeddings
+    from ish.registry_embeddings import update_embeddings
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -825,9 +824,8 @@ def test_model_change_during_inference_prevents_claim(automatic_fixture, monkeyp
 
     def change_model(model, vectors):
         scores = predict(model, vectors)
-        if change == "revoke":
-            update_mailbox_embeddings(fixture.registry, "alice", account, model.scope.binding,
-                                      model.scope.selection.profile, "revoke")
+        if change == "rebuild":
+            update_embeddings(fixture.registry, "alice", account, model.scope.binding, "rebuild")
         else:
             assert AccountTraining(fixture.registry, "alice", account).run(force=True)["status"] == "published"
         return scores
@@ -899,7 +897,7 @@ def test_full_structured_input_waits_for_verified_vector(automatic_fixture):
     """A preview-length vector cannot substitute for the complete profile input."""
     from ish.account_training import AccountTraining
     from ish.embedding_compatibility import PROFILES
-    from ish.embedding_recovery import EmbeddingService
+    from ish.registry_embeddings import EmbeddingService
     from ish.imap import parse_message
 
     fixture = automatic_fixture

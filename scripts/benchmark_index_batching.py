@@ -18,7 +18,7 @@ from ish import account_indexing
 from ish.account_mailbox import mailbox_binding
 from ish.account_configuration import AccountConfigurationService
 from ish.account_registry import AccountRegistry
-from ish.embedding_recovery import EmbeddingService, activate_new_messages, training_profile_selection
+from ish.registry_embeddings import EmbeddingService, activate_new_messages, training_profile_selection
 
 
 def measure(size, directory, patch):

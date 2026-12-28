@@ -9,7 +9,7 @@
 | Simulate an imported registry account | [Registry import](migration.md#import-settings-into-the-account-registry) · [Account worker](usage.md#run-an-account-worker) |
 | Upgrade an existing standalone container | [Three-step upgrade](sorter-upgrade/README.md) |
 | Train a registry account offline | [Run the offline training container](#train-a-registry-account-in-docker) |
-| Preserve a standalone training cache | [Direct offline import](migration.md#preserve-training-history-from-v011) · [Assess and activate embeddings](migration.md#assess-and-activate-recovered-embeddings) |
+| Preserve standalone training history | [Offline history migration](migration.md#convert-v011-message-history-offline) · [Fill registry embeddings](usage.md#fill-registry-embeddings) |
 | Add the API and web UI, or reuse existing volumes | [Docker migration guide](migration.md) and [Compose example](compose.accounts.example.yaml) |
 
 ## Select and promote one image
@@ -143,6 +143,7 @@ Use `poll` to run on a schedule. Keep the registry mount on restart.
 Set dry-run and threshold overrides in the automatic sorter to control its passes.
 These overrides do not change the trainer's schedule.
 See [Train a registry account offline](usage.md#train-a-registry-account-offline) for commands and results.
+Prepare replacement-profile embeddings before you add `--candidate-profile PROFILE` to `once`.
 
 ## Upgrade registry automatic sorting
 

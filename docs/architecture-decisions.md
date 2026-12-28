@@ -238,9 +238,9 @@ Leave unrelated observations, message content, embeddings and mailbox state unch
 The message library preserves content, filing history and corrections even if every vector and model is lost.
 Determine label eligibility independently of vector availability. Report missing inputs separately from unresolved labels.
 
-**Current behavior.** The [vector checks](architecture.md#vector-reuse-and-conflicts) compare approved archive vectors with generated vectors.
-A conflict blocks both prediction and generation for that input. Disabling archive activation also excludes imported examples from training.
-The [v0.1.1 migration decision](#separate-the-one-time-v011-import-from-future-upgrades) removes both dependencies from the target design.
+**Previous behavior.** ISH compared approved archive vectors with generated vectors.
+A conflict blocked prediction and generation for that input. Archive activation also controlled access to imported training examples.
+The [registry embedding flow](architecture.md#verify-registry-embeddings) removes both dependencies.
 
 #### Target embedding flow
 
@@ -471,8 +471,8 @@ If a legacy record has conflicting folder associations, leave its label unresolv
 Keep migration reconciliation in the converter. Never infer a live correction from an import.
 Historical evidence cannot authorize a live move.
 
-**Current implementation.** The [archive commands](migration.md#assess-and-activate-recovered-embeddings) still support historical vector verification and activation.
-Do not use these commands for the [planned production migration](roadmap.md#rehearse-the-one-time-v011-migration).
+For the [planned production migration](roadmap.md#rehearse-the-one-time-v011-migration), fill the verified registry cache from retained content.
+Use [bounded historical authorization](usage.md#fill-registry-embeddings) for each fill.
 
 ### Change historical labels without moving mail
 

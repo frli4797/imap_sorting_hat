@@ -8,17 +8,15 @@ from .account_mailbox import account_connection, discover_folders, time_remainin
 from .automatic_model import verify_publication
 from .automatic_state import source_uids
 from .embedding_compatibility import PROFILES
-from .embedding_recovery import ConflictingVectors, _candidate
 from .folders import mailbox_name_key
 from .index_library import cached_messages
 from .move_apply import StaleMove, verify_training_folders
 from .preview_runner import PreviewError
+from .registry_embeddings import cached_vector
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
-from .training_library import TrainingConflict
 
 MAX_SOURCE_FOLDERS = 12
 MAX_SOURCE_MESSAGES = 40
-VECTOR_ISSUES = ("vector_unavailable", "vector_conflict", "vector_incompatible")
 
 
 def _read_sources(registry, config, deadline, state, scope):
@@ -69,20 +67,14 @@ def _vectors(registry, owner, account, model, sources, deadline):
         db.execute("BEGIN")
         scope = verify_publication(db, registry, owner, account, model.scope.revision, model.publication)
         profile = PROFILES[scope.selection.profile]
-        archive = scope.archive[0] if scope.archive else None
         cache = {}
         for folder, validity, uid, message in sources:
             time_remaining(deadline)
             if message is None:
                 continue
             if message not in cache:
-                try:
-                    raw = _candidate(db, scope.selection.id, archive, profile, message.hash(), message)
-                    cache[message] = np.frombuffer(raw, dtype="<f8") if raw is not None else "vector_unavailable"
-                except ConflictingVectors:
-                    cache[message] = "vector_conflict"
-                except TrainingConflict:
-                    cache[message] = "vector_incompatible"
+                raw = cached_vector(db, scope.selection, profile, message)
+                cache[message] = np.frombuffer(raw, dtype="<f8") if raw is not None else "vector_unavailable"
             value = cache[message]
             if isinstance(value, str):
                 issues[folder, validity, uid] = value
@@ -122,14 +114,13 @@ def predict_sorting(registry, owner, account, config, deadline, state, model, th
     sources, allowed, limited = _read_sources(registry, config, deadline, state, model.scope)
     decisions = score_sources(registry, owner, account, model, sources, allowed, thresholds, deadline)
     for item in decisions:
-        needs_retry = item["reason"] == "index_pending" or item["reason"] in VECTOR_ISSUES
+        needs_retry = item["reason"] in ("index_pending", "vector_unavailable")
         state.record_vector_status(item["source_folder"], item["uidvalidity"], item["uid"], needs_retry)
     reasons = Counter(item["reason"] for item in decisions)
     proposed = sum(item["destination"] is not None for item in decisions)
     counts = dict(examined=len(decisions), proposed=proposed, skipped=len(decisions) - proposed,
-                  vectors_unavailable=sum(reasons[reason] for reason in VECTOR_ISSUES),
+                  vectors_unavailable=reasons["vector_unavailable"],
                   messages_unavailable=reasons["index_pending"])
-    counts.update({reason: reasons[reason] for reason in ("vector_conflict", "vector_incompatible") if reasons[reason]})
     return {
         "counts": counts,
         "limit_reached": limited,

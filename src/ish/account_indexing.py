@@ -8,17 +8,16 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, Protoco
 
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
-from .account_registry import ensure_archive_input_index
 from .embedding_compatibility import PROFILES
-from .embedding_recovery import ConflictingVectors, EmbeddingService, openai_provider, training_profile_selection
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import (
-    destination_policy, initialize_library, moved_messages, prioritize_embedding, scoped_id, store_observation,
+    decode_stored_message, destination_policy, initialize_library, moved_messages, prioritize_embedding,
+    scoped_id, store_observation,
 )
-from .message import Message
 from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, start_scan
 from .preview_runner import PreviewError
+from .registry_embeddings import EmbeddingService, openai_provider, training_profile_selection
 
 PASS_SECONDS = 60
 FOLDERS_PER_PASS = 12
@@ -375,20 +374,15 @@ def _embedding_candidates(rows):
     """Keep damaged stored payloads out of the embedding batch."""
     candidates, issues = [], set()
     for key, payload, priority in rows:
-        try:
-            fields = json.loads(payload)
-        except (TypeError, ValueError, RecursionError):
-            fields = None
-        if not isinstance(fields, list) or len(fields) != 4 or any(
-            value is not None and not isinstance(value, str) for value in fields
-        ):
+        message = decode_stored_message(key, payload)
+        if message is None:
             issues.add("embedding_cache_invalid")
-            continue
-        candidates.append((key, Message(None, *fields), priority))
+        else:
+            candidates.append((key, message, priority))
     return candidates, issues
 
 
-def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation):
+def _recheck_completed_embeddings(db, registry, owner, account, scope, binding, profile, generation):
     """Recheck the least recently verified completions and reopen any stale entries."""
     if profile not in PROFILES:
         return set()
@@ -402,12 +396,10 @@ def _recheck_completed_embeddings(db, owner, account, scope, binding, profile, g
     if not completed:
         return set()
     candidates, issues = _embedding_candidates((key, payload, 2) for key, payload in completed)
-    selection, _, verified, _, inspection_issues = EmbeddingService.inspect_indexed(
-        db, owner, account, binding, PROFILES[profile], generation, candidates,
+    verified, inspection_issues = EmbeddingService().inspect_indexed(
+        db, registry, owner, account, binding, PROFILES[profile], generation, candidates,
     )
     issues.update(inspection_issues)
-    if selection is None:
-        return issues
     newest, = db.execute(
         """SELECT MAX(attempted) FROM index_embeddings
            WHERE scope=? AND profile=? AND generation=? AND completed=1""", queue,
@@ -438,8 +430,9 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         scoped_id(db, registry, owner, account, revision=revision)
-        ensure_archive_input_index(db)
-        issues = _recheck_completed_embeddings(db, owner, account, scope, binding, profile, generation)
+        if select_profile(*profile_args) != selection:
+            return _embedding_counts(registry, scope, None, {}), set()
+        issues = _recheck_completed_embeddings(db, registry, owner, account, scope, binding, profile, generation)
         queue = f"""SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
                           COALESCE(e.attempted, 0) AS attempted
                    FROM index_content c LEFT JOIN index_embeddings e
@@ -478,8 +471,6 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
                 candidates=candidates,
             )
             issues.update(request_issues)
-        except ConflictingVectors:
-            issues.add("vector_conflict")
         except ConfigurationError:
             issues.add("embedding_credential_rejected")
         except sqlite3.Error:
@@ -519,7 +510,7 @@ def _embedding_counts(registry, scope, selection, counts):
     return counts | {"pending": count}
 
 
-def recovery_adapter(*, key_file=None, limit=0):
+def embedding_adapter(*, key_file=None, limit=0):
     """Select the active profile and process a batch with optional provider access."""
     if key_file:
         service = EmbeddingService(prepare=openai_provider(key_file), allow_provider=True, limit=limit)

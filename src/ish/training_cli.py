@@ -33,7 +33,8 @@ def main(argv):
     parser.add_argument("--owner", required=True)
     parser.add_argument("--account", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("once", help="Train immediately")
+    once = commands.add_parser("once", help="Train immediately")
+    once.add_argument("--candidate-profile", help="Publish a prepared replacement profile with its model")
     commands.add_parser("report", help="Show the latest compatible model evaluation")
     poll = commands.add_parser("poll", help="Train when due and check again each minute")
     poll.add_argument("--interval-seconds", type=_positive_seconds, default=DEFAULT_INTERVAL,
@@ -42,8 +43,9 @@ def main(argv):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     service = AccountTraining(AccountRegistry(args.registry), args.owner, args.account)
     try:
+        service.registry.check_schema()
         if args.command == "once":
-            result = service.run(force=True)
+            result = service.run(force=True, candidate_profile=args.candidate_profile)
             print(json.dumps(result))
             return 0 if result["status"] == "published" else 1
         if args.command == "report":

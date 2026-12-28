@@ -363,7 +363,7 @@ def prepare_model(fixture, index, *, include_ambiguous=True, source_only=False):
     from ish.account_mailbox import discover_folders, mailbox_binding
     from ish.account_training import AccountTraining
     from ish.embedding_compatibility import PROFILES, embedding_input
-    from ish.embedding_recovery import activate_new_messages
+    from ish.registry_embeddings import activate_new_messages
     from ish.folders import mailbox_name_key
     from ish.imap import parse_message
     from ish.index_library import initialize_library, scoped_id
@@ -485,3 +485,25 @@ def historical_preview(fixture, index=0, *, binding_for=None):
             for uid, folder in ((1, "A"), (2, "B"))
         ],
     })
+
+
+def historical_attempt(fixture, result, uid, *, destination_uid=None):
+    """Seed an already dispatched legacy operation without re-dispatching it."""
+    from ish.move_store import MoveStore
+
+    account = fixture.accounts[0].id
+    store = MoveStore(fixture.registry)
+    selected = proposals(result)[uid]
+    operation_id, created = store.start("alice", account, result["preview_id"], [selected], "approval-key")
+    assert created
+    item, = store.load_for_execution(operation_id)[-1]
+    assert store.claim(operation_id, item)
+    if destination_uid is not None:
+        mailbox = fixture.mailboxes[0]
+        mailbox.select_folder(item["source_folder"], readonly=False)
+        mailbox.move([item["uid"]], item["destination"])
+        assert destination_uid in mailbox.folders[item["destination"]]
+        assert store.record(operation_id, item, "acknowledged", destination_uid=destination_uid)
+        assert store.record(operation_id, item, "applied", destination_uid=destination_uid)
+    store.finish(operation_id)
+    return store.get_operation("alice", account, "approval-key")

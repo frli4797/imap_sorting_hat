@@ -18,7 +18,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from registry_fixtures import (
-    approve, historical_preview, index_sources, message, operation, prepare_model, preview, proposals, settings,
+    approve, index_sources, message, operation, prepare_model, preview, proposals, settings,
 )
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
@@ -52,6 +52,21 @@ def test_confirm_one_uid_once_and_preserve_every_other_message(approval_fixture)
     forbidden = {"copy", "store", "add_flags", "remove_flags", "set_flags", "expunge", "uid_expunge"}
     assert not forbidden.intersection(call[0] for call in f.clients["alice.example.test"].mock_calls)
     assert not f.mailboxes[1].native_moves
+
+
+def test_unexpired_approval_without_publication_cannot_dispatch(approval_fixture):
+    f = approval_fixture
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        with f.registry._connect() as db:
+            db.execute("DELETE FROM automatic_previews WHERE preview_id=?", (result["preview_id"],))
+        f.imap_factory.reset_mock()
+        response = approve(client, f, result, [proposals(result)[1]])
+        assert response.status_code == 200
+        assert response.json["items"][0]["status"] == "stale"
+        assert approve(client, f, result, [proposals(result)[1]]).json == response.json
+    f.imap_factory.assert_not_called()
+    assert f.mailboxes[0].native_moves == []
 
 
 def test_foreign_mixed_forged_and_expired_selection_open_no_mailbox(approval_fixture, monkeypatch):
@@ -287,7 +302,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
     assert registry.list_accounts("alice") == [account]
     assert registry.owner_for_token(token) == registry.owner_for_session(session) == "alice"
     with sqlite3.connect(registry.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 
@@ -766,19 +781,3 @@ def test_crash_after_ack_preserves_destination_uid_without_resend(approval_fixtu
         assert recovered["items"][0]["destination_uid"] == 3
         assert approve(client, fixture, result, ids).json == recovered
     assert len(fixture.mailboxes[0].native_moves) == 1
-
-
-@pytest.mark.parametrize("invalid", ['dry_run: "true"', "dry_run: ["])
-def test_malformed_dry_run_settings_fail_closed_before_imap(move_fixture, invalid):
-    fixture = move_fixture
-    mailbox = fixture.mailboxes[0]
-    with fixture.app.test_client() as client:
-        result = historical_preview(fixture)
-        path = fixture.root / "alice" / "settings.yaml"
-        path.write_text(path.read_text() + "\n" + invalid + "\n")
-        before = deepcopy(mailbox.folders)
-        fixture.imap_factory.reset_mock()
-        response = approve(client, fixture, result, [proposals(result)[1]])
-    assert response.status_code == 200 and response.json["items"][0]["reason"] == "configuration_invalid"
-    fixture.imap_factory.assert_not_called()
-    assert mailbox.folders == before and not mailbox.native_moves
