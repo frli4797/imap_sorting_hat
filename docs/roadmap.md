@@ -6,21 +6,23 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 9. Plan the migration and rollback rehearsal
+### PR 9. Rehearse migration and rollback offline
 
-Review the proposed [offline rehearsal](#rehearse-the-one-time-v011-migration) with the maintainer and Enterprise Architect.
-Base the migration on a consistent copy of the production v0.1.1 installation and its effective settings.
+Run the [offline rehearsal](#rehearse-the-one-time-v011-migration) in a fresh, disposable registry with simulated services.
+Use a consistent copy of production v0.1.1 and its effective settings. Leave the production sorter running.
 Use v0.1.1 behaviour and history to assess cutover and rollback. The earlier evaluation sample does not define the expected import counts.
-Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [existing confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
-The existing implementation supports both.
+Use [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and verify the effective [registry confidence thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).
+Document the change from the standalone probability threshold of 0.25 without a runner-up gap.
 
 - Identify the source copies, destination, expected counts, failure cases and rollback checks.
-- Keep local #58 stopped. Check its [secondary evidence](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades) for records that need reconciliation.
-- Verify that the outgoing sorter has stopped before enabling its replacement, including during rollback.
+- Keep local #58 stopped. Leave its unique messages in the [protected archive](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
+- Report any unresolved provider requests, move outcomes or explicit corrections that need a decision.
+- Simulate stopping the outgoing sorter before enabling its replacement, including during rollback.
 - Explain how to detect incorrect moves and reconcile mailbox changes and outstanding requests after a restore.
 - Define when to stop and what evidence the maintainer needs before cutover.
 
-Wait for the maintainer’s approval before implementation or rehearsal. Production cutover and paid generation require separate approval.
+Review the rehearsal findings with the maintainer and Enterprise Architect. Never promote the rehearsal registry.
+Production cutover and paid generation require separate approval.
 
 ### Simplify embeddings and training before production migration
 
@@ -46,7 +48,7 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| 9. Rehearse migration and rollback | After plan approval, complete the [offline rehearsal](#rehearse-the-one-time-v011-migration). Review the results before cutover. |
+| 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration). Review the results before cutover. |
 | Production cutover | Obtain separate approval. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 | 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |

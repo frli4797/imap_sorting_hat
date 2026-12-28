@@ -577,9 +577,11 @@ The registry continues to use a random forest.
 Never use them to populate the cache, train a model, run Preview or sort mail.
 Keep the original private backup intact for rollback and offline analysis.
 
-Use the production v0.1.1 standalone installation as the primary source for migration, cutover checks and rollback.
+Populate a fresh registry from production v0.1.1. Use that installation as the baseline for cutover checks and rollback.
 Keep only one sorter authorized to move mail at a time.
-The local #58 registry is secondary evidence. Preserve its unique history, corrections, move receipts and unresolved claims.
+Keep messages unique to local #58 in its protected archive. Do not import them into the new registry.
+Preserve the matching key separately for recovery. This avoids building a second migration path.
+Review explicit corrections, move receipts and unresolved provider claims separately. A fresh registry cannot enforce the old claims automatically.
 Both sorters previously moved mail in the same mailbox. Do not treat either sorter's moves as user corrections.
 
 Only one user needs this import. We accept the cost of regeneration to avoid permanent legacy verification and conflict handling.
