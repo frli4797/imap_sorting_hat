@@ -11,7 +11,8 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 **Implementation in progress.** Follow the [draft PR #73](https://github.com/frli4797/imap_sorting_hat/pull/73).
 Use [merged PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) as the baseline.
 Require [10 distinct eligible messages per destination](architecture-decisions.md#select-destinations-for-each-training-run) at each training run.
-Keep [sorting to existing valid destinations](architecture-decisions.md#keep-sorting-when-a-destination-is-added) when a user adds a folder.
+[Wait for folder discovery](architecture-decisions.md#rediscover-folders-after-destination-or-ignore-edits) after any destination or ignore selection changes.
+Remove stored hierarchy delimiters, special cases for additions and tests for uninterrupted sorting during edits.
 
 - [Reconsider deferred destinations](architecture-decisions.md#reconsider-deferred-destinations) and flag repeated deferrals.
 - Protect established destinations when trying another grouped split.
@@ -66,9 +67,12 @@ Apply the [simplification principles](architecture-decisions.md#simplify-code-an
 4. Report deferred folders and reasons. Verify that fewer than two qualifying folders prevent a new publication.
    Repeat training after a restart. Verify that another split can include a previously deferred folder.
    Check that unresolved conflicts stay visible without displacing established destinations or splitting identical inputs.
-5. Add a destination between polls. Check uninterrupted Preview and sorting to existing valid folders before and after indexing.
-   Verify that removal, changed `UIDVALIDITY`, revoked permission and stale approvals still block unsafe moves.
-6. Preserve a compatible model and its due time after a failed fit. Verify that only a successful replacement enables new predictions.
+5. Change a destination or ignore selection between polls. Include a simple addition and a recursive change.
+   Verify that Preview and automatic sorting wait for discovery, even after a restart or failed `LIST`.
+   Confirm that unrelated settings edits do not trigger this pause. Reject stale approvals after a settings change.
+6. After discovery, resume with the same compatible model and due time, even with an empty new folder.
+   Check that a failed fit preserves the model. Require a new publication before predicting the new folder.
+   Verify that removing a model destination, changing its `UIDVALIDITY` or revoking permission still blocks unsafe moves.
 7. Learn independent labels without requiring a move link. Exclude known or possible ISH placements.
    Record a verified retirement once during indexing. Check explicit corrections, ambiguity, restart and unrelated identical observations.
 8. Remove superseded label selection and its dedicated tests together. Preserve the 16,000-example capacity check.

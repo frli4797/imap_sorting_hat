@@ -390,8 +390,8 @@ Otherwise repeated text or threshold tuning can inflate the reported results.
 
 ### Select destinations for each training run
 
-**Accepted for registry PR 6.** Adding a destination must never interrupt sorting to existing valid destinations.
-A user can introduce a folder and file examples there while ISH continues sorting other mail.
+**Accepted for registry PR 6.** After [folder discovery](#rediscover-folders-after-destination-or-ignore-edits), a new folder with too few examples must never block sorting to existing valid destinations.
+Users can file examples there while ISH sorts other mail.
 
 | Set | Rule |
 | --- | --- |
@@ -436,22 +436,26 @@ If both attempts exclude a still-qualified established folder because of a split
 Keep identical inputs together in both attempts. Use only filing counts and group membership to choose the split.
 Never use evaluation scores to choose a partition.
 
-### Keep sorting when a destination is added
+### Rediscover folders after destination or ignore edits
 
-**Accepted for registry PR 6.** Use the same model destinations in Preview, automatic sorting and move verification.
-The fitted classes must match the published destination list exactly.
-Every published destination must remain authorized in the current hierarchy with the same verified `UIDVALIDITY`.
-Additional destinations alone leave the model and its training schedule valid, including before the next index pass.
-Use the delimiter from the last index discovery to verify that the new selectors cover all previously proven destination leaves.
-A broader recursive selection must still cover each old recursive branch. Exact selections alone cannot prove this.
-Keep ignore selections unchanged. Carry forward only proven destination identities.
-Keep coverage and new folders for ordinary discovery.
-An older registry must complete an index pass to learn the delimiter.
-If an edit depends on missing evidence, the next successful discovery can restore the original model and its due time.
+**Accepted for registry PR 6.** When a destination or ignore selection changes, pause Preview predictions and automatic sorting for that account.
+Apply the same rule to a simple addition and a change to a recursive selection.
+Keep the published model and its training due time. Leave mail in place.
 
-Reject a publication if a model destination disappears, loses authorization or changes identity.
-Preserve all other compatibility checks. Recheck the full configuration revision and publication for each in-flight approval.
-Keep the last compatible model available until a replacement succeeds. Publish the classifier, destinations and evaluation together.
+The indexer reads IMAP `LIST` at the start of each ordinary pass.
+Wait for successful discovery under the current settings, including after a restart.
+A failed discovery leaves the pause in effect. Report the wait separately from a model failure.
+The indexer and sorter run independently, so the polling interval does not guarantee a recovery time.
+
+Resume with the same model if every published destination remains authorized and has the same verified `UIDVALIDITY`.
+Keep all other compatibility checks. The fitted classes must match the published destinations exactly.
+Use the same destinations in Preview, automatic sorting and move verification.
+Publish the classifier, destinations and evaluation together. Predict a new folder only when the published classifier includes it.
+Reject stale approvals. Recheck the full configuration revision, publication and live mailbox permissions before dispatch.
+
+Folder edits are infrequent. We accept the delay to keep hierarchy resolution in ordinary discovery.
+Do not persist the hierarchy delimiter, reconstruct the hierarchy during settings edits or add a separate refresh job.
+Resuming a compatible model requires no full mailbox scan, embedding generation or retraining.
 
 ### Separate retention from training selection
 
@@ -492,7 +496,7 @@ Continue using the last compatible model while training or after a failed fit.
 Reject a stale publication before activation.
 
 Keep model compatibility separate from the full configuration revision.
-Check ownership, mailbox binding, library scope, active profile, runtime and [model destinations](#keep-sorting-when-a-destination-is-added).
+Check ownership, mailbox binding, library scope, active profile, runtime and [model destinations](#rediscover-folders-after-destination-or-ignore-edits).
 Changing only polling, confidence thresholds, dry-run settings or source selection preserves a compatible model and its training schedule.
 
 Use the full revision for in-flight work, settings, probes, Preview and approvals.
@@ -642,7 +646,7 @@ must both match the current destinations. A change to sources alone permits reus
 destination change requires a compatible model before sorting resumes.
 [#27](https://github.com/frli4797/imap_sorting_hat/pull/27)
 
-For registry accounts, apply the [PR 6 destination rules](#keep-sorting-when-a-destination-is-added).
+For registry accounts, apply the [PR 6 destination rules](#rediscover-folders-after-destination-or-ignore-edits).
 
 ## Adapt IMAP reads and keep move checks strict
 
