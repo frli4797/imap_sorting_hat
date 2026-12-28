@@ -74,7 +74,8 @@ def test_refuses_wrong_binding_before_opening_source(converter, history, monkeyp
 @pytest.mark.parametrize("collision", [False, True])
 @pytest.mark.parametrize("index_first", [False, True])
 def test_overlap_retains_independent_records(converter, history, collision, index_first):
-    from ish.index_library import initialize_library, scoped_id, store_observation
+    from ish.index_library import encode_index_content, initialize_library, scoped_id, store_observation
+    from ish.training_library import TrainingConflict
 
     registry, account, _, archived = history
     indexed = (Message(1, "author@example.tes", "t", "Receipt", "Synthetic history")
@@ -101,6 +102,14 @@ def test_overlap_retains_independent_records(converter, history, collision, inde
     assert (live.message, live.label) == (indexed, DESTINATIONS[1])
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM index_content").fetchone() == (1 + collision,)
+    if collision:
+        with registry._connect() as db:
+            if index_first:
+                db.execute("UPDATE training_content SET index_content_key=?", (archived.hash(),))
+            else:
+                db.execute("UPDATE index_content SET payload=? WHERE hash=?", (encode_index_content(indexed), archived.hash()))
+        with pytest.raises(TrainingConflict, match="reference"):
+            convert(converter, history, dry_run=True)
 
 
 def test_damaged_reference_blocks_reader_and_dry_run_replay(converter, history):
@@ -161,7 +170,7 @@ def test_history_preserves_cache_only_ambiguous_and_non_destination_evidence(con
             message = Message(None, "", None, None, body)
             db.execute("INSERT INTO messages_content VALUES (?, '', NULL, NULL, ?)", (message.hash(), body))
         db.execute("INSERT INTO folder_messages VALUES ('INBOX', 1002, ?)", (message.hash(),))
-    assert convert(converter, history)["labels"] == {
+    assert convert(converter, history)["source_labels"] == {
         "ambiguous": 1, "unmapped": 1, "not_destination": 1, "imported": 0,
     }
     assert len(list(message_library(registry, "owner", account))) == 3
@@ -172,22 +181,29 @@ def test_history_preserves_cache_only_ambiguous_and_non_destination_evidence(con
         ]
 
 
-def test_wrong_owner_and_incomplete_inputs(converter, history, monkeypatch):
+def test_wrong_owner_refused_before_source_access(converter, history, monkeypatch):
     from ish.account_configuration import ConfigurationError
 
     registry, account, source, _ = history
-    with monkeypatch.context() as patch:
-        def forbidden(*args):
-            pytest.fail("Source accessed for a foreign account")
-        patch.setattr(converter, "_source_snapshot", forbidden)
-        with pytest.raises(ConfigurationError):
-            converter.convert_history(registry, "other", account, source, host="imap.example.test",
-                                      username="mail@example.test", destinations=DESTINATIONS)
-    for path in (registry.path, source):
-        if path == source:
-            source.write_bytes(source.read_bytes()[:-1])
-        with pytest.raises(ValueError, match="separate|incomplete"):
-            convert(converter, (registry, account, path, history[3]), dry_run=True)
+
+    def forbidden(*args):
+        pytest.fail("Source accessed for a foreign account")
+
+    monkeypatch.setattr(converter, "_source_snapshot", forbidden)
+    with pytest.raises(ConfigurationError):
+        converter.convert_history(registry, "other", account, source, host="imap.example.test",
+                                  username="mail@example.test", destinations=DESTINATIONS)
+
+
+@pytest.mark.parametrize("problem", ["same_file", "truncated"])
+def test_refuses_unusable_source(converter, history, problem):
+    registry, account, source, message = history
+    if problem == "same_file":
+        source = registry.path
+    else:
+        source.write_bytes(source.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="separate|incomplete"):
+        convert(converter, (registry, account, source, message), dry_run=True)
 
 
 def test_history_only_keeps_ordinary_paid_queue_empty(converter, history):
@@ -196,12 +212,12 @@ def test_history_only_keeps_ordinary_paid_queue_empty(converter, history):
     from ish.embedding_recovery import EmbeddingService, activate_new_messages, current_training_binding
     from ish.embedding_recovery import training_profile_selection
     from test_account_indexing import IndexMailbox, run_pass
-    from test_embedding_recovery import PROFILE
 
+    profile = "openai/body-only-8192/text-embedding-ada-002/v1"
     registry, account, _, _ = history
     provider = Mock()
     service = EmbeddingService(embed=provider, allow_provider=True, limit=1)
-    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)
+    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), profile)
     mailbox = IndexMailbox({"INBOX": {}})
 
     def poll():
@@ -259,3 +275,39 @@ def test_source_reader_never_requests_vector_rows(converter, history, monkeypatc
     assert reads == {"messages_content", "folder_messages"}
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM training_embeddings").fetchone() == (0,)
+
+
+def test_refuses_hard_link_and_accepts_real_registry_copy(converter, history, tmp_path):
+    import os
+    import shutil
+
+    registry, _, _, _ = history
+    before = registry.path.read_bytes()
+    alias = tmp_path / "copy.sqlite"
+    os.link(registry.path, alias)
+    with pytest.raises(ValueError, match="separate"):
+        convert(converter, (type(registry)(alias), *history[1:]))
+    assert registry.path.read_bytes() == before
+    alias.unlink()
+    shutil.copy2(registry.path, alias)
+    assert convert(converter, (type(registry)(alias), *history[1:]))["status"] == "imported"
+    assert registry.path.read_bytes() == before
+
+
+def test_cli_refuses_registry_symlink(converter, history, tmp_path, monkeypatch, capsys):
+    import sys
+
+    registry, account, source, _ = history
+    before = registry.path.read_bytes()
+    alias = tmp_path / "copy.sqlite"
+    alias.symlink_to(registry.path)
+    monkeypatch.setattr(sys, "argv", [
+        "convert", "--registry-copy", str(alias), "--source", str(source), "--owner", "owner",
+        "--account", account, "--source-host", "imap.example.test", "--source-username", "mail@example.test",
+        "--destination", DESTINATIONS[0], "--assert-mailbox-binding",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        converter.main()
+    assert exc.value.code == 1
+    assert "symlink" in capsys.readouterr().err
+    assert registry.path.read_bytes() == before

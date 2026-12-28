@@ -647,12 +647,15 @@ Use the one-time converter to keep decoded content and folder evidence.
 
 **Caution.** Use private, complete SQLite copies in DELETE journal mode.
 Keep the original backup and the operating registry intact.
+A path alone cannot show whether a registry is offline.
+The converter rejects symbolic links and hard-linked registry copies.
 The v0.1.1 backup contains no mailbox identity.
 Verify its source before you assert the binding.
 
 1. Prepare an offline backup and a separate copy of the current account registry.
 2. Restrict both files to the operator.
-3. Run this command from the source checkout with ISH installed.
+3. Add one `--destination` option for each exact historical destination folder.
+4. Run this command from the source checkout with ISH installed.
 
 ```sh
 python3 scripts/convert_v011_history.py \
@@ -662,11 +665,11 @@ python3 scripts/convert_v011_history.py \
   --assert-mailbox-binding --dry-run
 ```
 
-4. Add one `--destination` option for each exact historical destination folder.
-5. Check the message, folder association and label counts.
+5. Check the backup's message, folder association and source label counts.
 6. To apply the conversion to the registry copy, repeat the command without `--dry-run`.
 
 The converter skips the old vectors and models.
+The converted history stays outside operating training until the planned switch.
 An exact replay checks retained records and preserves newer label edits.
 The converter refuses a different snapshot for an existing import.
 To roll back before promotion, discard the unpromoted registry copy.
@@ -675,6 +678,9 @@ An imported record and an indexed observation can share stored content.
 Each retains its own filing evidence. The converter grants no embedding or move permission.
 
 ## Preserve training history from v0.1.1
+
+Use this archive workflow for legacy embedding verification.
+For the one-time rehearsal, use the [offline history converter](#convert-v011-message-history-offline).
 
 Import the SQLite cache directly into an existing account registry with
 `ish accounts import-training-cache`. Use a build that includes this command.

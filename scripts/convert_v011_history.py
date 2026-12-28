@@ -7,15 +7,17 @@ import json
 import os
 import sqlite3
 import stat
+from collections import Counter
 from contextlib import closing, contextmanager
-from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
 from ish.account_configuration import ConfigurationError, normalize_host
 from ish.account_mailbox import mailbox_binding
 from ish.account_registry import AccountRegistry
-from ish.index_library import _content_slot, initialize_library, scoped_id, store_content
+from ish.index_library import (
+    _content_slot, decoded_content_key, encode_index_content, initialize_library, scoped_id, store_content,
+)
 from ish.message import Message
 from ish.message_library import verified_history_message
 from ish.preview_runner import PreviewError
@@ -24,11 +26,13 @@ from ish.training_library import HISTORY_ONLY_FORMAT, TrainingConflict, _SCHEMA,
 _SOURCE_TABLES = {"messages_content", "folder_messages"}
 
 
-def _offline_file(path):
+def _offline_file(path, *, registry=False):
     """Check permissions and reject incomplete or live-journal SQLite inputs."""
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("Supply private, operator-owned SQLite files.")
+    if registry and info.st_nlink != 1:
+        raise ValueError("Supply a separate registry copy without hard links.")
     if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("Supply complete offline files without SQLite sidecars.")
     with path.open("rb") as stream:
@@ -62,79 +66,128 @@ def _source_snapshot(path, registry_path):
         yield db
 
 
-def _read_history(db):
-    """Read and verify source records and retain every historical folder association."""
-    content = {}
-    folders = {}
-    for key, *fields in db.execute(
-        "SELECT msg_hash, from_addr, to_addr, subject, body FROM messages_content ORDER BY msg_hash",
-    ):
-        if (type(key) is not str or key in content
+def _source_content(db):
+    """Stream decoded records and let SQLite group the folder evidence."""
+    previous = None
+    sql = """SELECT c.msg_hash, c.from_addr, c.to_addr, c.subject, c.body,
+                    COALESCE(f.folders, 0), f.folder
+             FROM messages_content c LEFT JOIN (
+                 SELECT msg_hash, COUNT(DISTINCT folder) AS folders, MIN(folder) AS folder
+                 FROM folder_messages GROUP BY msg_hash
+             ) f ON f.msg_hash=c.msg_hash ORDER BY c.msg_hash"""
+    for key, sender, to, subject, body, count, folder in db.execute(sql):
+        fields = sender, to, subject, body
+        if (type(key) is not str or key == previous
                 or any(item is not None and type(item) is not str for item in fields)):
             raise ValueError("The backup has invalid or duplicate content records.")
         message = Message(None, *fields)
         if message.hash() != key:
             raise ValueError("A backup content record failed verification.")
-        content[key] = message
-        folders[key] = set()
-    if not content:
-        raise ValueError("The backup has no content records.")
-    observations = []
+        previous = key
+        yield key, message, count, folder
+
+
+def _source_observations(db):
+    """Stream historical associations and reject conflicts and missing content."""
     previous = None
-    for folder, uid, key in db.execute("SELECT folder, uid, msg_hash FROM folder_messages ORDER BY folder, uid"):
+    for folder, uid, key, found in db.execute(
+        """SELECT f.folder, f.uid, f.msg_hash, c.msg_hash FROM folder_messages f
+           LEFT JOIN messages_content c ON c.msg_hash=f.msg_hash ORDER BY f.folder, f.uid""",
+    ):
         if (type(folder) is not str or not folder or "\0" in folder or type(uid) is not int
-                or not 1 <= uid < 2 ** 32 or type(key) is not str or key not in content or previous == (folder, uid)):
+                or not 1 <= uid < 2 ** 32 or found is None or previous == (folder, uid)):
             raise ValueError("The backup has invalid or conflicting folder evidence.")
         previous = folder, uid
-        folders[key].add(folder)
-        observations.append((folder, uid, key, None, "historical"))
-    return content, folders, observations
+        yield folder, uid, key, None, "historical"
 
 
-def _label(folders, destinations):
+def _label(count, folder, destinations):
     """Select a historical label only from unambiguous destination evidence."""
-    if len(folders) > 1:
+    if count > 1:
         return None, "ambiguous"
-    if not folders:
+    if not count:
         return None, "unmapped"
-    folder = next(iter(folders))
     return (folder, "imported") if folder in destinations else (None, "not_destination")
 
 
-def _fingerprint(binding, selection, content, observations):
-    """Bind the receipt to ordered decoded fields, associations and selection."""
-    digest = hashlib.sha256()
-    rows = ((key, message.from_addr, message.to_addr, message.subject, message.body)
-            for key, message in content.items())
-    for row in chain([(HISTORY_ONLY_FORMAT, binding, selection)], rows, observations):
-        digest.update(json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
-    return digest.hexdigest()
+def _fingerprint(digest, row):
+    """Hash one ordered record with explicit field and row boundaries."""
+    digest.update(json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
 
 
-def _verify_replay(db, scope, library, content, observations):
-    """Check immutable records and references while leaving current labels intact."""
+def _replay_rows(db, scope, library):
+    """Open ordered cursors over the immutable records and current label presence."""
     if scope is None:
         raise TrainingConflict("The retained history mailbox scope is missing.")
-    saved = db.execute(
-        """SELECT c.msg_hash, c.index_content_key, i.payload, l.msg_hash,
+    content = db.execute(
+        """SELECT c.msg_hash, c.index_content_key, c.expected_content_digest, i.payload, l.msg_hash,
                   c.from_addr, c.to_addr, c.subject, c.body
            FROM training_content c
            LEFT JOIN index_content i ON i.scope=? AND i.hash=c.index_content_key
            LEFT JOIN training_labels l ON l.library_id=c.library_id AND l.msg_hash=c.msg_hash
            WHERE c.library_id=? ORDER BY c.msg_hash""", (scope, library),
-    ).fetchall()
-    if [row[0] for row in saved] != list(content):
-        raise TrainingConflict("Retained content records differ from the backup.")
-    for key, reference, payload, label, *legacy in saved:
-        if (label is None or any(value is not None for value in legacy)
-                or verified_history_message(key, reference, payload) != content[key]
-                or _content_slot(db, scope, content[key])[0] != reference):
-            raise TrainingConflict("A retained history record failed replay verification.")
-    if db.execute(
+    )
+    observations = db.execute(
         """SELECT folder, uid, msg_hash, uidvalidity, evidence FROM training_observations
            WHERE library_id=? ORDER BY folder, uid""", (library,),
-    ).fetchall() != observations:
-        raise TrainingConflict("Retained folder evidence differs from the backup.")
+    )
+    return content, observations
+
+
+def _transfer_history(db, backup, scope, library, binding, selection, destinations, existing, dry_run):
+    """Verify or write one record at a time inside the caller's snapshots."""
+    saved_content, saved_observations = _replay_rows(db, scope, library) if existing else (None, None)
+    conflict = TrainingConflict("A different history snapshot or damaged records are bound to this mailbox.")
+    digest = hashlib.sha256()
+    _fingerprint(digest, (HISTORY_ONLY_FORMAT, binding, selection))
+    labels = Counter()
+    messages = observations = 0
+    for key, message, count, folder in _source_content(backup):
+        _fingerprint(digest, (key, message.from_addr, message.to_addr, message.subject, message.body))
+        label, state = _label(count, folder, destinations)
+        labels[state] += 1
+        messages += 1
+        if existing:
+            saved = saved_content.fetchone()
+            if not saved or saved[0] != key:
+                raise conflict
+            _, reference, expected, payload, present, *legacy = saved
+            if (present is None or any(value is not None for value in legacy)
+                    or verified_history_message(key, reference, expected, payload) != message
+                    or _content_slot(db, scope, message)[0] != reference):
+                raise conflict
+        elif dry_run:
+            _content_slot(db, scope, message)
+        else:
+            db.execute(
+                """INSERT INTO training_content (library_id, msg_hash, index_content_key, expected_content_digest)
+                   VALUES (?, ?, ?, ?)""",
+                (library, key, store_content(db, scope, message), decoded_content_key(encode_index_content(message))),
+            )
+            db.execute(
+                """INSERT INTO training_labels (library_id, msg_hash, folder, state, provenance)
+                   VALUES (?, ?, ?, ?, 'cache-folder-evidence')""", (library, key, label, state),
+            )
+    if not messages:
+        raise ValueError("The backup has no content records.")
+    for row in _source_observations(backup):
+        _fingerprint(digest, row)
+        observations += 1
+        if existing:
+            if saved_observations.fetchone() != row:
+                raise conflict
+        elif not dry_run:
+            db.execute("INSERT INTO training_observations VALUES (?, ?, ?, ?, ?, ?)", (library, *row))
+    if existing and (saved_content.fetchone() is not None or saved_observations.fetchone() is not None
+                     or existing[3] != digest.hexdigest()):
+        raise conflict
+    if not existing and not dry_run:
+        db.execute("UPDATE training_libraries SET source_digest=? WHERE id=?", (digest.hexdigest(), library))
+    return {
+        "status": "dry-run" if dry_run else ("unchanged" if existing else "imported"),
+        "messages": messages, "observations": observations,
+        "source_labels": {state: labels[state] for state in ("imported", "ambiguous", "unmapped", "not_destination")},
+    }
 
 
 def convert_history(registry, owner, account, source, *, host, username, destinations, dry_run=False):
@@ -146,7 +199,7 @@ def convert_history(registry, owner, account, source, *, host, username, destina
     if not destinations or any(not folder or "\0" in folder for folder in destinations):
         raise ValueError("Supply the exact historical destination folder names.")
     selection = json.dumps(destinations)
-    _offline_file(registry.path)
+    _offline_file(registry.path, registry=True)
     with registry._connect(read_only=dry_run) as db:
         db.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
         scope, settings = scoped_id(db, registry, owner, account)
@@ -160,50 +213,27 @@ def convert_history(registry, owner, account, source, *, host, username, destina
         ).fetchone() if installed else None
         if existing and (existing[1:3] != (HISTORY_ONLY_FORMAT, selection) or existing[4] is not None):
             raise TrainingConflict("A different history import is already bound to this mailbox.")
-        with _source_snapshot(source, registry.path) as backup:
-            content, folders, observations = _read_history(backup)
-        digest = _fingerprint(binding, selection, content, observations)
-        labels = {key: _label(evidence, destinations) for key, evidence in folders.items()}
-        if existing:
-            if existing[3] != digest:
-                raise TrainingConflict("A different history snapshot is already bound to this mailbox.")
-            _verify_replay(db, scope, existing[0], content, observations)
-        elif dry_run:
-            for message in content.values():
-                _content_slot(db, scope, message)
-        else:
+        library = existing[0] if existing else str(uuid4())
+        if not existing and not dry_run:
             initialize_library(db)
             scope, _ = scoped_id(db, registry, owner, account, revision=settings.revision, create=True)
             if not installed:
                 for statement in _SCHEMA:
                     db.execute(statement)
-            if not db.execute("SELECT 1 FROM pragma_table_info('training_content') WHERE name='index_content_key'").fetchone():
-                db.execute("ALTER TABLE training_content ADD COLUMN index_content_key TEXT")
-            library = str(uuid4())
+            columns = {row[1] for row in db.execute("PRAGMA table_info(training_content)")}
+            for column in ("index_content_key", "expected_content_digest"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE training_content ADD COLUMN {column} TEXT")
             db.execute(
                 """INSERT INTO training_libraries
                    (id, account_id, owner_id, binding, source_digest, source_format, destinations)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (library, account, owner, binding, digest, HISTORY_ONLY_FORMAT, selection),
+                   VALUES (?, ?, ?, ?, '', ?, ?)""",
+                (library, account, owner, binding, HISTORY_ONLY_FORMAT, selection),
             )
-            db.executemany(
-                "INSERT INTO training_content (library_id, msg_hash, index_content_key) VALUES (?, ?, ?)",
-                ((library, key, store_content(db, scope, message)) for key, message in content.items()),
-            )
-            db.executemany("INSERT INTO training_observations VALUES (?, ?, ?, ?, ?, ?)",
-                           ((library, *row) for row in observations))
-            db.executemany(
-                """INSERT INTO training_labels (library_id, msg_hash, folder, state, provenance)
-                   VALUES (?, ?, ?, ?, 'cache-folder-evidence')""",
-                ((library, key, *label) for key, label in labels.items()),
-            )
+        with _source_snapshot(source, registry.path) as backup:
+            report = _transfer_history(db, backup, scope, library, binding, selection, destinations, existing, dry_run)
         scoped_id(db, registry, owner, account, revision=settings.revision)
-    return {
-        "status": "dry-run" if dry_run else ("unchanged" if existing else "imported"),
-        "messages": len(content), "observations": len(observations),
-        "labels": {state: sum(item[1] == state for item in labels.values())
-                   for state in ("imported", "ambiguous", "unmapped", "not_destination")},
-    }
+    return report
 
 
 def main():
@@ -219,8 +249,11 @@ def main():
     parser.add_argument("--assert-mailbox-binding", required=True, action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    registry_path = args.registry_copy.expanduser()
+    if registry_path.is_symlink():
+        parser.exit(1, "Supply a separate registry copy without a symlink.\n")
     try:
-        report = convert_history(AccountRegistry(args.registry_copy), args.owner, args.account, args.source,
+        report = convert_history(AccountRegistry(registry_path), args.owner, args.account, args.source,
                                  host=args.source_host, username=args.source_username,
                                  destinations=args.destination, dry_run=args.dry_run)
     except (ValueError, ConfigurationError, PreviewError, OSError, sqlite3.Error):

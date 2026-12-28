@@ -4,7 +4,9 @@ import json
 from dataclasses import dataclass
 
 from .account_mailbox import mailbox_binding
-from .index_library import IndexedExample, examples_in_scope, matches_index_content_key, scoped_id
+from .index_library import (
+    IndexedExample, decoded_content_key, encode_index_content, examples_in_scope, matches_index_content_key, scoped_id,
+)
 from .message import Message
 from .training_library import HISTORY_ONLY_FORMAT, TrainingConflict, _library_exists, archive_library
 
@@ -40,14 +42,15 @@ def examples_in_library(db, owner, account, scope, settings, archive, *, operati
             yield LibraryExample(copy.message.hash(), copy.message, label, copy.state, copy)
 
 
-def verified_history_message(key, reference, payload):
+def verified_history_message(key, reference, expected, payload):
     """Validate a retained source record against its scoped content reference."""
     try:
         fields = json.loads(payload)
         if (isinstance(fields, list) and len(fields) == 4
                 and all(field is None or type(field) is str for field in fields)):
             message = Message(None, *fields)
-            if key == message.hash() and matches_index_content_key(reference, message):
+            if (key == message.hash() and matches_index_content_key(reference, message)
+                    and decoded_content_key(encode_index_content(message)) == expected):
                 return message
     except (TypeError, ValueError, RecursionError):
         pass
@@ -64,8 +67,8 @@ def _history_examples(db, owner, account, scope, binding):
         return
     if scope is None:
         raise TrainingConflict("The retained history mailbox scope is missing.")
-    for key, reference, payload, folder, state in db.execute(
-        """SELECT c.msg_hash, c.index_content_key, i.payload, l.folder, l.state
+    for key, reference, expected, payload, folder, state in db.execute(
+        """SELECT c.msg_hash, c.index_content_key, c.expected_content_digest, i.payload, l.folder, l.state
            FROM training_libraries b JOIN training_content c ON c.library_id=b.id
            LEFT JOIN index_content i ON i.scope=? AND i.hash=c.index_content_key
            LEFT JOIN training_labels l ON l.library_id=c.library_id AND l.msg_hash=c.msg_hash
@@ -74,7 +77,7 @@ def _history_examples(db, owner, account, scope, binding):
     ):
         if state is None:
             raise TrainingConflict("A retained history label is missing.")
-        yield LibraryExample(key, verified_history_message(key, reference, payload), folder, state)
+        yield LibraryExample(key, verified_history_message(key, reference, expected, payload), folder, state)
 
 
 def message_library(registry, owner, account):
