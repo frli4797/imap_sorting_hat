@@ -20,7 +20,7 @@ from ish.registry_embeddings import (
     EmbeddingService, activate_new_messages, training_profile_selection, update_embeddings,
 )
 
-from test_account_indexing import register_index_account
+from test_account_indexing import register_index_account, restore_old_queue_schema
 
 PROFILE = "openai/body-only-8192/text-embedding-3-small/v1"
 
@@ -179,18 +179,18 @@ def test_stale_repair_response_cannot_overwrite_a_new_hit_or_claim(tmp_path, mon
         assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("newer-claim",)]
 
 
-def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_priority", [False, True])
+def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path, monkeypatch, with_priority):
     registry, account = register_index_account(tmp_path, monkeypatch)
     _, other = register_index_account(tmp_path, monkeypatch, owner="other", username="other@example.test")
     mixed = activate(registry, "owner", account)
     ordinary = activate(registry, "other", other)
-    inputs = [candidate("disputed", "old"), candidate("valid sibling", "valid")]
+    inputs = [candidate("disputed", "old"), candidate("valid sibling", "valid"), candidate("already done", "done")]
     assert service(vectors).ensure_embeddings(**mixed, candidates=inputs)[0]
     assert service(vectors).ensure_embeddings(**ordinary, candidates=inputs)[0]
     disputed = hashlib.sha256(b"old").hexdigest()
     with registry._connect() as db:
-        db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
-        db.execute("PRAGMA user_version=7")
+        restore_old_queue_schema(db, version=7, with_priority=with_priority)
         db.execute("CREATE TABLE training_libraries (id, owner_id, account_id, binding)")
         db.execute("INSERT INTO training_libraries VALUES ('mixed', 'owner', ?, ?)", (account, mixed["binding"]))
         db.execute("CREATE TABLE archive_embedding_attestations (library_id, profile, input_digest)")
@@ -198,14 +198,12 @@ def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path
         db.execute("""INSERT INTO embedding_claims (scope_id, profile, input_digest, token)
                       SELECT id, active_profile, ?, 'unresolved' FROM training_embedding_scopes WHERE account_id=?""",
                    (disputed, account))
-        db.execute("""CREATE TABLE index_embeddings (
-                   scope, hash, profile, generation, attempted, completed,
-                   PRIMARY KEY(scope, hash, profile, generation))""")
         db.execute("""INSERT INTO index_embeddings
-                      SELECT scope, hash, ?, 1, 100, hash<>? FROM index_content""",
-                   (PROFILE, inputs[0][0]))
-        db.execute("""INSERT INTO index_embedding_priority (scope, hash, priority)
-                      SELECT scope, hash, 0 FROM index_content WHERE hash=?""", (inputs[1][0],))
+                      SELECT scope, hash, ?, 1, CASE WHEN hash=? THEN 100 WHEN hash=? THEN 300 ELSE 200 END, hash=? FROM index_content""",
+                   (PROFILE, inputs[1][0], inputs[2][0], inputs[2][0]))
+        if with_priority:
+            db.execute("""INSERT INTO index_embedding_priority (scope, hash, priority)
+                      SELECT scope, hash, 0 FROM index_content WHERE hash=?""", (inputs[2][0],))
 
     migration = account_registry.migrate_discovery
     with monkeypatch.context() as patch:
@@ -218,7 +216,7 @@ def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path
             registry.check_schema()
     with registry._connect(read_only=True) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (7,)
-        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (4,)
+        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (6,)
 
     registry.check_schema()
     warm = service(lambda *_: pytest.fail("upgrade billed provider"))
@@ -230,13 +228,16 @@ def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_embeddings'").fetchone() is None
         queue = db.execute("SELECT scope, hash, priority, turn FROM index_embedding_priority ORDER BY scope, turn").fetchall()
-        assert len(queue) == 4
-        assert [(row[1], row[2:]) for row in queue[:2]] == [
-            (key, (2, i)) for i, key in enumerate(sorted(item[0] for item in inputs), 1)
+        expected = [inputs[1][0], inputs[0][0]]
+        if with_priority:
+            expected.append(inputs[2][0])
+        assert len(queue) == 2 * len(expected)
+        assert [(row[1], row[2:]) for row in queue[:len(expected)]] == [
+            (key, (2, i)) for i, key in enumerate(expected, 1)
         ]
     registry.check_schema()
     assert warm.ensure_embeddings(**mixed, candidates=inputs) == (
-        {inputs[1][0]: "reused"}, {"embedding_request_uncertain"},
+        {item[0]: "reused" for item in inputs[1:]}, {"embedding_request_uncertain"},
     )
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT scope, hash, priority, turn FROM index_embedding_priority ORDER BY scope, turn").fetchall() == queue

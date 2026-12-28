@@ -1,4 +1,12 @@
-"""Fence the one-time transition from mixed archive and generated vectors."""
+"""Upgrade registry embedding evidence and scheduling state."""
+
+EMBEDDING_QUEUE_TABLE = """CREATE TABLE IF NOT EXISTS index_embedding_priority (
+        scope INTEGER NOT NULL, hash TEXT NOT NULL, priority INTEGER NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, hash),
+        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash)
+    ) WITHOUT ROWID"""
+EMBEDDING_QUEUE_ORDER = """CREATE INDEX IF NOT EXISTS index_embedding_priority_by_turn
+       ON index_embedding_priority(scope, priority, turn, hash)"""
 
 _MIXED = """
     SELECT DISTINCT vector.profile, vector.input_digest FROM training_libraries library
@@ -29,7 +37,6 @@ def migrate_embeddings(db):
     db.execute("DROP INDEX IF EXISTS archive_attestations_by_input")
 
 
-
 def migrate_discovery(db):
     """Keep ordered outstanding work and discard generation-specific completion hints."""
     selected = _exists(db, "training_embedding_scopes")
@@ -38,12 +45,16 @@ def migrate_discovery(db):
         for name, declaration in (("discovery_after", "TEXT"), ("discovery_complete", "INTEGER NOT NULL DEFAULT 0")):
             if name not in columns:
                 db.execute(f"ALTER TABLE training_embedding_scopes ADD COLUMN {name} {declaration}")
-    if not _exists(db, "index_embedding_priority"):
+    legacy = _exists(db, "index_embeddings")
+    if _exists(db, "index_embedding_priority"):
+        columns = {row[1] for row in db.execute("PRAGMA table_info(index_embedding_priority)")}
+        if "turn" not in columns:
+            db.execute("ALTER TABLE index_embedding_priority ADD COLUMN turn INTEGER NOT NULL DEFAULT 0")
+    elif legacy:
+        db.execute(EMBEDDING_QUEUE_TABLE)
+    else:
         return
-    columns = {row[1] for row in db.execute("PRAGMA table_info(index_embedding_priority)")}
-    if "turn" not in columns:
-        db.execute("ALTER TABLE index_embedding_priority ADD COLUMN turn INTEGER NOT NULL DEFAULT 0")
-    if _exists(db, "index_embeddings"):
+    if legacy:
         active = """SELECT e.scope, e.hash, e.attempted, e.completed
             FROM index_embeddings e JOIN index_scopes i ON i.id=e.scope
             JOIN training_embedding_scopes s ON (s.owner_id, s.account_id, s.binding)=(i.owner, i.account, i.binding)
@@ -67,8 +78,7 @@ def migrate_discovery(db):
             ON CONFLICT(scope, hash) DO UPDATE SET priority=excluded.priority, turn=excluded.turn""",
         )
         db.execute("DROP TABLE index_embeddings")
-    db.execute("""CREATE INDEX IF NOT EXISTS index_embedding_priority_by_turn
-                  ON index_embedding_priority(scope, priority, turn, hash)""")
+    db.execute(EMBEDDING_QUEUE_ORDER)
 
 
 def held_inputs(db, scope):

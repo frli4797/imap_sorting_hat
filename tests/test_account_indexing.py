@@ -69,6 +69,28 @@ def synthetic_mailbox():
     return IndexMailbox({"INBOX": {}, **folders, "Ignored": deepcopy(folders[DESTINATIONS[0]])})
 
 
+
+def restore_old_queue_schema(db, *, version=8, with_priority=True):
+    """Restore the pre-discovery schema around already indexed synthetic mail."""
+    if version == 7:
+        db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
+    db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN discovery_after")
+    db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN discovery_complete")
+    db.execute("DROP INDEX index_embedding_priority_by_turn")
+    if with_priority:
+        db.execute("ALTER TABLE index_embedding_priority DROP COLUMN turn")
+    else:
+        db.execute("DROP TABLE index_embedding_priority")
+    db.execute("""CREATE TABLE index_embeddings (
+                   scope INTEGER NOT NULL, hash TEXT NOT NULL, profile TEXT NOT NULL, generation INTEGER NOT NULL,
+                   attempted REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+                   FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash),
+                   PRIMARY KEY(scope, hash, profile, generation))""")
+    db.execute("""CREATE INDEX index_embeddings_by_status
+                  ON index_embeddings(scope, profile, generation, completed, attempted, hash)""")
+    db.execute(f"PRAGMA user_version={version}")
+
+
 def register_index_account(tmp_path, monkeypatch, *, owner="owner", username="mail@example.test"):
     """Register only isolated synthetic configuration and credentials."""
     from cryptography.fernet import Fernet
@@ -278,7 +300,8 @@ def test_progressive_discovery_reaches_late_missing_vector_after_restart(tmp_pat
     with registry._connect() as db:
         selection = selection_in_scope(db, "owner", account, binding)
         scope, _ = scoped_id(db, registry, "owner", account)
-        store_content(db, scope, history)
+        history_key = store_content(db, scope, history)
+        db.execute("UPDATE index_content SET payload=CAST(X'80' AS TEXT) WHERE scope=? AND hash=?", (scope, history_key))
         set_profile(db, selection, profile)
         db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (digest,))
     monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
@@ -477,6 +500,8 @@ def test_backlog_arrival_restart_and_interrupted_fetch(tmp_path, monkeypatch):
 
 
 def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, monkeypatch):
+    from functools import partial
+    from ish import index_cli
     from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
     from ish.registry_embeddings import training_profile_selection
     from ish.index_library import confirm_correction, indexed_examples
@@ -520,9 +545,20 @@ def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, mon
                            connection=index_connection(mailbox))
     index(registry)
     mailbox.commands.clear()
+    with registry._connect() as db:
+        restore_old_queue_schema(db)
+
+    def verify_after_upgrade(config, deadline):
+        """Check that the first mailbox read sees the new queue schema."""
+        with registry._connect(read_only=True) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (9,)
+        return index_connection(mailbox)(config, deadline)
+
+    monkeypatch.setattr(index_cli, "confirm_correction", partial(confirm_correction, connection=verify_after_upgrade))
+    args = ["--registry", str(registry.path), "--owner", "owner", "--account", account,
+            "confirm", "--previous", str(old.observation_id), "--replacement", str(new.observation_id)]
     for _ in range(2):
-        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, 10,
-                           connection=index_connection(mailbox))
+        assert index_cli.main(args) == 0
     index(type(registry)(registry.path))
     assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     corrected = list(indexed_examples(registry, "owner", account))
@@ -1126,6 +1162,8 @@ def test_bad_uid_is_bounded_and_later_mail_is_indexed_after_restart(tmp_path, mo
         assert db.execute("SELECT completed_high FROM index_coverage WHERE folder='INBOX'").fetchone() == (None,)
     assert all(message.flags == {imapclient.SEEN} for message in mailbox.folders["INBOX"].values())
     monkeypatch.setattr(mailbox, "fetch", fetch)
+    with registry._connect() as db:
+        restore_old_queue_schema(db)
     assert main(["--registry", str(registry.path), "--owner", "owner", "--account", account,
                  "retry-unreadable"]) == 0
     assert index(reopened)["unreadable_pending"] == 0

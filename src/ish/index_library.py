@@ -9,6 +9,7 @@ from imapclient.exceptions import IMAPClientError
 
 from .account_configuration import AccountConfigurationService
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
+from .embedding_upgrade import EMBEDDING_QUEUE_ORDER, EMBEDDING_QUEUE_TABLE
 from .folders import configured_folder_from_entry, mailbox_name_key
 from .message import Message
 from .move_store import DISPATCH_MAILBOX_BINDINGS, PREVIEW_SECONDS
@@ -62,14 +63,7 @@ _SCHEMA = (
         high_water INTEGER NOT NULL, completed_high INTEGER, completed_at REAL,
         PRIMARY KEY (scope, folder), FOREIGN KEY (scope, folder) REFERENCES index_folders(scope, name)
     )""",
-    """CREATE TABLE IF NOT EXISTS index_embedding_priority (
-        scope INTEGER NOT NULL, hash TEXT NOT NULL, priority INTEGER NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (scope, hash),
-        FOREIGN KEY (scope, hash) REFERENCES index_content(scope, hash)
-    ) WITHOUT ROWID""",
-    """CREATE INDEX IF NOT EXISTS index_embedding_priority_by_turn
-       ON index_embedding_priority(scope, priority, turn, hash)""",
-
+    EMBEDDING_QUEUE_TABLE, EMBEDDING_QUEUE_ORDER,
 )
 
 
@@ -489,6 +483,7 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
     """Record an operator-attested copy transition after a fresh read-only IMAP check."""
     service = AccountConfigurationService(registry)
     service.authorize(owner, account)
+    registry.check_schema()
     with service.operation_lock("index-pass", account):
         with registry._connect(read_only=True) as db:
             db.execute("BEGIN")

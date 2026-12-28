@@ -426,7 +426,7 @@ def _discover_embeddings(db, registry, owner, account, scope, binding, profile, 
 
 def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile,
                         ensure_embeddings):
-    """Retry a bounded queue and invalidate completions when activation changes."""
+    """Advance bounded discovery and settle verified work for the current selection."""
     profile_args = registry, owner, account, binding
     selection = select_profile(*profile_args) if select_profile else None
     if not selection:
@@ -523,6 +523,7 @@ def retry_unreadable(registry, owner, account):
     """Re-enable bounded reads of quarantined messages after operator intervention."""
     service = AccountConfigurationService(registry)
     service.authorize(owner, account)
+    registry.check_schema()
     with service.operation_lock("index-pass", account), registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         initialize_library(db)
