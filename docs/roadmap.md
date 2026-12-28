@@ -8,6 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 5b. Review and simplify persistence
 
+Review [draft #72](https://github.com/frli4797/imap_sorting_hat/pull/72).
 Replace generation-specific completion rows with one outstanding queue per mailbox.
 Check up to 64 stored content keys per ordinary poll to discover and repair missing vectors.
 Preserve pending urgency, provider claims, move claims and current training selection.

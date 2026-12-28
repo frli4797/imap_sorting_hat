@@ -390,11 +390,15 @@ def _discover_embeddings(db, registry, owner, account, scope, binding, profile, 
     ).fetchone()
     page = db.execute(
         f"""WITH page AS MATERIALIZED (
-               SELECT scope, hash, payload FROM index_content WHERE scope=? AND hash>?
+               SELECT scope, hash FROM index_content WHERE scope=? AND hash>?
                ORDER BY hash LIMIT ?
            )
-           SELECT c.hash, c.payload, {_HAS_INDEXED_COPY} AND p.hash IS NULL
-           FROM page c LEFT JOIN index_embedding_priority p USING (scope, hash)
+           SELECT c.hash, input.payload, input.hash IS NOT NULL
+           FROM page c LEFT JOIN index_content input
+               ON input.scope=c.scope AND input.hash=c.hash AND {_HAS_INDEXED_COPY}
+               AND NOT EXISTS (
+                   SELECT 1 FROM index_embedding_priority p WHERE p.scope=c.scope AND p.hash=c.hash
+               )
            ORDER BY c.hash""",
         (scope, after or "", _EMBEDDING_RECHECK),
     ).fetchall()

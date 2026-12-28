@@ -254,6 +254,8 @@ def test_progressive_discovery_reaches_late_missing_vector_after_restart(tmp_pat
     from ish.account_indexing import embedding_adapter
     from ish.embedding_compatibility import PROFILES, embedding_input
     from ish.imap import parse_message
+    from ish.index_library import scoped_id, store_content
+    from ish.message import Message
     from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding, set_profile, selection_in_scope
 
     registry, account = register_index_account(tmp_path, monkeypatch)
@@ -267,27 +269,35 @@ def test_progressive_discovery_reaches_late_missing_vector_after_restart(tmp_pat
     select, offline = embedding_adapter()
     assert run_pass(registry, account, mailbox, select_profile=select,
                     ensure_embeddings=service.ensure_embeddings)["embeddings"]["created"] == 3
-    last = max((parse_message(item.raw_parts()) for item in messages), key=lambda message: message.hash())
+    ordered = sorted((parse_message(item.raw_parts()) for item in messages), key=lambda message: message.hash())
+    history = min((Message(None, "synthetic", None, "History", f"History {i}") for i in range(20)),
+                  key=lambda message: message.hash())
+    assert history.hash() < ordered[0].hash()
+    last = ordered[-1]
     _, digest = embedding_input(last, PROFILES[profile])
     with registry._connect() as db:
         selection = selection_in_scope(db, "owner", account, binding)
+        scope, _ = scoped_id(db, registry, "owner", account)
+        store_content(db, scope, history)
         set_profile(db, selection, profile)
         db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (digest,))
     monkeypatch.setattr("ish.account_indexing._EMBEDDING_RECHECK", 1)
     mailbox.commands.clear()
-    for complete, pending in ((False, 0), (False, 0), (True, 1)):
+    for complete, pending in ((False, 0), (False, 0), (False, 0), (True, 1)):
         restarted = type(registry)(registry.path)
         result = run_pass(restarted, account, mailbox, select_profile=select, ensure_embeddings=offline)
         assert result["embeddings"]["discovery_complete"] is complete
         assert result["embeddings"]["pending"] == pending
         assert not result["backlog"]
-    first = min((parse_message(item.raw_parts()) for item in messages), key=lambda message: message.hash())
-    _, first_digest = embedding_input(first, PROFILES[profile])
+    _, first_digest = embedding_input(ordered[0], PROFILES[profile])
     with registry._connect() as db:
         db.execute("DELETE FROM generated_training_vectors WHERE input_digest=?", (first_digest,))
     wrapped = run_pass(type(registry)(registry.path), account, mailbox,
                        select_profile=select, ensure_embeddings=offline)
     assert wrapped["embeddings"]["discovery_complete"] is True
+    assert wrapped["embeddings"]["pending"] == 1
+    wrapped = run_pass(type(registry)(registry.path), account, mailbox,
+                       select_profile=select, ensure_embeddings=offline)
     assert wrapped["embeddings"]["pending"] == 2 and not wrapped["backlog"]
     assert not any(command[0] == "UID FETCH" for command in mailbox.commands)
 
