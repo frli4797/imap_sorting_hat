@@ -82,13 +82,14 @@ Use these trends to improve the brief. Separate scope changes from avoidable rew
 
 Use this role to investigate a production question or compare releases.
 Keep access read-only. Never include mail content, addresses, personal identifiers, credentials or raw logs in shared findings.
-Obtain explicit maintainer authorization before any deployment, restart, configuration change or recovery action.
+Refer deployments, restarts, configuration changes, recovery and live verification to the maintainer. Keep these actions outside Operator investigations.
 Live mailbox access and embedding requests require explicit [live verification instructions](../AGENTS.md#high-signal-rules).
 
 ### Investigate production behavior
 
 1. Confirm the production environment, running image digest and active runtime in Portainer.
 2. Match the digest to a source commit using release or build records. If unverified, mark the revision unknown.
+   Verify the deployment history for each observation window. Split windows at deployments or mark the affected period unknown.
 3. Use only matching source to explain deployed behavior. Distinguish standalone and registry workloads, staging and unreleased changes.
 4. Check aggregate trends in VictoriaMetrics. Use VictoriaLogs to investigate failures and recovery.
 5. Record the time window, workload, units and sanitized source references. Mark gaps as unknown.
