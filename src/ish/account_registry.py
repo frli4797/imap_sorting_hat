@@ -17,11 +17,11 @@ import yaml
 from .account_configuration import (
     ConfigurationError, migrate_automatic_bindings, migrate_imap_configuration, normalize_host,
 )
-from .embedding_upgrade import migrate_embeddings
+from .embedding_upgrade import migrate_discovery, migrate_embeddings
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
-REGISTRY_SCHEMA_VERSION = 8
+REGISTRY_SCHEMA_VERSION = 9
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -142,6 +142,9 @@ class AccountRegistry:
             db.execute("PRAGMA user_version = 7")
         if db.execute("PRAGMA user_version").fetchone()[0] == 7:
             migrate_embeddings(db)
+            db.execute("PRAGMA user_version = 8")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 8:
+            migrate_discovery(db)
             db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:

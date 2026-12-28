@@ -90,7 +90,9 @@ def measure(size, directory, patch):
                     assert db.execute(
                         "SELECT 1 FROM index_observations WHERE folder=? AND uid=?", arrival,
                     ).fetchone()
-            if observations >= target and (not complete or not result["embeddings"]["pending"]):
+            embeddings = result["embeddings"]
+            drained = embeddings["discovery_complete"] and embeddings["pending"] == 0
+            if observations >= target and (not complete or drained):
                 break
             assert passes < size
             if not result.get("backlog"):
@@ -98,6 +100,7 @@ def measure(size, directory, patch):
             else:
                 yields += 1
         return dict(passes=passes, indexed=observations, reused=reused, body_fetches=len(body_batches),
+                    discovery_complete=embeddings["discovery_complete"], pending=embeddings["pending"],
                     body_messages=sum(body_batches), known_uid_hits=sum(known_reads), body_sizes=dict(sorted(Counter(body_batches).items())),
                     provider_requests=len(request_batches), unique_misses=sum(request_batches),
                     provider_sizes=dict(sorted(Counter(request_batches).items())),

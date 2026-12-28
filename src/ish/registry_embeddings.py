@@ -27,7 +27,8 @@ _SCHEMA = (
            id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL REFERENCES owners(id),
            account_id TEXT NOT NULL REFERENCES accounts(id), binding TEXT NOT NULL,
            active_profile TEXT, generation INTEGER NOT NULL DEFAULT 0,
-           upgrade_hold INTEGER NOT NULL DEFAULT 0, UNIQUE (owner_id, account_id, binding))""",
+           upgrade_hold INTEGER NOT NULL DEFAULT 0, discovery_after TEXT,
+           discovery_complete INTEGER NOT NULL DEFAULT 0, UNIQUE (owner_id, account_id, binding))""",
     """CREATE TABLE IF NOT EXISTS generated_training_vectors (
            scope_id TEXT REFERENCES training_embedding_scopes(id), profile TEXT, input_digest TEXT,
            vector BLOB NOT NULL, digest TEXT NOT NULL,
@@ -82,7 +83,8 @@ def current_training_binding(registry, owner, account):
 def set_profile(db, selection, profile):
     """Advance the model and index fence when the active profile changes."""
     db.execute(
-        """UPDATE training_embedding_scopes SET active_profile=?, generation=generation+1 WHERE id=?""",
+        """UPDATE training_embedding_scopes SET active_profile=?, generation=generation+1,
+           discovery_after=NULL, discovery_complete=0 WHERE id=?""",
         (profile, selection.id),
     )
 

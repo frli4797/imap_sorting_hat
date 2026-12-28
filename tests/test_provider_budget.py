@@ -20,7 +20,7 @@ from ish.registry_embeddings import (
     EmbeddingService, activate_new_messages, training_profile_selection, update_embeddings,
 )
 
-from test_account_indexing import register_index_account
+from test_account_indexing import register_index_account, restore_old_queue_schema
 
 PROFILE = "openai/body-only-8192/text-embedding-3-small/v1"
 
@@ -179,18 +179,18 @@ def test_stale_repair_response_cannot_overwrite_a_new_hit_or_claim(tmp_path, mon
         assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("newer-claim",)]
 
 
-def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_priority", [False, True])
+def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path, monkeypatch, with_priority):
     registry, account = register_index_account(tmp_path, monkeypatch)
     _, other = register_index_account(tmp_path, monkeypatch, owner="other", username="other@example.test")
     mixed = activate(registry, "owner", account)
     ordinary = activate(registry, "other", other)
-    inputs = [candidate("disputed", "old"), candidate("valid sibling", "valid")]
+    inputs = [candidate("disputed", "old"), candidate("valid sibling", "valid"), candidate("already done", "done")]
     assert service(vectors).ensure_embeddings(**mixed, candidates=inputs)[0]
     assert service(vectors).ensure_embeddings(**ordinary, candidates=inputs)[0]
     disputed = hashlib.sha256(b"old").hexdigest()
     with registry._connect() as db:
-        db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
-        db.execute("PRAGMA user_version=7")
+        restore_old_queue_schema(db, version=7, with_priority=with_priority)
         db.execute("CREATE TABLE training_libraries (id, owner_id, account_id, binding)")
         db.execute("INSERT INTO training_libraries VALUES ('mixed', 'owner', ?, ?)", (account, mixed["binding"]))
         db.execute("CREATE TABLE archive_embedding_attestations (library_id, profile, input_digest)")
@@ -198,21 +198,25 @@ def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path
         db.execute("""INSERT INTO embedding_claims (scope_id, profile, input_digest, token)
                       SELECT id, active_profile, ?, 'unresolved' FROM training_embedding_scopes WHERE account_id=?""",
                    (disputed, account))
-        db.execute("""INSERT INTO index_embeddings (scope, hash, profile, generation, completed)
-                      SELECT scope, hash, ?, 1, 1 FROM index_content""", (PROFILE,))
+        db.execute("""INSERT INTO index_embeddings
+                      SELECT scope, hash, ?, 1, CASE WHEN hash=? THEN 100 WHEN hash=? THEN 300 ELSE 200 END, hash=? FROM index_content""",
+                   (PROFILE, inputs[1][0], inputs[2][0], inputs[2][0]))
+        if with_priority:
+            db.execute("""INSERT INTO index_embedding_priority (scope, hash, priority)
+                      SELECT scope, hash, 0 FROM index_content WHERE hash=?""", (inputs[2][0],))
 
-    migration = account_registry.migrate_embeddings
+    migration = account_registry.migrate_discovery
     with monkeypatch.context() as patch:
         def interrupted(db):
             migration(db)
             raise RuntimeError("interrupted upgrade")
 
-        patch.setattr(account_registry, "migrate_embeddings", interrupted)
+        patch.setattr(account_registry, "migrate_discovery", interrupted)
         with pytest.raises(RuntimeError, match="interrupted"):
             registry.check_schema()
     with registry._connect(read_only=True) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (7,)
-        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (4,)
+        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (6,)
 
     registry.check_schema()
     warm = service(lambda *_: pytest.fail("upgrade billed provider"))
@@ -221,16 +225,22 @@ def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path
     held = update_embeddings(registry, "owner", account, mixed["binding"], "review-upgrade")["held_inputs"]
     assert held == [f"{PROFILE}:{disputed}"]
     update_embeddings(registry, "owner", account, mixed["binding"], "resolve-upgrade", discarded=held)
-    with registry._connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (0,)
-        db.execute("""INSERT INTO index_embeddings (scope, hash, profile, generation, completed)
-                      SELECT scope, hash, ?, 1, 1 FROM index_content""", (PROFILE,))
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_embeddings'").fetchone() is None
+        queue = db.execute("SELECT scope, hash, priority, turn FROM index_embedding_priority ORDER BY scope, turn").fetchall()
+        expected = [inputs[1][0], inputs[0][0]]
+        if with_priority:
+            expected.append(inputs[2][0])
+        assert len(queue) == 2 * len(expected)
+        assert [(row[1], row[2:]) for row in queue[:len(expected)]] == [
+            (key, (2, i)) for i, key in enumerate(expected, 1)
+        ]
     registry.check_schema()
     assert warm.ensure_embeddings(**mixed, candidates=inputs) == (
-        {inputs[1][0]: "reused"}, {"embedding_request_uncertain"},
+        {item[0]: "reused" for item in inputs[1:]}, {"embedding_request_uncertain"},
     )
     with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (4,)
+        assert db.execute("SELECT scope, hash, priority, turn FROM index_embedding_priority ORDER BY scope, turn").fetchall() == queue
         assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("unresolved",)]
 
 
@@ -420,19 +430,30 @@ def test_workers_serialize_provider_without_holding_writer_or_pooling_content(tm
 
 
 def test_changed_generation_rejects_successful_response(tmp_path, monkeypatch):
+    from fake_imap import FakeMailboxMessage
+    from ish.registry_embeddings import selection_in_scope, set_profile
+    from test_account_indexing import IndexMailbox, run_pass
+
     registry, account = register_index_account(tmp_path, monkeypatch)
     scope = activate(registry, "owner", account)
-    item = candidate("old", "old body")
+    mailbox = IndexMailbox({"INBOX": {1: FakeMailboxMessage("old", "sender", "", "old body")}})
 
     def change_generation(profile, texts):
         with registry._connect() as db:
-            db.execute("UPDATE training_embedding_scopes SET generation=generation+1")
+            selection = selection_in_scope(db, "owner", account, scope["binding"])
+            set_profile(db, selection, profile.id)
         return vectors(profile, texts)
 
-    _, generation = training_profile_selection(registry, "owner", account, scope["binding"])
-    assert service(change_generation).ensure_embeddings(
-        **scope, candidates=[item], generation=generation,
-    ) == ({}, {"embedding_request_uncertain"})
+    def index(registry, send):
+        return run_pass(registry, account, mailbox, select_profile=training_profile_selection,
+                        ensure_embeddings=service(send).ensure_embeddings)
+
+    stale = index(registry, change_generation)
+    assert stale["issues"] == ["embedding_request_uncertain"]
+    assert stale["embeddings"] == {"pending": 1, "discovery_complete": False}
+    reopened = index(AccountRegistry(registry.path), lambda *_: pytest.fail("resent a claimed input"))
+    assert reopened["embeddings"]["pending"] == 1
+    assert reopened["embeddings"]["discovery_complete"] is True
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (1,)
         assert db.execute("SELECT COUNT(*) FROM generated_training_vectors").fetchone() == (0,)
@@ -547,16 +568,51 @@ def test_historical_repair_leaves_the_last_request_for_an_actual_arrival(tmp_pat
     assert index()["embeddings"]["created"] == 1
     with registry._connect() as db:
         db.execute("DELETE FROM generated_training_vectors")
-        # Match a completed row written before arrival priority was retired.
-        db.execute("INSERT OR REPLACE INTO index_embedding_priority SELECT scope, hash, 0 FROM index_embeddings")
     repair = index()
     assert repair["issues"] == ["embedding_rate_wait"]
-    assert repair["embeddings"] == {"created": 0, "reused": 0, "pending": 1}
+    assert repair["embeddings"].items() >= {"created": 0, "reused": 0, "pending": 1}.items()
     assert len(sent) == 1
     mailbox.append("INBOX", mail)
     arrival = index()
     assert arrival["indexed"] == 1 and arrival["issues"] == []
-    assert arrival["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
+    assert arrival["embeddings"].items() >= {"created": 1, "reused": 0, "pending": 0}.items()
     assert len(sent) == 2 and sent[0] == sent[1]
     with registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM index_embedding_priority").fetchone() == (0,)
+
+
+def test_blocked_queue_page_rotates_to_a_healthy_input_after_restart(tmp_path, monkeypatch):
+    """Keep the unresolved claim while a later input in the same lane progresses."""
+    from fake_imap import FakeMailboxMessage
+    from test_account_indexing import IndexMailbox, run_pass
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    activate(registry, "owner", account)
+    monkeypatch.setattr("ish.account_indexing._EMBEDDING_QUEUE", 1)
+    mailbox = IndexMailbox({"INBOX": {
+        number: FakeMailboxMessage("Synthetic", "sender", "", f"Body {number}") for number in (1, 2)
+    }})
+    sent = []
+
+    def embed(profile, texts):
+        sent.extend(texts)
+        if len(sent) == 1:
+            raise TimeoutError
+        return vectors(profile, texts)
+
+    def index():
+        return run_pass(
+            AccountRegistry(registry.path), account, mailbox, select_profile=training_profile_selection,
+            ensure_embeddings=EmbeddingService(embed=embed, allow_provider=True, limit=1).ensure_embeddings,
+        )
+
+    first = index()
+    assert first["embeddings"]["pending"] == 2 and not first["backlog"]
+    second = index()
+    assert second["embeddings"]["pending"] == 1 and second["backlog"]
+    assert second["embeddings"]["created"] == 1
+    third = index()
+    assert third["embeddings"]["pending"] == 1 and not third["backlog"]
+    assert len(set(sent)) == len(sent) == 2
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (1,)

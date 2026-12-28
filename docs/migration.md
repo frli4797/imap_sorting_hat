@@ -641,6 +641,10 @@ If the upgrade pauses a mailbox, [review its hold](usage.md#review-an-embedding-
 Refresh index discovery when the recorded destination settings differ from the current settings.
 Publish and check a compatible model before you enable moves.
 
+The later queue upgrade preserves compatible publications and known outstanding work.
+It restarts embedding discovery for each selected mailbox.
+Check both embedding progress fields in the [index output](usage.md#index-an-imported-account).
+
 ## Convert v0.1.1 message history offline
 
 Use the one-time converter to keep decoded content and folder evidence.

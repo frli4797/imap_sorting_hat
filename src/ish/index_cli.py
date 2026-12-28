@@ -47,7 +47,10 @@ def _poll(registry, owner, account, stopped, once, *, key_file=None, limit=0):
 
 def main(argv):
     """Expose persistent indexing, observation inspection and label confirmation."""
-    parser = argparse.ArgumentParser(prog="ish index")
+    parser = argparse.ArgumentParser(
+        prog="ish index",
+        epilog="Read embeddings.pending and embeddings.discovery_complete together to check embedding progress.",
+    )
     parser.add_argument("--registry", type=Path, default=os.environ.get("ISH_ACCOUNT_REGISTRY"),
                         required=not os.environ.get("ISH_ACCOUNT_REGISTRY"))
     parser.add_argument("--owner", required=True)

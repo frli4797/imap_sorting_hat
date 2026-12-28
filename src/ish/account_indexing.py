@@ -219,8 +219,8 @@ def _commit_window(registry, owner, account, revision, scope, name, validity, ne
             reset_generation(db, scope, name)
         for uid, message in messages.items():
             key, observation = store_observation(db, scope, name, validity, uid, message, now)
-            if not reconcile:
-                prioritize_embedding(db, scope, key, 0)
+            if observation is not None:
+                prioritize_embedding(db, scope, key, 2 if reconcile else 0)
             if arrival_after is not None and uid > arrival_after and observation is not None:
                 record_arrival(db, scope, observation, now)
         db.execute(
@@ -382,80 +382,74 @@ def _embedding_candidates(rows):
     return candidates, issues
 
 
-def _recheck_completed_embeddings(db, registry, owner, account, scope, binding, profile, generation):
-    """Recheck the least recently verified completions and reopen any stale entries."""
-    if profile not in PROFILES:
-        return set()
-    queue = (scope, profile, generation)
-    completed = db.execute(
-        f"""SELECT e.hash, c.payload FROM index_embeddings e JOIN index_content c USING (scope, hash)
-           WHERE e.scope=? AND e.profile=? AND e.generation=? AND e.completed=1 AND {_HAS_INDEXED_COPY}
-           ORDER BY e.attempted, e.hash LIMIT ?""",
-        (*queue, _EMBEDDING_RECHECK),
+def _discover_embeddings(db, registry, owner, account, scope, binding, profile, generation):
+    """Commit one raw content page and the background misses it reveals."""
+    after, complete = db.execute(
+        """SELECT discovery_after, discovery_complete FROM training_embedding_scopes
+           WHERE owner_id=? AND account_id=? AND binding=?""", (owner, account, binding),
+    ).fetchone()
+    page = db.execute(
+        f"""WITH page AS MATERIALIZED (
+               SELECT scope, hash FROM index_content WHERE scope=? AND hash>?
+               ORDER BY hash LIMIT ?
+           )
+           SELECT c.hash, input.payload, input.hash IS NOT NULL
+           FROM page c LEFT JOIN index_content input
+               ON input.scope=c.scope AND input.hash=c.hash AND {_HAS_INDEXED_COPY}
+               AND NOT EXISTS (
+                   SELECT 1 FROM index_embedding_priority p WHERE p.scope=c.scope AND p.hash=c.hash
+               )
+           ORDER BY c.hash""",
+        (scope, after or "", _EMBEDDING_RECHECK),
     ).fetchall()
-    if not completed:
-        return set()
-    candidates, issues = _embedding_candidates((key, payload, 2) for key, payload in completed)
+    tail = page[-1][0] if page else None
+    more = tail is not None and db.execute(
+        "SELECT 1 FROM index_content WHERE scope=? AND hash>? LIMIT 1", (scope, tail),
+    ).fetchone()
+    cursor = tail if more else None
+    finished = complete or not more
+    if (cursor, finished) != (after, complete):
+        db.execute(
+            """UPDATE training_embedding_scopes SET discovery_after=?, discovery_complete=?
+               WHERE owner_id=? AND account_id=? AND binding=?""",
+            (cursor, finished, owner, account, binding),
+        )
+    candidates, issues = _embedding_candidates((key, payload, 2) for key, payload, check in page if check)
     verified, inspection_issues = EmbeddingService().inspect_indexed(
         db, registry, owner, account, binding, PROFILES[profile], generation, candidates,
     )
-    issues.update(inspection_issues)
-    newest, = db.execute(
-        """SELECT MAX(attempted) FROM index_embeddings
-           WHERE scope=? AND profile=? AND generation=? AND completed=1""", queue,
-    ).fetchone()
-    # Advance verified entries even when the clock stands still or moves backwards.
-    checked = max(time.time(), newest + .001)
-    db.executemany(
-        """UPDATE index_embeddings SET completed=?, attempted=COALESCE(?, attempted)
-           WHERE scope=? AND profile=? AND generation=? AND hash=?""",
-        ((key in verified, checked if key in verified else None, *queue, key) for key, _ in completed),
-    )
-    # New arrivals already reopened their own completion before this recheck.
-    db.executemany(
-        "DELETE FROM index_embedding_priority WHERE scope=? AND hash=? AND priority=0",
-        ((scope, key) for key, _ in completed),
-    )
-    return issues
+    for key, _, check in page:
+        if check and key not in verified:
+            prioritize_embedding(db, scope, key, 2)
+    return issues | inspection_issues
 
 
 def _process_embeddings(registry, owner, account, scope, binding, revision, select_profile,
                         ensure_embeddings):
-    """Retry a bounded queue and invalidate completions when activation changes."""
+    """Advance bounded discovery and settle verified work for the current selection."""
     profile_args = registry, owner, account, binding
     selection = select_profile(*profile_args) if select_profile else None
     if not selection:
-        return _embedding_counts(registry, scope, None, {}), set()
+        return _embedding_counts(registry, scope, owner, account, binding, None, {}), set()
     profile, generation = selection
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         scoped_id(db, registry, owner, account, revision=revision)
         if select_profile(*profile_args) != selection:
-            return _embedding_counts(registry, scope, None, {}), set()
-        issues = _recheck_completed_embeddings(db, registry, owner, account, scope, binding, profile, generation)
-        queue = f"""SELECT c.hash, c.payload, COALESCE(p.priority, 2) AS priority,
-                          COALESCE(e.attempted, 0) AS attempted
-                   FROM index_content c LEFT JOIN index_embeddings e
-                   ON e.scope=c.scope AND e.hash=c.hash AND e.profile=? AND e.generation=?
-                   LEFT JOIN index_embedding_priority p ON p.scope=c.scope AND p.hash=c.hash
-                   WHERE c.scope=? AND COALESCE(e.completed, 0)=0 AND {_HAS_INDEXED_COPY}"""
-        # Give each lane space in the sample so blocked inputs cannot hide another lane.
-        pending = db.execute(
-            f"""WITH pending AS ({queue})
-                SELECT hash, payload, priority FROM (
-                    SELECT * FROM pending WHERE priority=0 ORDER BY attempted, hash LIMIT ?
-                ) UNION ALL SELECT hash, payload, priority FROM (
-                    SELECT * FROM pending WHERE priority=1 ORDER BY attempted, hash LIMIT ?
-                ) UNION ALL SELECT hash, payload, priority FROM (
-                    SELECT * FROM pending WHERE priority=2 ORDER BY attempted, hash LIMIT ?
-                )""",
-            (profile, generation, scope, POLL_EMBEDDINGS_PER_PASS, POLL_EMBEDDINGS_PER_PASS, _EMBEDDING_QUEUE),
-        ).fetchall()
-        db.executemany(
-            """INSERT INTO index_embeddings (scope, hash, profile, generation, attempted) VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(scope, hash, profile, generation) DO UPDATE SET attempted=excluded.attempted""",
-            ((scope, key, profile, generation, time.time()) for key, _, _ in pending),
-        )
+            return _embedding_counts(registry, scope, owner, account, binding, None, {}), set()
+        issues = _discover_embeddings(db, registry, owner, account, scope, binding, profile, generation)
+        pending = []
+        # Read each lane through its ordering index before joining the payloads.
+        for priority, limit in enumerate((POLL_EMBEDDINGS_PER_PASS, POLL_EMBEDDINGS_PER_PASS, _EMBEDDING_QUEUE)):
+            pending.extend(db.execute(
+                """SELECT p.hash, c.payload, p.priority
+                   FROM (SELECT * FROM index_embedding_priority WHERE scope=? AND priority=?
+                         ORDER BY turn, hash LIMIT ?) p
+                   JOIN index_content c USING (scope, hash) ORDER BY p.turn, p.hash""",
+                (scope, priority, limit),
+            ))
+        for key, _, priority in pending:
+            prioritize_embedding(db, scope, key, priority, retry=True)
     counts = dict(reused=0, created=0)
     results = {}
     if ensure_embeddings is not None:
@@ -484,30 +478,36 @@ def _process_embeddings(registry, owner, account, scope, binding, revision, sele
             scoped_id(db, registry, owner, account, revision=revision)
             if select_profile(*profile_args) == selection:
                 db.executemany(
-                    "UPDATE index_embeddings SET completed=1 WHERE scope=? AND hash=? AND profile=? AND generation=?",
-                    ((scope, key, profile, generation) for key, _ in completed),
-                )
-                db.executemany(
                     "DELETE FROM index_embedding_priority WHERE scope=? AND hash=?",
                     ((scope, key) for key, _ in completed),
                 )
                 for _, result in completed:
                     counts[result] += 1
     current = select_profile(*profile_args)
-    return _embedding_counts(registry, scope, current, counts if current == selection else {}), issues
+    return _embedding_counts(registry, scope, owner, account, binding, current, counts if current == selection else {}), issues
 
 
-def _embedding_counts(registry, scope, selection, counts):
-    """Count work still pending after the bounded exact-input checks."""
-    profile, generation = selection or (None, None)
+def _embedding_counts(registry, scope, owner, account, binding, selection, counts):
+    """Report known outstanding indexed keys and whether the first sweep finished."""
     with registry._connect(read_only=True) as db:
-        count, = db.execute(
-            f"""SELECT COUNT(*) FROM index_content c WHERE c.scope=? AND {_HAS_INDEXED_COPY}
-                AND NOT EXISTS (SELECT 1 FROM index_embeddings e WHERE e.scope=c.scope AND e.hash=c.hash
-                                AND e.profile=? AND e.generation=? AND e.completed=1)""",
-            (scope, profile, generation),
-        ).fetchone()
-    return counts | {"pending": count}
+        db.execute("BEGIN")
+        observed = None
+        if selection is not None:
+            observed = db.execute(
+                """SELECT discovery_complete FROM training_embedding_scopes
+                   WHERE owner_id=? AND account_id=? AND binding=? AND active_profile=? AND generation=?
+                   AND upgrade_hold=0""",
+                (owner, account, binding, *selection),
+            ).fetchone()
+        if observed is not None:
+            complete, = observed
+            count, = db.execute("SELECT COUNT(*) FROM index_embedding_priority WHERE scope=?", (scope,)).fetchone()
+        else:
+            complete = False
+            count, = db.execute(
+                f"SELECT COUNT(*) FROM index_content c WHERE c.scope=? AND {_HAS_INDEXED_COPY}", (scope,),
+            ).fetchone()
+    return counts | {"pending": count, "discovery_complete": bool(complete)}
 
 
 def embedding_adapter(*, key_file=None, limit=0):
@@ -523,6 +523,7 @@ def retry_unreadable(registry, owner, account):
     """Re-enable bounded reads of quarantined messages after operator intervention."""
     service = AccountConfigurationService(registry)
     service.authorize(owner, account)
+    registry.check_schema()
     with service.operation_lock("index-pass", account), registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         initialize_library(db)

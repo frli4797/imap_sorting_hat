@@ -566,7 +566,7 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(move_fixture):
     downgrade_to_v1(fixture.registry)
     app = create_app(fixture.registry.path, secure_cookie=False)
     with fixture.registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == claims
         assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0
