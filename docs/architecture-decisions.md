@@ -314,7 +314,8 @@ Routine prediction must never compare historical vectors or select a winner by s
 
 **Simplification requirement.** A separate recovery workflow duplicates cache decisions and makes them harder to test.
 Remove the superseded production paths and their dedicated tests together.
-The [PR 5 acceptance criteria](roadmap.md#pr-5-acceptance-criteria) require a meaningful net reduction in both production code and test code.
+[#69](https://github.com/frli4797/imap_sorting_hat/pull/69) unified registry embedding generation and reuse.
+The [original acceptance criteria](https://github.com/frli4797/imap_sorting_hat/blob/928de6910ebbc7c3f35322644848ab6cef5429d8/docs/roadmap.md#pr-5-acceptance-criteria) required a meaningful reduction in both production and test code.
 
 **Replacement policy for the redesign**
 

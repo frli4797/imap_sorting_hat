@@ -6,11 +6,6 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### PR 5. Simplify embedding management
-
-Review [draft #69](https://github.com/frli4797/imap_sorting_hat/pull/69) against the [PR 5 acceptance criteria](#pr-5-acceptance-criteria).
-Test converter replay and imported history with the indexed registry.
-
 ### Simplify embeddings and training before production migration
 
 Complete the [registry redesign](architecture-decisions.md#preserve-training-history-for-each-account) and verify recovery before production migration.
@@ -19,8 +14,8 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
 - Use [mailbox observations](architecture-decisions.md#handle-identical-messages-and-vectors) as training examples. Accept occasional duplicates.
   Agree on the time limit for [inferring corrections](architecture-decisions.md#learn-from-unambiguous-folder-changes).
   Check how often normal indexing can verify both folders within that limit.
-- Apply the [decision to exclude v0.1.1 embeddings](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades).
-  Identify any account, model or pending request that depends on the current archive workflow.
+- Check for [embedding upgrade holds](usage.md#review-an-embedding-upgrade-hold) before migration.
+  Keep affected mailboxes paused until the operator resolves the disputed inputs.
 - Identify the authoritative records for later corrections and unresolved provider or move claims.
   Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Define when the first model can train. Handle folders with too few independent input groups for evaluation.
@@ -51,14 +46,13 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after the [offline history converter](migration.md#convert-v011-message-history-offline).
-The step numbers indicate the proposed PR order.
-
-Complete [PR 5b](#pr-5b-review-and-simplify-persistence) after [PR 5](#pr-5-simplify-embedding-management) and before starting PR 6.
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
+Complete [PR 5b](#pr-5b-review-and-simplify-persistence) before starting PR 6.
 
 #### PR 5b. Review and simplify persistence
 
-Start from the merged PR 5 revision. Apply the [decision on stored facts](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
+Use the registry after [#69](https://github.com/frli4797/imap_sorting_hat/pull/69) as the baseline.
+Apply the [decision on stored facts](architecture-decisions.md#give-each-stored-fact-one-source-of-truth).
 Keep the current training selection and correction rules throughout this step.
 
 1. Compare fresh and upgraded registries with the same features enabled. Count the standalone cache separately.
@@ -91,38 +85,13 @@ Verify that unresolved provider and move claims survive without automatic retrie
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 
-**Checks for the transition**
+**PR 6 checks**
 
-- **PR 5.** Switch all embedding readers and writers together. Preserve the existing label rules until PR 6.
-- **PR 6.** Replace the old label rules and their obsolete tests together.
-  Verify that learning an eligible label requires no inferred move.
-  Verify that a correction affects only the linked observations and survives a restart without duplication.
-  Keep identical inputs together across training, threshold selection and final evaluation.
-  Agree on minimum evidence per folder before publication.
-
-#### PR 5 acceptance criteria
-
-Review the implementation against the [embedding flow diagram](architecture-decisions.md#target-embedding-flow).
-**PR 5 must simplify both production code and tests.** Require a meaningful net reduction in each while preserving the safeguards below.
-
-- **Production code.** Retire `embedding_recovery.py` in its current form.
-  Remove legacy vector lookup, approval and activation, audit reconstruction, historical vector comparisons and the separate regeneration workflow.
-  Keep one cache, validation rule and authorized generation path for indexed and imported messages.
-- **Test code.** Delete tests and fixtures specific to retired paths. Consolidate duplicate setups around the production flow.
-  Keep a regression for each distinct failure or safety boundary. Use small synthetic inputs except for capacity tests.
-- **Review evidence.** Apply the [complexity review](architecture-decisions.md#review-complexity-against-business-value) to the PR base and head.
-  Report additions, deletions and net lines separately for production and tests, including fixtures.
-  Trace a profile change through generation, training and prediction. Identify retired dependencies, stored state and operator recovery steps.
-  Compare provider requests and restart behavior. Show which tests still cover each safeguard.
-  Moving code between files or compressing formatting does not count.
-
-Verify these outcomes offline with a simulated provider before merge.
-
-1. Reuse valid vectors across training, Preview and automatic sorting. Verify that a warm restart or label change alone triggers no provider requests.
-2. Exercise initial generation, repair and full regeneration through the same path. Preserve messages, labels and corrections.
-3. Check owner, account, mailbox and profile isolation. Reject stale models and move approvals.
-4. Verify that indexing permission alone cannot send imported history. Enforce request limits, cooldowns and arrival priority.
-5. Preserve outstanding claims across restarts. Verify that uncertain provider requests and mailbox moves are never repeated automatically.
+- Replace the old label rules and their obsolete tests together.
+- Verify that learning an eligible label requires no inferred move.
+- Verify that a correction affects only the linked observations and survives a restart without duplication.
+- Keep identical inputs together across training, threshold selection and final evaluation.
+- Agree on minimum evidence per folder before publication.
 
 ### Verify unattended sorting after the redesign
 
