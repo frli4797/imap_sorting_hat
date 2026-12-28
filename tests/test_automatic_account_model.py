@@ -1,7 +1,6 @@
 """Offline publication-to-automatic-sorter regressions."""
 
 import hashlib
-import json
 from copy import deepcopy
 
 import pytest
@@ -125,43 +124,16 @@ def test_poll_interval_keeps_publication_and_training_due_time(tmp_path, monkeyp
     assert due["published_at"] == 86_500 and due["publication"] != report["publication"]
 
 
-@pytest.mark.parametrize("override_before_upgrade", [False, True])
-def test_v2_publication_reused_when_compatible(tmp_path, monkeypatch, capsys, override_before_upgrade):
-    """Keep #55's artifact, report and schedule when the index proves compatibility."""
-
-    from test_account_indexing import run_pass
-
+@pytest.mark.parametrize("version", [2, 3])
+def test_pre_cutover_models_cannot_authorize_prediction(tmp_path, monkeypatch, capsys, version):
+    """Reject earlier publications before opening a mailbox or loading a model."""
     registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36, configure=enable)
-    trainer = AccountTraining(registry, "owner", account, clock=lambda: 100)
-    report = trainer.run()
-    revision = trainer.config.resolve("owner", account).revision
-    manifest = dict(report["compatibility"], version=2, revision=revision)
-    legacy = dict(report, compatibility=manifest)
+    trainer = AccountTraining(registry, "owner", account)
+    assert trainer.run()["status"] == "published"
     with registry._connect() as db:
-        db.execute("UPDATE index_folders SET revision=?", (revision,))
-        db.execute("UPDATE account_training_models SET compatibility=?, report=?", (json.dumps(manifest), json.dumps(legacy)))
-        artifact, = db.execute("SELECT model FROM account_training_models").fetchone()
-
-    assert trainer.report() == legacy
-    mailbox = synthetic_mailbox()
-    if override_before_upgrade:
-        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.85")
-        assert trainer.report() == {"status": "no_compatible_model"}
-        # Match the synthetic mailbox's high-water marks before refreshing its discovery.
-        with registry._connect() as db:
-            db.execute("UPDATE index_folders SET newest=1, history=1")
-        assert run_pass(registry, account, mailbox)["status"] == "complete"
-    else:
-        trainer.config.update("owner", account, revision, {"poll_interval_seconds": 60})
-        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.85")
-    assert trainer.report() == legacy
-    assert trainer.run() == {"status": "not_due", "next_at": 86_500}
-    mailbox.login = mailbox.shutdown = lambda *args: None
-    monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", lambda *args, **kwargs: mailbox)
-    result = run_account(registry, "owner", account, now=101)
-    assert result["model_publication"] == report["publication"]
-    with registry._connect() as db:
-        assert db.execute("SELECT model FROM account_training_models").fetchone() == (artifact,)
-        db.execute("UPDATE account_training_models SET compatibility=json_set(compatibility, '$.numpy', 'wrong')")
+        db.execute("UPDATE account_training_models SET compatibility=json_set(compatibility, '$.version', ?)",
+                   (version,))
+    monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", lambda *_: pytest.fail("opened IMAP"))
+    monkeypatch.setattr("ish.automatic_model.joblib.load", lambda *_: pytest.fail("loaded old model"))
     assert trainer.report() == {"status": "no_compatible_model"}
-    assert run_account(registry, "owner", account, now=161)["status"] == "model_incompatible"
+    assert run_account(registry, "owner", account, now=101)["status"] == "model_incompatible"

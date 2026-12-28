@@ -1,17 +1,24 @@
 """Offline behavior checks for batched embeddings and persistent provider limits."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import pickle
+import sqlite3
 from threading import Event
 
+import numpy as np
 import pytest
 
-from ish import provider_budget
+from ish import account_registry, provider_budget
 from ish.account_mailbox import mailbox_binding
 from ish.account_configuration import AccountConfigurationService
 from ish.account_registry import AccountRegistry
-from ish.embedding_recovery import EmbeddingService, activate_new_messages, training_profile_selection
+from ish.index_library import initialize_library, scoped_id, store_observation
 from ish.message import Message
 from ish.provider_budget import ProviderCall, ProviderRejected, ProviderResponse
+from ish.registry_embeddings import (
+    EmbeddingService, activate_new_messages, training_profile_selection, update_embeddings,
+)
 
 from test_account_indexing import register_index_account
 
@@ -27,16 +34,37 @@ def clock(monkeypatch):
     return now
 
 
-def activate(registry, owner, account):
+def activate(registry, owner, account, profile=PROFILE):
     """Activate a fresh isolated profile for a synthetic account."""
     binding = mailbox_binding(AccountConfigurationService(registry).resolve(owner, account).values)
-    activate_new_messages(registry, owner, account, binding, PROFILE)
-    return dict(registry=registry, owner=owner, account=account, binding=binding, profile=PROFILE)
+    activate_new_messages(registry, owner, account, binding, profile)
+    return dict(registry=registry, owner=owner, account=account, binding=binding, profile=profile)
+
+
+class IndexedCandidates(EmbeddingService):
+    """Provide real synthetic observations for provider scheduler fixtures."""
+
+    def ensure_embeddings(self, *, registry, owner, account, candidates, **options):
+        with registry._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            initialize_library(db)
+            scope, snapshot = scoped_id(db, registry, owner, account, create=True)
+            db.execute("""INSERT OR IGNORE INTO index_folders (scope, name, revision, eligible, listed)
+                          VALUES (?, 'fixture', ?, 0, 0)""",
+                       (scope, snapshot.revision))
+            uid, = db.execute("SELECT COALESCE(MAX(uid), 0) FROM index_observations WHERE scope=?", (scope,)).fetchone()
+            for key, message, _ in candidates:
+                exists = db.execute("SELECT 1 FROM index_observations WHERE scope=? AND hash=?", (scope, key)).fetchone()
+                if exists is None:
+                    uid += 1
+                    assert store_observation(db, scope, "fixture", 1, uid, message, 0)[0] == key
+        return super().ensure_embeddings(registry=registry, owner=owner, account=account,
+                                         candidates=candidates, **options)
 
 
 def service(send, *, credential="synthetic", limit=64):
     """Use the production scheduler with a fake provider."""
-    return EmbeddingService(prepare=lambda *_: ProviderCall(credential, send), allow_provider=True, limit=limit)
+    return IndexedCandidates(prepare=lambda *_: ProviderCall(credential, send), allow_provider=True, limit=limit)
 
 
 def candidate(subject, body, priority=2):
@@ -103,6 +131,171 @@ def test_rate_reserve_and_token_bound_across_accounts(tmp_path, monkeypatch, clo
     assert issues == {"embedding_input_too_large"} and requested == ["a" * 10]
     clock[0] += 60
     assert service(embed).ensure_embeddings(**second, candidates=inputs[2:])[0] == {inputs[2][0]: "created"}
+
+
+def test_damaged_generated_vector_is_repaired_once(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    item = candidate("arrival", "new", 0)
+    sends = []
+
+    def embed(profile, texts):
+        sends.extend(texts)
+        return vectors(profile, texts)
+
+    assert service(embed).ensure_embeddings(**scope, candidates=[item]) == ({item[0]: "created"}, set())
+    with registry._connect() as db:
+        db.execute("UPDATE generated_training_vectors SET vector=?", (b"damaged",))
+
+    scope["registry"] = AccountRegistry(registry.path)
+    assert service(embed).ensure_embeddings(**scope, candidates=[item]) == ({item[0]: "created"}, set())
+    assert service(embed).ensure_embeddings(**scope, candidates=[item]) == ({item[0]: "reused"}, set())
+    assert sends == ["new", "new"]
+
+
+def test_stale_repair_response_cannot_overwrite_a_new_hit_or_claim(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    item = candidate("arrival", "new", 0)
+    assert service(vectors).ensure_embeddings(**scope, candidates=[item])[0]
+    with registry._connect() as db:
+        db.execute("UPDATE generated_training_vectors SET vector=?", (b"damaged",))
+
+    def raced(profile, texts):
+        healthy = np.full(profile.dimension, 0.75, dtype="<f8").tobytes()
+        with registry._connect() as db:
+            db.execute("UPDATE generated_training_vectors SET vector=?, digest=?",
+                       (healthy, hashlib.sha256(healthy).hexdigest()))
+            db.execute("UPDATE embedding_claims SET token='newer-claim'")
+        return vectors(profile, texts)
+
+    assert service(raced).ensure_embeddings(**scope, candidates=[item]) == ({}, {"embedding_request_uncertain"})
+    assert service(lambda *_: pytest.fail("billed again")).ensure_embeddings(**scope, candidates=[item]) == (
+        {item[0]: "reused"}, set(),
+    )
+    with registry._connect(read_only=True) as db:
+        raw, = db.execute("SELECT vector FROM generated_training_vectors").fetchone()
+        assert np.all(np.frombuffer(raw, dtype="<f8") == 0.75)
+        assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("newer-claim",)]
+
+
+def test_upgrade_holds_only_a_mixed_mailbox_and_resets_completions_once(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    _, other = register_index_account(tmp_path, monkeypatch, owner="other", username="other@example.test")
+    mixed = activate(registry, "owner", account)
+    ordinary = activate(registry, "other", other)
+    inputs = [candidate("disputed", "old"), candidate("valid sibling", "valid")]
+    assert service(vectors).ensure_embeddings(**mixed, candidates=inputs)[0]
+    assert service(vectors).ensure_embeddings(**ordinary, candidates=inputs)[0]
+    disputed = hashlib.sha256(b"old").hexdigest()
+    with registry._connect() as db:
+        db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
+        db.execute("PRAGMA user_version=7")
+        db.execute("CREATE TABLE training_libraries (id, owner_id, account_id, binding)")
+        db.execute("INSERT INTO training_libraries VALUES ('mixed', 'owner', ?, ?)", (account, mixed["binding"]))
+        db.execute("CREATE TABLE archive_embedding_attestations (library_id, profile, input_digest)")
+        db.execute("INSERT INTO archive_embedding_attestations VALUES ('mixed', ?, ?)", (PROFILE, disputed))
+        db.execute("""INSERT INTO embedding_claims (scope_id, profile, input_digest, token)
+                      SELECT id, active_profile, ?, 'unresolved' FROM training_embedding_scopes WHERE account_id=?""",
+                   (disputed, account))
+        db.execute("""INSERT INTO index_embeddings (scope, hash, profile, generation, completed)
+                      SELECT scope, hash, ?, 1, 1 FROM index_content""", (PROFILE,))
+
+    migration = account_registry.migrate_embeddings
+    with monkeypatch.context() as patch:
+        def interrupted(db):
+            migration(db)
+            raise RuntimeError("interrupted upgrade")
+
+        patch.setattr(account_registry, "migrate_embeddings", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            registry.check_schema()
+    with registry._connect(read_only=True) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (4,)
+
+    registry.check_schema()
+    warm = service(lambda *_: pytest.fail("upgrade billed provider"))
+    assert not warm.ensure_embeddings(**mixed, candidates=inputs)[0]
+    assert set(warm.ensure_embeddings(**ordinary, candidates=inputs)[0].values()) == {"reused"}
+    held = update_embeddings(registry, "owner", account, mixed["binding"], "review-upgrade")["held_inputs"]
+    assert held == [f"{PROFILE}:{disputed}"]
+    update_embeddings(registry, "owner", account, mixed["binding"], "resolve-upgrade", discarded=held)
+    with registry._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (0,)
+        db.execute("""INSERT INTO index_embeddings (scope, hash, profile, generation, completed)
+                      SELECT scope, hash, ?, 1, 1 FROM index_content""", (PROFILE,))
+    registry.check_schema()
+    assert warm.ensure_embeddings(**mixed, candidates=inputs) == (
+        {inputs[1][0]: "reused"}, {"embedding_request_uncertain"},
+    )
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_embeddings").fetchone() == (4,)
+        assert db.execute("SELECT token FROM embedding_claims").fetchall() == [("unresolved",)]
+
+
+def test_indexed_only_v7_registry_reopens_without_an_archive_library(tmp_path, monkeypatch):
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    item = candidate("cached", "warm")
+    assert service(vectors).ensure_embeddings(**scope, candidates=[item])[0]
+    with registry._connect() as db:
+        db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
+        db.execute("CREATE TABLE archive_embedding_attestations (library_id, profile, input_digest)")
+        db.execute("PRAGMA user_version=7")
+    registry.check_schema()
+    registry.check_schema()
+    assert service(lambda *_: pytest.fail("upgrade billed provider")).ensure_embeddings(**scope, candidates=[item]) == (
+        {item[0]: "reused"}, set(),
+    )
+
+
+def test_history_fill_shares_cache_and_requires_separate_permission(tmp_path, monkeypatch, capsys):
+    from ish.message_library import message_library
+    from test_training_library import DESTINATIONS, LEGACY_SCHEMA, command
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    scope = activate(registry, "owner", account)
+    shared = candidate("shared", "indexed and retained")
+    history = candidate("retained", "only in history")
+    source = tmp_path / "cache.sqlite"
+    with sqlite3.connect(source) as db:
+        db.executescript(LEGACY_SCHEMA)
+        for uid, (key, message, _) in enumerate((shared, history), 1):
+            db.execute("INSERT INTO messages_content VALUES (?, ?, ?, ?, ?)",
+                       (key, message.from_addr, message.to_addr, message.subject, message.body))
+            db.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[0], uid, key))
+            db.execute("INSERT INTO embeddings VALUES (?, ?)", (key, pickle.dumps([0.75] * 1536)))
+    assert command(registry, account, source) == 0
+    capsys.readouterr()
+    sends = []
+
+    def send(profile, texts):
+        sends.append(texts)
+        return vectors(profile, texts)
+
+    ordinary = service(send)
+    assert ordinary.ensure_embeddings(**scope, candidates=[shared])[0] == {shared[0]: "created"}
+    paid = EmbeddingService(embed=send, allow_provider=True, limit=2)
+    assert paid.ensure_embeddings(**scope, candidates=[history]) == ({}, {"embedding_cache_invalid"})
+    assert sends == [[shared[1].body]]
+
+    def fill():
+        return EmbeddingService(embed=send, allow_provider=True, limit=2).fill(
+            scope["registry"], "owner", account, scope["binding"], PROFILE, "history", "", 2,
+        )
+
+    result = fill()
+    assert (result["created"], result["reused"], result["pending"]) == (1, 1, 0)
+    assert sends == [[shared[1].body], [history[1].body]]
+    with registry._connect() as db:
+        db.execute("UPDATE training_labels SET folder=? WHERE msg_hash=?", (DESTINATIONS[1], history[0]))
+    scope["registry"] = AccountRegistry(registry.path)
+    assert fill()["reused"] == 2 and len(sends) == 2
+    preserved = list(message_library(registry, "owner", account))
+    assert update_embeddings(registry, "owner", account, scope["binding"], "rebuild") == {"invalidated": 2}
+    assert fill()["created"] == 2 and len(sends) == 3
+    assert list(message_library(registry, "owner", account)) == preserved
 
 
 def test_rejection_retries_after_restart_and_retry_after(tmp_path, monkeypatch, clock):
@@ -272,11 +465,8 @@ def test_profile_text_above_the_byte_bound_uses_offline_token_count(tmp_path, mo
     import socket
 
     registry, account = register_index_account(tmp_path, monkeypatch)
-    scope = activate(registry, "owner", account)
     profile = f"openai/body-only-8192/{model}/v1"
-    if profile != PROFILE:
-        activate_new_messages(registry, "owner", account, scope["binding"], profile)
-        scope["profile"] = profile
+    scope = activate(registry, "owner", account, profile)
 
     def reject_network(*_):
         pytest.fail("token counting opened a network connection")

@@ -11,8 +11,7 @@ from .account_mailbox import account_connection, discover_folders, mailbox_bindi
 from .automatic_model import load_model
 from .automatic_prediction import score_sources
 from .folders import mailbox_name_key
-from .index_library import discovery_keys, scoped_id
-from .message import Message
+from .index_library import decode_stored_message, discovery_keys, scoped_id
 from .move_apply import StaleMove, verify_training_folders
 from .move_store import MAX_SELECTION, MoveStore
 from .preview_review import EXCERPT_CHARACTERS, HEADER_CHARACTERS, _compact
@@ -41,26 +40,32 @@ def _page(db, scope, snapshot, after):
         (*discovery_keys(snapshot), scope),
     ).fetchall()
     unreadable_rows = (
-        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable'
+        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable', NULL
            FROM index_unreadable WHERE scope=?""" if has_unreadable else ""
     )
     gap_scopes = (scope, scope) if has_unreadable else (scope,)
     rows = db.execute(
         f"""WITH copies AS (
-            SELECT o.folder, o.validity, o.uid, c.payload, o.absent, NULL AS gap
+            SELECT o.folder, o.validity, o.uid, c.payload, o.absent, NULL AS gap, c.hash
             FROM index_observations o JOIN index_content c USING (scope, hash)
             WHERE o.scope=?
             UNION ALL
-            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large' FROM index_gaps WHERE scope=?
+            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large', NULL FROM index_gaps WHERE scope=?
             {unreadable_rows}
         )
-        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid, c.gap
+        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid, c.gap, c.hash
         FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
         WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
         ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
         (scope, *gap_scopes, scope, *after, MAX_SELECTION + 1),
     ).fetchall()
-    return rows, folders
+    decoded = []
+    for folder, validity, uid, payload, absent, newest, disappeared, rowid, gap, key in rows:
+        message = decode_stored_message(key, payload, uid) if gap is None else None
+        if gap is None and message is None:
+            gap = "index_pending"
+        decoded.append((folder, validity, uid, message, absent, newest, disappeared, rowid, gap))
+    return decoded, folders
 
 
 def _live_inputs(config, deadline, model, rows):
@@ -93,7 +98,7 @@ def _live_inputs(config, deadline, model, rows):
             if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
                 raise PreviewError("uidvalidity_unavailable")
             current_folders[key] = (validity, newest)
-            for _, generation, uid, payload, _, _, _, _, gap in page:
+            for _, generation, uid, message, _, _, _, _, gap in page:
                 identity = (key, generation, uid)
                 if uid not in matched:
                     reasons[identity] = "index_stale"
@@ -108,15 +113,15 @@ def _live_inputs(config, deadline, model, rows):
                 elif any(flag.upper() == b"\\SEEN" for flag in flags[uid]):
                     reasons[identity] = "message_read"
                 else:
-                    sources.append((name, generation, uid, Message(uid, *json.loads(payload))))
+                    sources.append((name, generation, uid, message))
         for key, page in by_folder.items():
             reasons.update({(key, validity, uid): "index_stale" for _, validity, uid, *_ in page})
     return sources, reasons, {mailbox_name_key(name) for name in folders.move_targets}, current_folders
 
 
-def _review(payload):
+def _review(message):
     """Return bounded text fields from the indexed message."""
-    sender, _, subject, body = json.loads(payload)
+    sender, subject, body = message.from_addr, message.subject, message.body
     return {
         "sender": _compact(sender or "", HEADER_CHARACTERS),
         "subject": _compact(subject or "", HEADER_CHARACTERS),

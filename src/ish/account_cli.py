@@ -25,6 +25,29 @@ class ClientError(Exception):
     """Report a safe account API error to the command-line caller."""
 
 
+def _run_embeddings(registry, args):
+    """Run a bound embedding operation with authorization limited to one fill page."""
+    from .embedding_compatibility import PROFILES
+    from .registry_embeddings import (
+        EmbeddingService, activate_new_messages, current_training_binding, openai_provider, update_embeddings,
+    )
+
+    registry.check_schema()
+    scope = registry, args.owner, args.account
+    action = args.embedding_action
+    if action == "binding":
+        return {"binding": current_training_binding(*scope)}
+    if action in ("activate-new", "fill", "acknowledge-uncertain") and args.profile not in PROFILES:
+        raise ValueError("Select an existing embedding profile with --profile.")
+    if action == "activate-new":
+        return activate_new_messages(*scope, args.binding, args.profile)
+    if action == "fill":
+        service = EmbeddingService(prepare=openai_provider(args.key_file), allow_provider=True, limit=args.limit)
+        return service.fill(*scope, args.binding, args.profile, args.source, args.after, args.limit)
+    return update_embeddings(*scope, args.binding, action, profile=args.profile,
+                             kept=getattr(args, "keep_input", ()), discarded=getattr(args, "discard_input", ()))
+
+
 def _part(value):
     """Encode an identifier without accepting a relative path segment."""
     if value in ("", ".", "..") or "/" in value or "\\" in value:
@@ -244,32 +267,31 @@ def main(argv: list[str]) -> int:
     training.add_argument("--embedding-profile", help="Structured profile to check for immediate reuse")
     training.add_argument("--dry-run", action="store_true", help="Reconcile the import without writing files")
 
-    recovery = commands.add_parser("training-embeddings", help="Assess and verify training snapshot embeddings")
+    recovery = commands.add_parser("training-embeddings", help="Manage verified registry embeddings")
     for option in ("owner", "account"):
         recovery.add_argument(f"--{option}", required=True)
-    recovery.add_argument("--snapshot")
     recovery.add_argument("--profile")
-    operations = recovery.add_subparsers(dest="recovery_action", required=True)
-    operations.add_parser("assess", help="Count vectors without writes or provider calls")
-    verify = operations.add_parser("verify", help="Attest selected archived records from historical evidence")
-    verify.add_argument("--evidence", type=Path, required=True)
-    operations.add_parser("activate", help="Check eligible vectors and select this profile")
+    operations = recovery.add_subparsers(dest="embedding_action", required=True)
     operations.add_parser("binding", help="Show the current mailbox binding offline")
-    activate_new = operations.add_parser("activate-new", help="Select a profile for new content only")
-    activate_new.add_argument("--binding", required=True)
     for operation, description in (
-        ("deactivate", "Clear activation and preserve evidence"),
-        ("revoke", "Clear activation and withdraw archive attestations"),
+        ("activate-new", "Select the initial profile"),
+        ("acknowledge-uncertain", "Allow retry after reviewing possible charges"),
+        ("rebuild", "Invalidate the current derived vectors and publication"),
+        ("review-upgrade", "List input references on an upgrade hold"),
+        ("resolve-upgrade", "Apply reviewed dispositions to a mailbox upgrade hold"),
+        ("fill", "Fill a bounded page of indexed or imported inputs"),
     ):
         command = operations.add_parser(operation, help=description)
-        command.add_argument("--binding")
-    acknowledge = operations.add_parser("acknowledge-uncertain", help="Allow retry after reviewing possible charges")
-    acknowledge.add_argument("--binding", required=True)
-    reembed = operations.add_parser("reembed", help="Stage new vectors from retained content")
-    reembed.add_argument("--allow-provider", action="store_true", required=True)
-    reembed.add_argument("--key-file", type=Path, help="Override the sealed account embedding credential")
-    reembed.add_argument("--limit", type=int, required=True)
-    reembed.add_argument("--batch-size", type=int, default=16)
+        command.add_argument("--binding", required=True)
+    resolve = operations.choices["resolve-upgrade"]
+    resolve.add_argument("--keep-input", action="append", default=[])
+    resolve.add_argument("--discard-input", action="append", default=[])
+    fill = operations.choices["fill"]
+    fill.add_argument("--source", required=True, choices=("indexed", "history"))
+    fill.add_argument("--allow-provider", action="store_true", required=True)
+    fill.add_argument("--key-file", type=Path, help="Override the sealed account embedding credential")
+    fill.add_argument("--limit", type=int, required=True, choices=range(1, 21), metavar="1–20")
+    fill.add_argument("--after", default="", help="Continue at the next_after value from a previous page")
 
     rotate = commands.add_parser("rotate-embedding-key", help="Replace the embedding key of one imported account")
     rotate.add_argument("--owner", required=True)
@@ -327,9 +349,7 @@ def main(argv: list[str]) -> int:
                 return 1
             print(json.dumps(result))
         elif args.action == "training-embeddings":
-            from .embedding_recovery import run_recovery
-
-            print(json.dumps(run_recovery(registry, args)))
+            print(json.dumps(_run_embeddings(registry, args)))
         elif args.action == "rotate-embedding-key":
             service = AccountConfigurationService(registry)
             service.rotate_embedding_key(args.owner, args.account, args.key_file)

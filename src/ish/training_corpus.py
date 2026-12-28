@@ -8,10 +8,10 @@ import numpy as np
 
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
-from .embedding_recovery import ConflictingVectors, _candidate, _scope
 from .index_library import discovery_keys, scoped_id
 from .message_library import examples_in_library
-from .training_library import TrainingConflict, archive_library
+from .registry_embeddings import Selection, cached_vector, selection_in_scope
+from .training_library import archive_library
 
 
 @dataclass(frozen=True)
@@ -20,11 +20,10 @@ class TrainingScope:
 
     binding: str
     revision: str
-    selection: tuple | None
+    selection: Selection | None
     destinations: tuple[str, ...]
     generations: dict[str, int]
     index: int | None
-    archive: tuple | None
 
 
 def resolve_scope(db, registry, owner, account):
@@ -36,9 +35,8 @@ def resolve_scope(db, registry, owner, account):
            FROM index_folders WHERE scope=? AND revision IN (?, ?)
            AND eligible=1 AND listed=1 ORDER BY name""", (index, *discovery_keys(settings)),
     ))
-    selection = _scope(db, owner, account, binding)
-    archive = archive_library(db, owner, account, binding) if selection and selection.archive_enabled else None
-    scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index, archive)
+    selection = selection_in_scope(db, owner, account, binding)
+    scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index)
     return scope, index, settings
 
 
@@ -55,19 +53,6 @@ def _label_exclusion(example, corrected, destinations):
     return None
 
 
-def _missing_vector_reason(db, selection, library, example, digest):
-    """Distinguish a missing vector from incompatible evidence for this example."""
-    other = db.execute(
-        "SELECT 1 FROM generated_training_vectors WHERE scope_id=? AND input_digest=? LIMIT 1",
-        (selection.id, digest),
-    ).fetchone()
-    archived = library and db.execute(
-        "SELECT 1 FROM training_embeddings WHERE library_id=? AND msg_hash=? LIMIT 1",
-        (library, example.key),
-    ).fetchone()
-    return "incompatible_vector" if other or archived else "missing_vector"
-
-
 def collect(db, owner, account, scope, index, settings):
     """Count all rows and select at most one label and vector per exact provider input."""
     archived = archive_library(db, owner, account, scope.binding)
@@ -82,11 +67,7 @@ def collect(db, owner, account, scope, index, settings):
     ambiguous_keys = {item.key for item in copies if item.state == "ambiguous"} - corrected
     groups = defaultdict(list)
     selection = scope.selection
-    profile = PROFILES.get(selection.profile) if selection else None
-    if selection is None or not selection.archive_enabled:
-        if retained:
-            excluded["archive_inactive"] = len(retained)
-        retained = []
+    profile = PROFILES.get(selection.profile) if selection and not selection.held else None
     for example in retained + copies:
         reason = _label_exclusion(example, corrected, scope.destinations)
         if reason is None:
@@ -94,7 +75,7 @@ def collect(db, owner, account, scope, index, settings):
                 reason = "ambiguous"
             elif profile is None:
                 reason = "inactive_profile"
-            elif example.message.hash() != example.key or not has_embedding_input(example.message, profile):
+            elif not has_embedding_input(example.message, profile):
                 reason = "incompatible_input"
             else:
                 text, digest = embedding_input(example.message, profile)
@@ -102,7 +83,6 @@ def collect(db, owner, account, scope, index, settings):
         if reason:
             excluded[reason] += 1
 
-    active_archive = scope.archive[0] if scope.archive else None
     vectors, labels = [], []
     fingerprint = hashlib.sha256()
     for (digest, _), examples in sorted(groups.items()):
@@ -111,16 +91,9 @@ def collect(db, owner, account, scope, index, settings):
             excluded["ambiguous"] += len(examples)
             continue
         example = examples[0]
-        try:
-            selected = _candidate(db, selection.id, active_archive, profile, example.key, example.message)
-        except ConflictingVectors:
-            excluded["vector_conflict"] += len(examples)
-            continue
-        except TrainingConflict:
-            excluded["incompatible_vector"] += len(examples)
-            continue
+        selected = cached_vector(db, selection, profile, example.message)
         if selected is None:
-            excluded.update(_missing_vector_reason(db, selection, library, item, digest) for item in examples)
+            excluded["missing_vector"] += len(examples)
             continue
         if len(examples) > 1:
             excluded["duplicate_input"] += len(examples) - 1

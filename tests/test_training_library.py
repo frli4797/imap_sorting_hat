@@ -10,7 +10,6 @@ import pytest
 
 from ish.account_cli import main
 from ish.account_registry import AccountRegistry
-from ish.db import LEGACY_EMBEDDING_PROFILE, SQLiteCache
 from ish.embedding_store import EMBEDDING_INPUT_PROFILE
 from ish.message import Message
 from ish.training_library import retained_examples
@@ -129,64 +128,6 @@ def test_direct_v011_upgrade_preserves_all_rows_and_rolls_back(tmp_path, capsys)
     assert source.read_bytes() == original
 
 
-def test_profiled_cache_preserves_copies_and_selects_only_compatible_vectors(tmp_path, capsys):
-    registry = AccountRegistry(tmp_path / "registry.sqlite")
-    account = register(registry, tmp_path, "owner", "primary")
-    source = tmp_path / "profiled.sqlite"
-    cache = SQLiteCache(str(source))
-    other_profile = "structured-message-v1:text-embedding-3-small"
-    expected = {}
-    uids = {}
-    for uid in range(1, 7):
-        message = Message(uid, "sender@example.test", "", f"subject {uid}", f"body {uid}")
-        key = cache.store_message(DESTINATIONS[0], uid, message)
-        uids[uid] = key
-        if uid == 1:
-            cache.store_embedding(key, [0.125] * 1536, EMBEDDING_INPUT_PROFILE)
-            cache.store_embedding(key, [0.25] * 1536, other_profile)
-            cache.store_embedding(key, [0.75] * 1536, LEGACY_EMBEDDING_PROFILE)
-            expected[message.subject] = 0.125
-        elif uid == 2:
-            cache.store_embedding(key, np.full(1536, 0.5), EMBEDDING_INPUT_PROFILE)
-            expected[message.subject] = 0.5
-        elif uid == 3:
-            cache.store_embedding(key, np.ones(2), EMBEDDING_INPUT_PROFILE)
-        elif uid == 4:
-            cache.store_embedding(key, [0.25] * 1536, EMBEDDING_INPUT_PROFILE)
-            cache.conn.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[1], uid, key))
-        elif uid == 5:
-            cache.conn.execute("INSERT INTO folder_messages VALUES (?, ?, ?)", (DESTINATIONS[0], 50, key))
-    cache.close()
-
-    original = source.read_bytes()
-    assert command(registry, account, source, "--source-provider", "openai",
-                   "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["immediately_usable_examples"] == 2
-    assert report["preserved_examples"] == 6
-    assert report["labeled_examples"] == 5
-    assert report["records"]["embeddings"] == dict(source=6, imported=6, reused=0, unresolved=2)
-    with sqlite3.connect(source) as old, registry._connect(read_only=True) as db:
-        assert old.execute(
-            "SELECT * FROM embeddings ORDER BY msg_hash, profile"
-        ).fetchall() == db.execute(
-            """SELECT msg_hash, profile, data, source_created_at, source_updated_at
-               FROM training_embeddings ORDER BY msg_hash, profile"""
-        ).fetchall()
-        assert db.execute("SELECT COUNT(*) FROM training_observations WHERE msg_hash = ?", (uids[5],)).fetchone() == (2,)
-    items = list(retained_examples(registry, "owner", account, EMBEDDING_INPUT_PROFILE))
-    assert {item.message.subject: item.vector[0] for item in items
-            if item.vector is not None and item.state == "imported"} == expected
-    assert sum(item.state == "ambiguous" for item in items) == 1
-    assert all(item.message.uid is None for item in items)
-    assert source.read_bytes() == original
-    with registry._connect() as db:
-        db.execute("UPDATE training_labels SET state = 'ambiguous', folder = NULL WHERE msg_hash = ?", (uids[1],))
-    assert command(registry, account, source, "--source-provider", "openai",
-                   "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
-    assert json.loads(capsys.readouterr().out)["immediately_usable_examples"] == 1
-
-
 def test_bad_cache_rolls_back_partial_inserts_and_retries(tmp_path, capsys):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     account = register(registry, tmp_path, "owner", "primary")
@@ -241,25 +182,6 @@ def test_current_binding_isolates_identical_content_and_overlapping_uids(tmp_pat
     assert command(registry, a, source) == 3
 
 
-def test_pickle_with_global_is_archived_without_execution(tmp_path, capsys):
-    registry = AccountRegistry(tmp_path / "registry.sqlite")
-    account = register(registry, tmp_path, "owner", "primary")
-    source = tmp_path / "profiled.sqlite"
-    marker = tmp_path / "pickle-executed"
-
-    class Untrusted:
-        def __reduce__(self):
-            return marker.touch, ()
-
-    cache = SQLiteCache(str(source))
-    key = cache.store_message(DESTINATIONS[0], 1, Message(1, "", "", "", "synthetic"))
-    cache.store_embedding(key, Untrusted(), EMBEDDING_INPUT_PROFILE)
-    cache.close()
-    assert command(registry, account, source, "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
-    assert json.loads(capsys.readouterr().out)["immediately_usable_examples"] == 0
-    assert not marker.exists()
-
-
 def test_shelf_wrong_schema_and_empty_cache_do_not_start_empty(tmp_path, capsys):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     account = register(registry, tmp_path, "owner", "primary")
@@ -298,25 +220,3 @@ def test_repeat_and_dry_run_verify_retained_records(tmp_path, capsys, damage):
         assert "retained records" in output.err
         assert not output.out
     assert registry.path.read_bytes() == before
-
-
-def test_matching_profile_does_not_establish_provider(tmp_path, capsys):
-    registry = AccountRegistry(tmp_path / "registry.sqlite")
-    account = register(registry, tmp_path, "owner", "primary")
-    source = tmp_path / "alternate-endpoint.sqlite"
-    # The cache contains no endpoint field. A different endpoint can store
-    # the exact same profile string and vector dimensions.
-    cache = SQLiteCache(str(source))
-    key = cache.store_message(DESTINATIONS[0], 1, Message(1, "", "", "", "synthetic"))
-    cache.store_embedding(key, [0.125] * 1536, EMBEDDING_INPUT_PROFILE)
-    cache.close()
-
-    assert command(registry, account, source, "--embedding-profile", EMBEDDING_INPUT_PROFILE) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["decodable_embeddings"] == 1
-    assert report["immediately_usable_examples"] == 0
-    assert report["records"]["embeddings"]["unresolved"] == 1
-    with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT provider FROM training_embeddings").fetchone() == (None,)
-    example, = retained_examples(registry, "owner", account, EMBEDDING_INPUT_PROFILE)
-    assert example.vector is None

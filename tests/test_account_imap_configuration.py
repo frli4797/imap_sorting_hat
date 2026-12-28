@@ -14,7 +14,7 @@ import pytest
 import yaml
 from werkzeug.serving import make_server
 
-from registry_fixtures import approve, historical_preview, prepare_model, preview, proposals, request_preview
+from registry_fixtures import approve, historical_attempt, historical_preview, prepare_model, preview, proposals, request_preview
 
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
@@ -494,7 +494,6 @@ def test_v2_upgrade_never_pins_previously_unbound_legacy_login(imap_settings):
 def test_v1_ipv6_uncertain_move_cannot_redispatch(
     move_fixture, imap_settings, monkeypatch, historical_host, alias_host, spelling_changed,
 ):
-    from ish import move_apply
     from ish.account_configuration import normalize_host
 
     fixture = move_fixture
@@ -512,27 +511,15 @@ def test_v1_ipv6_uncertain_move_cannot_redispatch(
     with fixture.registry._connect() as db:
         db.execute("UPDATE legacy_imap_bindings SET host = ? WHERE account_id = ?",
                    (normalize_host(alias_host), fixture.accounts[0].id))
-    attempts = []
-
-    def lost_before_confirmation(uids, destination):
-        attempts.append(tuple(uids))
-        raise ConnectionResetError("MOVE outcome uncertain, source still visible")
-
-    fake_imap.move.side_effect = lost_before_confirmation
-
     def v1_binding(settings):
         # Exact pre-#34 algorithm. It used the original spelling, including IPv6 padding.
         identity = [historical_host.rstrip(".").lower(), settings["username"]]
         return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
-    with monkeypatch.context() as old:
-        old.setattr(move_apply, "mailbox_binding", v1_binding)
-        with fixture.app.test_client() as client:
-            old_preview = historical_preview(fixture, binding_for=v1_binding)
-            selected = [proposals(old_preview)[1]]
-            result = approve(client, fixture, old_preview, selected).json
-            assert result["items"][0]["status"] == "outcome_unknown"
-    assert attempts == [(1,)]
+    old_preview = historical_preview(fixture, binding_for=v1_binding)
+    selected = [proposals(old_preview)[1]]
+    result = historical_attempt(fixture, old_preview, 1)
+    assert result["items"][0]["status"] == "outcome_unknown"
     with fixture.registry._connect() as db:
         history = db.execute("SELECT * FROM sorting_operations").fetchall()
         dispatch = db.execute("SELECT * FROM sorting_dispatches").fetchall()
@@ -559,7 +546,7 @@ def test_v1_ipv6_uncertain_move_cannot_redispatch(
                               index=alias_index)
         assert alias_retry.status_code == 409 and alias_retry.json["code"] == "already_dispatched"
         assert approve(client, fixture, old_preview, selected).json == result
-    assert attempts == [(1,)]
+    fake_imap.move.assert_not_called()
     with fixture.registry._connect() as db:
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == dispatch
@@ -570,7 +557,7 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(move_fixture):
     with fixture.app.test_client() as client:
         before = historical_preview(fixture)
         selected = [proposals(before)[1]]
-        completed = approve(client, fixture, before, selected).json
+        completed = historical_attempt(fixture, before, 1, destination_uid=3)
         assert completed["items"][0]["status"] == "applied"
 
     with fixture.registry._connect() as db:
@@ -579,7 +566,7 @@ def test_v1_registry_upgrade_keeps_operation_history_and_claims(move_fixture):
     downgrade_to_v1(fixture.registry)
     app = create_app(fixture.registry.path, secure_cookie=False)
     with fixture.registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         assert db.execute("SELECT * FROM sorting_operations").fetchall() == history
         assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == claims
         assert db.execute("SELECT COUNT(*) FROM account_imap_configuration").fetchone()[0] == 0

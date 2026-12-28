@@ -122,6 +122,20 @@ def matches_index_content_key(key, message):
         return False
 
 
+def decode_stored_message(key, payload, uid=None):
+    """Return a decoded message only when its scoped content key still agrees."""
+    try:
+        fields = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(fields, list) or len(fields) != 4 or any(
+        value is not None and not isinstance(value, str) for value in fields
+    ):
+        return None
+    message = Message(uid, *fields)
+    return message if matches_index_content_key(key, message) else None
+
+
 def initialize_library(db):
     """Add index tables only when the explicit indexing command is used."""
     for statement in _SCHEMA:
@@ -527,11 +541,11 @@ def cached_messages(db, scope, folder, validity, newest, uids):
         return {}
     placeholders = ",".join("?" for _ in uids)
     rows = db.execute(
-        f"""SELECT o.uid, c.payload FROM index_observations o
+        f"""SELECT o.uid, c.hash, c.payload FROM index_observations o
             JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
             JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
             WHERE o.scope=? AND o.folder=? AND o.validity=? AND o.uid IN ({placeholders})
             AND f.validity=o.validity AND f.disappeared=0 AND f.newest<=?""",
         (scope, mailbox_name_key(folder), validity, *uids, newest),
     )
-    return {uid: Message(uid, *json.loads(payload)) for uid, payload in rows}
+    return {uid: decode_stored_message(key, payload, uid) for uid, key, payload in rows}

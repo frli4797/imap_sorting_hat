@@ -238,18 +238,28 @@ def move_item(registry, account, source, destination, uid):
     return store, operation, item
 
 
+def historical_placement(mailbox, store, operation, item, *, acknowledged):
+    """Replay the effects of a legacy MOVE against the synthetic mailbox."""
+    assert store.claim(operation, item)
+    mailbox.select_folder(item["source_folder"], readonly=False)
+    mailbox.move([item["uid"]], item["destination"])
+    if acknowledged:
+        uid = max(mailbox.folders[item["destination"]])
+        assert store.record(operation, item, "acknowledged", destination_uid=uid)
+        assert store.record(operation, item, "applied", destination_uid=uid)
+    store.finish(operation)
+
+
 @pytest.fixture
 def native_move_mailbox(scenario, monkeypatch):
-    """Prepare a synthetic mailbox for the real MOVE apply path."""
+    """Prepare a synthetic mailbox with the historical MOVE protocol."""
     from fake_imap import FakeMailboxMessage
     from ish.account_configuration import AccountConfigurationService
     from registry_fixtures import ApprovalMailbox, PreviewMailbox
-    from test_account_indexing import index_connection
 
     registry, account, original, clock = scenario
     original.append("INBOX", FakeMailboxMessage("Synthetic move", "sender", "recipient", "Synthetic"))
     mailbox = ApprovalMailbox(PreviewMailbox(original.folders, 1))
-    monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
     monkeypatch.delenv("ISH_DRY_RUN", raising=False)
     service = AccountConfigurationService(registry)
     config = service.resolve("owner", account)
@@ -267,7 +277,6 @@ def test_native_placement_label_after_destination_generation_change(
 ):
     from fake_imap import FakeMailboxMessage
     from ish.message_library import message_library
-    from ish.move_apply import apply_operation
 
     registry, account, mailbox, clock = native_move_mailbox
     destination, later = DESTINATIONS[:2]
@@ -277,14 +286,14 @@ def test_native_placement_label_after_destination_generation_change(
         _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
         run_pass(registry, shared, mailbox, owner="other")
     clock[0] += 30
-    store, operation, _ = move_item(registry, account, "INBOX", destination, 1)
+    store, operation, item = move_item(registry, account, "INBOX", destination, 1)
 
     def reset_generation(_uid):
         mailbox.generations[destination] = 2
 
     if reset:
         mailbox.after_move = reset_generation
-    apply_operation(registry, operation)
+    historical_placement(mailbox, store, operation, item, acknowledged=not reset)
     assert mailbox.native_moves == [("INBOX", 1, destination)]
     receipt, = store.get_operation("owner", account, "test")["items"]
     assert receipt["status"] == ("outcome_unknown" if reset else "applied")
@@ -346,15 +355,14 @@ def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_
     from ish.index_library import matches_index_content_key
     from ish.message import Message
     from ish.message_library import message_library
-    from ish.move_apply import apply_operation
 
     registry, account, mailbox, clock = native_move_mailbox
     destination = DESTINATIONS[0]
     run_pass(registry, account, mailbox)
     clock[0] += 30
-    store, operation, _ = move_item(registry, account, "INBOX", destination, 1)
+    store, operation, item = move_item(registry, account, "INBOX", destination, 1)
     mailbox.after_move = lambda _uid: mailbox.generations.update({destination: 2})
-    apply_operation(registry, operation)
+    historical_placement(mailbox, store, operation, item, acknowledged=False)
     receipt, = store.get_operation("owner", account, "test")["items"]
     assert receipt["status"] == "outcome_unknown"
 
@@ -481,15 +489,17 @@ def test_proposals_and_labels_follow_owner_account_and_mailbox_binding(scenario,
     assert len(list(message_library(registry, "owner", second))) == 9
 
 
-def test_library_preserves_retained_history_and_labels_across_archive_deactivation(tmp_path, monkeypatch, capsys):
+def test_library_preserves_retained_history_and_labels_across_rebuild(tmp_path, monkeypatch, capsys):
     from ish.message_library import message_library
     from test_account_training import corpus
 
-    registry, account, recovery = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    registry, account, binding = corpus(tmp_path, monkeypatch, capsys, 18, 36)
     active = list(message_library(registry, "owner", account))
     assert sum(entry.retained and entry.label is not None for entry in active) == 19
     assert sum(entry.observation is not None and entry.label is not None for entry in active) == 41
-    recovery.deactivate(revoke=True)
+    from ish.registry_embeddings import update_embeddings
+
+    update_embeddings(registry, "owner", account, binding, "rebuild")
     reopened = type(registry)(registry.path)
     assert list(message_library(reopened, "owner", account)) == active
 
@@ -687,23 +697,30 @@ def test_unresolved_source_blocks_proposal_to_an_unrelated_folder(scenario, phas
     assert rows[source, 1].library_label is None
 
 
-def test_content_without_indexed_observation_never_enters_ordinary_queue(scenario):
+@pytest.mark.parametrize("history_first", [False, True])
+def test_index_authorization_uses_its_own_payload_even_on_source_key_collision(scenario, history_first):
     from unittest.mock import Mock
 
     from fake_imap import FakeMailboxMessage
-    from ish.embedding_recovery import (
-        EmbeddingService, activate_new_messages, current_training_binding, training_profile_selection,
-    )
+    from ish.embedding_compatibility import PROFILES
     from ish.imap import parse_message
     from ish.index_library import scoped_id, store_content
+    from ish.registry_embeddings import (
+        EmbeddingService, activate_new_messages, current_training_binding, training_profile_selection,
+    )
     from test_account_indexing import IndexMailbox
-    from test_embedding_recovery import PROFILE
 
     registry, account, _, clock = scenario
     mailbox = IndexMailbox({"INBOX": {}})
-    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), PROFILE)
+    binding = current_training_binding(registry, "owner", account)
+    profile = "openai/structured-message-v1/text-embedding-3-small/v1"
+    activate_new_messages(registry, "owner", account, binding, profile)
     provider = Mock(return_value=[[0.125] * 1536])
-    fixture = FakeMailboxMessage("Synthetic history", "author@example.test", "", "Synthetic archived text")
+    historical = FakeMailboxMessage("Synthetic", "sende", "rrecipient", "Synthetic text")
+    indexed = FakeMailboxMessage("Synthetic", "sender", "recipient", "Synthetic text")
+    retained = parse_message(historical.raw_parts())
+    live = parse_message(indexed.raw_parts())
+    assert retained.hash() == live.hash() and retained != live
 
     def index(*, authorized):
         clock[0] += 10
@@ -712,21 +729,27 @@ def test_content_without_indexed_observation_never_enters_ordinary_queue(scenari
         return run_pass(reopened, account, mailbox, select_profile=training_profile_selection,
                         ensure_embeddings=service.ensure_embeddings)
 
-    assert index(authorized=False)["embeddings"]["pending"] == 0
+    if not history_first:
+        mailbox.append("INBOX", indexed)
+    assert index(authorized=False)["embeddings"]["pending"] == int(not history_first)
     with registry._connect() as db:
         scope, _ = scoped_id(db, registry, "owner", account)
-        key = store_content(db, scope, parse_message(fixture.raw_parts()))
-        assert db.execute("SELECT COUNT(*) FROM index_observations WHERE scope=? AND hash=?", (scope, key)).fetchone() == (0,)
-    counts = [index(authorized=authorized)["embeddings"]["pending"] for authorized in (False, True)]
-    provider.assert_not_called()
-    assert counts == [0, 0]
-    with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM training_embedding_audit WHERE action='claim'").fetchone() == (0,)
+        key = store_content(db, scope, retained)
+        assert db.execute("SELECT 1 FROM index_observations WHERE scope=? AND hash=?", (scope, key)).fetchone() is None
 
-    mailbox.append("INBOX", fixture)
+    service = EmbeddingService(embed=provider, allow_provider=True, limit=1)
+    assert service.ensure_embeddings(registry=registry, owner="owner", account=account, binding=binding,
+                                     profile=profile, candidates=[(key, retained, 0)]) == (
+        {}, {"embedding_cache_invalid"},
+    )
+    provider.assert_not_called()
+    if history_first:
+        assert index(authorized=True)["embeddings"]["pending"] == 0
+        provider.assert_not_called()
+        mailbox.append("INBOX", indexed)
     assert index(authorized=True)["embeddings"] == {"created": 1, "reused": 0, "pending": 0}
     assert index(authorized=True)["embeddings"]["pending"] == 0
-    provider.assert_called_once()
+    provider.assert_called_once_with(PROFILES[profile], [PROFILES[profile].text(live)])
 
 
 def test_reversed_order_waits_for_replacement_check_after_second_absence(scenario):
@@ -782,7 +805,7 @@ def test_competing_arrival_in_last_folder_vetoes_pending_retirement(scenario):
 
 
 def test_embedding_cooldown_does_not_break_verified_mailbox_evidence(scenario):
-    from ish.embedding_recovery import activate_new_messages, current_training_binding, training_profile_selection
+    from ish.registry_embeddings import activate_new_messages, current_training_binding, training_profile_selection
     from test_embedding_recovery import PROFILE
 
     registry, account, mailbox, clock = scenario

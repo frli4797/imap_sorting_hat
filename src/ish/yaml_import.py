@@ -14,7 +14,7 @@ from .account_configuration import (
     _clean_text, _invalid, _legacy_values, _settings, embedding_identity,
 )
 from .account_mailbox import read_legacy
-from .account_registry import REGISTRY_APPLICATION_ID
+from .account_registry import REGISTRY_APPLICATION_ID, REGISTRY_SCHEMA_VERSION
 from .preview_runner import PreviewError
 from .settings import resolve_classification_thresholds
 
@@ -39,7 +39,7 @@ def _inspect(db, path, owner, values, keep_managed):
     if db.execute("PRAGMA application_id").fetchone()[0] != REGISTRY_APPLICATION_ID:
         raise _invalid("Choose an ish account registry.")
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+    if not 0 <= version <= REGISTRY_SCHEMA_VERSION:
         raise _invalid("This account registry uses an unsupported schema version.")
     row = db.execute("SELECT id, owner_id FROM accounts WHERE config_path = ?", (str(path),)).fetchone()
     if row is None:
