@@ -5,6 +5,8 @@ import ipaddress
 import json
 import logging
 import os
+import stat
+import sys
 import time
 
 from prometheus_client import CollectorRegistry, Counter as MetricCounter, Gauge, Histogram, start_http_server
@@ -220,9 +222,28 @@ class Monitor:
 
     @staticmethod
     def _emit(event):
-        """Use stdout solely for the positive-allowlist registry event stream."""
+        """Write one allowlisted stdout event without waiting on a collector pipe."""
         try:
-            print(json.dumps(event, allow_nan=False, sort_keys=True), flush=True)
+            line = json.dumps(event, allow_nan=False, sort_keys=True) + "\n"
+            try:
+                fd = sys.stdout.fileno()
+                pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+            except (AttributeError, OSError, TypeError, ValueError):
+                pipe = False
+            if not pipe:
+                print(line, end="", flush=True)
+                return
+            payload = line.encode()
+            if len(payload) > os.fpathconf(fd, "PC_PIPE_BUF"):
+                return
+            blocking = os.get_blocking(fd)
+            if blocking:
+                os.set_blocking(fd, False)
+            try:
+                os.write(fd, payload)
+            finally:
+                if blocking:
+                    os.set_blocking(fd, True)
         except (OSError, ValueError):
             pass
 

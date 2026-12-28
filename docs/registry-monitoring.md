@@ -38,6 +38,9 @@ Send only allowlisted stdout events tagged `"event":"ish_registry_v1"` from the 
 
 Exclude stderr, one-shot CLI output and generic container log forwarding. The automatic worker writes the private recovery key to stderr before applying an operation. The parent keeps model publication and decision correlation in restricted stderr. Keep those logs under local operator access. If the collector cannot enforce the separation and allowlist, leave central collection disabled. No collector configuration changes ship with this feature.
 
+Use a pipe for the central stdout stream. The producer drops an event if the pipe is full or cannot accept it atomically.
+Treat gaps in the event stream as missing evidence.
+
 Idle checks emit a summary at most once per minute. Training remains offline and reports aggregate progress. A missing child result shows an unknown pass without item counts. It cannot establish success, record zero work or authorize a retry.
 
 ## Investigate stalled or uncertain work

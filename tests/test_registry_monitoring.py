@@ -125,3 +125,34 @@ def test_output_failure_and_exporter_failure_leave_observation_non_fatal(monkeyp
     monkeypatch.setattr("sys.stdout", Mock(write=fail))
     monitor.observe({"status": "complete", "examined": 2}, 1)
     monitor.idle()
+
+
+def test_full_collector_pipe_does_not_block_pass_reporting(monkeypatch):
+    import os
+    from threading import Thread
+
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        while True:
+            try:
+                os.write(writer, b"x" * 512)
+            except BlockingIOError:
+                break
+        os.set_blocking(writer, True)
+        with os.fdopen(writer, "w", closefd=False) as stream:
+            monkeypatch.setattr("sys.stdout", stream)
+            task = Thread(target=Monitor("automatic").observe,
+                          args=({"status": "complete", "examined": 2}, 1), daemon=True)
+            task.start()
+            task.join(.5)
+            blocked = task.is_alive()
+            os.close(reader)
+            reader = None
+            task.join(2)
+            assert not blocked
+            assert os.get_blocking(writer)
+    finally:
+        if reader is not None:
+            os.close(reader)
+        os.close(writer)
