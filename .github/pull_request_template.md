@@ -14,6 +14,8 @@ See docs/codex-playbook.md#developer-implementation-contract. For routine work, 
 
 ## Measurements
 
+<!-- If production assumptions matter, summarize sanitized Operator evidence or gaps.
+Include version, period, workload and effect on the decision. -->
 - Method and offline fixtures for the reviewed commits
 - Production and test changes separately, control flow, dependencies, state and timings
 

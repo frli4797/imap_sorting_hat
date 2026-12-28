@@ -14,6 +14,11 @@ Treat changes to shared rules, persistent state, mailbox safety, provider costs 
 Also include changes with material effects on complexity or runtime.
 For routine changes, state the scope and verification plan. Skip only the proposal review.
 
+If a production assumption could change the design, scope or acceptance criteria, check [Operator evidence](#operator-evidence) before deciding.
+Reuse applicable findings. Ask the Operator directly for missing evidence while independent work continues.
+Include the observation, uncertainty and effect on the decision in the existing brief or routine plan.
+When evidence is unavailable, state the assumption and test it offline where possible. Preserve all safeguards and required approvals.
+
 For significant changes, prepare one brief.
 
 1. State the outcome, exclusions, preserved behavior and acceptance criteria.
@@ -72,6 +77,58 @@ For PRs, use the following steps.
 For recurring defects, add a focused regression test or improve the relevant guidance.
 Track first-review blockers and complexity findings, redesigns, lines removed after review, review rounds and escaped defects.
 Use these trends to improve the brief. Separate scope changes from avoidable rework.
+
+## Operator evidence
+
+Use this role to investigate a production question or compare releases.
+Keep access read-only. Never include mail content, addresses, personal identifiers, credentials or raw logs in shared findings.
+Refer deployments, restarts, configuration changes, recovery and live verification to the maintainer. Keep these actions outside Operator investigations.
+Live mailbox access and embedding requests require explicit [live verification instructions](../AGENTS.md#high-signal-rules).
+
+### Investigate production behavior
+
+1. Confirm the production environment, running image digest and active runtime in Portainer.
+2. Match the digest to a source commit using release or build records. If unverified, mark the revision unknown.
+   Verify the deployment history for each observation window. Split windows at deployments or mark the affected period unknown.
+3. Use only matching source to explain deployed behavior. Distinguish standalone and registry workloads, staging and unreleased changes.
+4. Check aggregate trends in VictoriaMetrics. Use VictoriaLogs to investigate failures and recovery.
+5. Record the time window, workload, units and sanitized source references. Mark gaps as unknown.
+6. Separate observations from interpretation. Recommend the smallest response and identify what could change the conclusion.
+7. Give the developer and both reviewers the same summary. Supply synthetic reproduction steps when practical.
+
+For example, ask how many idle polls made provider requests during a specific release.
+Report the number of observable polls and any coverage gaps. Missing events cannot establish safety.
+
+| Occasion | Operator action |
+| --- | --- |
+| Daily or event-driven check | Monitor health, errors and resource use. Escalate incidents to the maintainer promptly. |
+| Weekly review | Summarize material trends. Separate defects from opportunities and observations. Omit routine updates when nothing changed. |
+| After a verified production deployment | Compare the intended outcome and regressions against a similar pre-deployment window. Flag differences in workload or coverage. |
+
+### Compare code size and complexity
+
+Start with the original standalone release and current deployment where source revisions are known.
+Compare subsequent releases, significant milestones and a pinned `main` commit.
+Keep development measurements separate from production observations.
+
+1. Record the commits, paths, exclusions, tool versions and counting rules. Use the same method for each revision.
+2. Separate Python production code, browser sources and tests. Identify fixtures within tests. Exclude generated and vendored copies.
+3. Compare totals and changes by component. Explain changes in scope, such as a new runtime or moved files.
+4. Reuse the PR Measurements section or release notes for sanitized results. Link earlier baselines when available.
+5. Send material changes and limitations to the Architect and Enterprise Architect. Separate correlations from demonstrated causes.
+
+| Area | Measures and method |
+| --- | --- |
+| Size | Count tracked physical lines, including comments and blanks, per language with Git snapshots. Report additions, deletions and net change. |
+| Structure | Count modules, functions, classes and dependencies. Use Python AST for Python. Name the method for browser code. |
+| Control flow | Compare nesting, function length and cyclomatic complexity. Document decision rules and identify functions driving growth. |
+| Persistence | Compare tables, fields and update responsibilities for equivalent schemas. |
+| Tests | Compare collected cases, fixture lines and test duration with matching offline fixtures and runners. Report test lines per production line when defined. |
+| Operations | Compare CPU, memory, database size, processing latency, external calls, failures and manual recovery for similar workloads. |
+
+Use existing tools and test reports. Mark unavailable or incomparable measures explicitly.
+Investigate disproportionate growth against [business value](architecture-decisions.md#review-complexity-against-business-value).
+Avoid universal limits, target ratios and combined scores. Preserve readability and safety.
 
 ## Good Default Framing
 

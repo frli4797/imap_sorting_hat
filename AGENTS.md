@@ -23,6 +23,10 @@ The standalone `ish` sorter:
   Require both independent reviews of every PR before merge.
   Launch two separate reviewer agents in parallel when practical. Give both the same revision.
   Reviewers return findings to the owner. Do not delegate further from a review.
+- Use [Operator evidence](docs/codex-playbook.md#operator-evidence) when production behavior could change a decision.
+  The Operator monitors deployed behavior and tracks code size, complexity and operating costs across releases.
+  Keep Operator investigations read-only. Share sanitized findings with the developer and both reviewers.
+  The Operator advises the team and has no approval authority.
 - Follow the [architecture review roles](docs/architecture-decisions.md#architecture-review-roles).
   The Enterprise Architect reviews decisions with the human maintainer and hands recommendations to the Architect.
   The Enterprise Architect may edit only documentation and agent guidance. Leave code and tests unchanged in this role.
