@@ -10,11 +10,11 @@
 - Simplification pass and safeguards retained
 
 <!-- For significant changes, link the reviewed brief and compare estimates with actual costs.
-See docs/codex-playbook.md#developer-implementation-contract. Remove unused sections. -->
+See docs/codex-playbook.md#developer-implementation-contract. For routine work, omit Measurements, Architecture and Tests. Keep Validation and Independent reviews. -->
 
 ## Measurements
 
-- Base and head commits, method and offline fixtures
+- Method and offline fixtures for the reviewed commits
 - Production and test changes separately, control flow, dependencies, state and timings
 
 ## Architecture

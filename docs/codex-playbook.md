@@ -30,7 +30,8 @@ For departures, [obtain explicit maintainer agreement](architecture-decisions.md
 
 ### Before submitting
 
-1. Exercise the agreed scenarios with focused offline tests. Follow the [validation rules](../AGENTS.md#safe-validation) for broader changes.
+1. Follow the [validation rules](../AGENTS.md#safe-validation). For documentation alone, review the prose and check links and examples manually.
+   For code changes, start with focused offline tests.
 2. Remove duplicate rules, speculative abstractions, redundant checks and derivable state where safe.
 3. Remove obsolete paths and tests together. Document remaining compatibility users and the removal condition.
 4. Reduce fixture setup and mocks. Test production behavior and preserve each distinct safeguard.
@@ -40,13 +41,21 @@ For departures, [obtain explicit maintainer agreement](architecture-decisions.md
 ### Independent reviews
 
 1. Assign an Architect and an Enterprise Architect separate from each other and the developer.
-2. Give both the same brief, constraints and evidence. For every PR, identify the exact base and head commits.
-3. Start both reviews in parallel when practical. If capacity requires sequential reviews, collect each assessment independently before sharing findings.
+2. Give both the same proposal or revision, constraints and evidence. For routine work, supply the scope and verification plan.
+3. Start both reviews in parallel when practical. If capacity requires sequential reviews, collect both assessments before sharing findings.
 4. Ask each reviewer for one verdict and one consolidated list. Include evidence, impact and the smallest correction for each finding.
-5. Combine overlapping findings once. Record both verdicts and any missing evidence in the PR.
-6. Fix blockers together. Have both reviewers verify the final changes against their earlier assessment.
-7. Limit repeat checks to fixes and possible regressions. Reopen the affected design review if assumptions change.
-8. Require both reviewers to clear the final revision before merge. Report unavailable reviews as pending.
+5. Combine overlapping findings once. Record both verdicts and missing evidence with the task.
+
+For proposals, obtain both verdicts before coding. Keep the reviewed brief with the task until the PR exists.
+
+For PRs, use the following steps.
+
+1. Identify the exact base and head commits for both reviewers.
+2. Record the review results in the PR. Include proposal verdicts when applicable.
+3. Resolve blockers in one pass where practical.
+4. If the revision changes, have both reviewers check the changes and possible regressions.
+5. If assumptions change, reopen the affected design review.
+6. Require both reviewers to clear the final revision before merge. Mark unavailable reviews as pending.
 
 | Reviewer | Proposal | Implementation |
 | --- | --- | --- |
