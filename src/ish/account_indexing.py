@@ -156,7 +156,8 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
     resolved = discover_folders(imap, config, deadline)
     eligible = {mailbox_name_key(name) for name in resolved.training_folders}
     folders = {mailbox_name_key(name): name for name in resolved.scan_folders + resolved.training_folders}
-    seen = {mailbox_name_key(folder.name) for folder in resolved.available_folders if folder.selectable}
+    delimiters = {mailbox_name_key(folder.name): folder.delimiter
+                  for folder in resolved.available_folders if folder.selectable}
     with registry._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         initialize_library(db)
@@ -176,13 +177,14 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
                        disappeared=MAX(disappeared, ?),
                        eligible=CASE WHEN ? OR revision NOT IN (?, ?) THEN 0 ELSE eligible END
                        WHERE scope=? AND name=?""",
-                    (policy, name not in seen, name in seen, policy, revision, scope, name),
+                    (policy, name not in delimiters, name in delimiters, policy, revision, scope, name),
                 )
         db.executemany(
-            """INSERT INTO index_folders (scope, name, revision, eligible, listed) VALUES (?, ?, ?, ?, 1)
+            """INSERT INTO index_folders (scope, name, revision, eligible, listed, hierarchy_delimiter)
+               VALUES (?, ?, ?, ?, 1, ?)
                ON CONFLICT(scope, name) DO UPDATE SET revision=excluded.revision,
-               eligible=excluded.eligible, listed=1""",
-            ((scope, name, policy, name in eligible) for name in folders),
+               eligible=excluded.eligible, listed=1, hierarchy_delimiter=excluded.hierarchy_delimiter""",
+            ((scope, name, policy, name in eligible, delimiters[name]) for name in folders),
         )
         order = db.execute(
             """SELECT name FROM index_folders WHERE scope=? AND listed=1

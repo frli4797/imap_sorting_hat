@@ -1230,26 +1230,41 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
         assert len(mailbox.native_moves) == count
 
 
-def test_additive_destination_keeps_the_publication_for_preview_and_dispatch(automatic_fixture):
+@pytest.mark.parametrize("edit", ["add-exact", "replace-exact-with-recursive", "old-registry"])
+def test_additive_destination_keeps_the_publication_for_preview_and_dispatch(automatic_fixture, edit):
     """Use only the published classes before and after the next discovery."""
     from ish.account_training import AccountTraining
     from ish.sorting_preview import preview_account
 
     fixture = automatic_fixture
+    rewrite = edit != "add-exact"
+    if rewrite:
+        settings(fixture, 0, destination_folders=["INBOX/Work/A", "INBOX/Work/B"])
     enable_live(fixture)
     mailbox = fixture.mailboxes[0]
     account = fixture.accounts[0].id
-    trainer = AccountTraining(fixture.registry, "alice", account)
+    trainer = AccountTraining(fixture.registry, "alice", account, clock=lambda: 100)
     published = trainer.report()
-    mailbox.folders["Later"] = {}
-    mailbox.generations["Later"] = 99
+    added = "INBOX/Work/C" if rewrite else "Later"
+    mailbox.folders[added] = {}
+    mailbox.generations[added] = 99
     with fixture.registry._connect() as db:
+        if edit == "old-registry":
+            db.execute("ALTER TABLE index_folders DROP COLUMN hierarchy_delimiter")
         before = db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall()
-    settings(fixture, 0, destination_folders=[
-        {"name": "INBOX/Work", "include_subfolders": True}, "Later",
-    ])
+    destinations = [{"name": "INBOX/Work", "include_subfolders": True}]
+    if not rewrite:
+        destinations.append(added)
+    settings(fixture, 0, destination_folders=destinations)
     with fixture.registry._connect() as db:
         assert db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall() == before
+    if edit == "old-registry":
+        assert trainer.report() == {"status": "no_compatible_model"}
+        assert trainer.run(force=True)["status"] == "insufficient_examples"
+        assert preview_account(fixture.registry, "alice", account)["model_status"] == "model_incompatible"
+        index_sources(fixture, 0)
+    assert trainer.report() == published
+    assert trainer.run()["next_at"] == published["published_at"] + 86_400
     for now in (1000, 1030):
         page = preview_account(type(fixture.registry)(fixture.registry.path), "alice", account)
         assert page["model_status"] == "ready"

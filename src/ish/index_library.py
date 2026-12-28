@@ -10,7 +10,7 @@ from imapclient.exceptions import IMAPClientError
 from .account_configuration import AccountConfigurationService
 from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
 from .embedding_upgrade import EMBEDDING_QUEUE_ORDER, EMBEDDING_QUEUE_TABLE
-from .folders import configured_folder_from_entry, mailbox_name_key
+from .folders import ImapFolder, configured_folder_from_entry, mailbox_name_key
 from .message import Message
 from .move_store import DISPATCH_MAILBOX_BINDINGS, PREVIEW_SECONDS
 from .preview_runner import DEADLINE_SECONDS, PreviewError
@@ -77,6 +77,7 @@ _OBSERVATION_COLUMNS = {
         "proof_revision TEXT",
     ),
     "index_folders": (
+        "hierarchy_delimiter TEXT",
         "positive_window TEXT",
         "arrival_baseline REAL",
         "arrival_frontier REAL",
@@ -213,19 +214,42 @@ def discovery_keys(snapshot):
     return destination_policy(snapshot.values), snapshot.revision
 
 
+_PROVEN_DESTINATIONS = """scope=? AND revision IN (?, ?)
+    AND eligible=1 AND listed=1 AND disappeared=0 AND validity BETWEEN 1 AND 4294967295"""
+
+
+def _additive_destinations(db, evidence, previous, current):
+    """Prove that new selectors preserve exact leaves and existing recursive permissions."""
+    if _folder_selections(previous, "ignore_folders") != _folder_selections(current, "ignore_folders"):
+        return False
+    old_roots = _folder_selections(previous, "destination_folders")
+    new_roots = _folder_selections(current, "destination_folders")
+    recursive = {name for name, descendants in new_roots if descendants}
+    removed = old_roots - (new_roots | {(name, False) for name in recursive})
+    if not removed:
+        return True
+    if not recursive or any(descendants for _, descendants in removed):
+        return False
+    if not db.execute("SELECT 1 FROM pragma_table_info('index_folders') WHERE name='hierarchy_delimiter'").fetchone():
+        return False
+    names = {name for name, _ in removed}
+    witnesses = {
+        name for name, delimiter in db.execute(
+            f"""SELECT name, hierarchy_delimiter FROM index_folders WHERE {_PROVEN_DESTINATIONS}
+                AND hierarchy_delimiter IS NOT NULL AND name IN (SELECT value FROM json_each(?))""",
+            (*evidence, json.dumps(sorted(names))),
+        )
+        if any(ImapFolder(name, delimiter, ()).is_descendant_of(root) for root in recursive)
+    }
+    return witnesses == names
+
+
 def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=None, next_values=None):
     """Carry forward verified destinations when an edit preserves their permissions."""
     old_policy, old_revision = discovery_keys(snapshot)
     new_policy = old_policy if next_values is None else destination_policy(next_values)
     if next_values is not None and mailbox_binding(next_values) != mailbox_binding(snapshot.values):
         return
-    if new_policy != old_policy:
-        old_roots = _folder_selections(snapshot.values, "destination_folders")
-        new_roots = _folder_selections(next_values, "destination_folders")
-        allowed = new_roots | {(name, False) for name, descendants in new_roots if descendants}
-        if (not old_roots <= allowed or _folder_selections(snapshot.values, "ignore_folders")
-                != _folder_selections(next_values, "ignore_folders")):
-            return
     if scope is None:
         scope, _ = scoped_id(db, registry, owner, account, revision=old_revision)
     if scope is None:
@@ -236,11 +260,9 @@ def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=N
             (old_policy, scope, old_revision),
         )
     else:
-        db.execute(
-            """UPDATE index_folders SET revision=? WHERE scope=? AND revision IN (?, ?)
-               AND eligible=1 AND listed=1 AND disappeared=0 AND validity BETWEEN 1 AND 4294967295""",
-            (new_policy, scope, old_policy, old_revision),
-        )
+        evidence = (scope, old_policy, old_revision)
+        if _additive_destinations(db, evidence, snapshot.values, next_values):
+            db.execute(f"UPDATE index_folders SET revision=? WHERE {_PROVEN_DESTINATIONS}", (new_policy, *evidence))
 
 
 @dataclass(frozen=True)
