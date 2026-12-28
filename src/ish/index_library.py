@@ -426,9 +426,11 @@ def _correction_evidence(db, scope, snapshot, account, previous, replacement):
             or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
         raise PreviewError("correction_evidence_unavailable")
     binding = mailbox_binding(snapshot.values)
-    _, placed, _ = move_label_guards(db, scope, account, binding, candidates=[replacement])
+    _, placed, unresolved = move_label_guards(db, scope, account, binding, candidates=[replacement])
     if replacement in placed:
         raise PreviewError("correction_is_ish_move")
+    if replacement in unresolved:
+        raise PreviewError("correction_placement_uncertain")
     if db.execute(
         "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
         (scope, replacement, replacement),

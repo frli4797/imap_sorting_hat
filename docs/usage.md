@@ -248,8 +248,7 @@ The training process uses only the registry. It requires no YAML file, IMAP conn
 1. [Index the imported account](#index-an-imported-account).
 2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
 3. Check that at least two destinations have ten eligible messages and two distinct inputs each.
-4. Make sure every indexed destination meets that minimum.
-5. Run training as the registry owner.
+4. Run training as the registry owner.
 
 ```sh
 ish train --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --account ACCOUNT_ID once

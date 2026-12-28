@@ -436,17 +436,29 @@ def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_
     assert [row.label for row in placed] == ([] if side == "target" else [None])
 
 
-def test_pending_placement_withholds_library_label(scenario):
+def test_pending_placement_withholds_label_and_blocks_explicit_correction(scenario):
+    from ish.index_library import confirm_correction
+    from ish.preview_runner import PreviewError
+    from test_account_indexing import index_connection
+
     registry, account, mailbox, clock = scenario
     source, destination = DESTINATIONS[:2]
+    inbox_uid = mailbox.append("INBOX", mailbox.folders[source][1])
     run_pass(registry, account, mailbox)
     clock[0] += 1
-    move_item(registry, account, source, destination, 1)
+    move_item(registry, account, "INBOX", destination, inbox_uid)
     new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
     for _ in range(2):
         restart_poll(registry, account, mailbox, clock, seconds=3)
-    assert observations(registry, account)[destination, new_uid].label is None
-    assert inferred_corrections(registry, account) == []
+    rows = observations(registry, account)
+    old, new = rows[source, 1], rows[destination, new_uid]
+    assert old.label == source and new.label is None
+    with pytest.raises(PreviewError, match="correction_placement_uncertain"):
+        confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, clock[0],
+                           connection=index_connection(mailbox))
+    assert observations(registry, account)[source, 1].label == source
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM index_corrections").fetchone() == (0,)
 
 
 def test_explicit_correction_remains_scoped_to_its_observations(scenario):
