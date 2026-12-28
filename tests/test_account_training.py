@@ -30,14 +30,14 @@ def vector(number, label):
     return result
 
 
-def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None, seed_history=True):
+def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None, seed_history=True, folder_count=2):
     """Seed the index output and migrate an authentic v0.1.1 cache schema."""
     registry, account = register_index_account(tmp_path, monkeypatch)
     if configure is not None:
         configure(registry, account)
     profile = PROFILES[PROFILE]
     moved = Message(None, "sender@example.test", None, "Correct me", "manual transition")
-    archive = [(Message(None, "sender@example.test", None, str(i), f"Archive body {i}"), i % 9)
+    archive = [(Message(None, "sender@example.test", None, str(i), f"Archive body {i}"), i % folder_count)
                for i in range(historical)] + [(moved, 0), (Message(None, "", None, "Unlabeled", "missing label"), None)]
     source = tmp_path / "cache.sqlite"
     with sqlite3.connect(source) as db:
@@ -60,7 +60,7 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
 
     indexed_messages = {folder: {} for folder in DESTINATIONS}
     for i in range(indexed + 3):
-        indexed_messages[DESTINATIONS[i % 9]][i + 10] = Message(
+        indexed_messages[DESTINATIONS[i % folder_count]][i + 10] = Message(
             i + 10, 'sender@example.test', None, str(i), f'Indexed body {i}',
         )
     with registry._connect() as db:
@@ -71,6 +71,8 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
         db.executemany("INSERT INTO index_folders (scope, name, revision, eligible, listed, verified, validity) "
                        "VALUES (?, ?, ?, 1, 1, 1, 1)", ((scope, folder, settings.revision) for folder in DESTINATIONS))
     for folder, messages in indexed_messages.items():
+        if not messages:
+            continue
         end = max(messages)
         _commit_window(registry, "owner", account, settings.revision, scope, folder, 1, end, end,
                        1, end, messages, messages, (), reconcile=False, verified=True)
@@ -83,11 +85,11 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
                 db.execute("INSERT INTO generated_training_vectors VALUES (?, ?, ?, ?, ?)",
                            (embedding_scope, PROFILE, digest, raw, hashlib.sha256(raw).hexdigest()))
         for i in range(indexed + 3):
-            label = i % 9
+            label = i % folder_count
             message = indexed_messages[DESTINATIONS[label]][i + 10]
             if i == indexed + 2:
                 db.execute(_INSERT_OBSERVATION,
-                           (scope, DESTINATIONS[(label + 1) % 9], i + 10, message.hash(), i, 0))
+                           (scope, DESTINATIONS[(label + 1) % folder_count], i + 10, message.hash(), i, 0))
             if i == indexed:
                 continue
             raw = vector(historical + 1 + i, label).tobytes()
@@ -120,7 +122,7 @@ def test_fit_and_evaluate_offline(tmp_path, monkeypatch, capsys, historical, ind
     from sklearn.ensemble import RandomForestClassifier
     from ish.account_training import AccountTraining
 
-    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, historical, indexed)
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, historical, indexed, folder_count=9 if historical else 2)
     shapes = []
     fit = RandomForestClassifier.fit
 
@@ -134,27 +136,27 @@ def test_fit_and_evaluate_offline(tmp_path, monkeypatch, capsys, historical, ind
     service = AccountTraining(registry, "owner", account)
     report = service.run(force=True)
     print(json.dumps(report, sort_keys=True))
-    eligible = historical + indexed + 1
+    eligible = historical + indexed + 4
     assert report["status"] == "published"
     assert report["retained"] == historical + 2
     assert report["indexed"] == indexed + 6
-    assert report["excluded"] == {"ambiguous": 2, "missing_label": 1, "missing_vector": 2, "retired": 2}
+    assert report["excluded"] == {"missing_label": 1, "missing_vector": 2, "retired": 1}
     assert report["eligible"] == eligible
     assert report["fit"] + report["held_out"] == eligible
     assert shapes == [(report["fit"], 1536)]
     assert report["eligible_by_source"] == {
-        **({"retained": historical} if historical else {}),
-        "observed": indexed,
+        "retained": historical + 1,
+        "observed": indexed + 2,
         "manual_correction": 1,
     }
     assert sum(folder["fit"] for folder in report["folders"].values()) == report["fit"]
     assert sum(folder["held_out"] for folder in report["folders"].values()) == report["held_out"]
-    assert set(report["folders"]) == set(DESTINATIONS)
-    assert report["folders"][DESTINATIONS[1]]["eligible"] == (historical + 7) // 9 + (indexed + 7) // 9 + 1
-    assert report["accuracy"] >= 0.95
-    assert all(folder["recall"] >= 0.9 for folder in report["folders"].values())
+    assert set(report["folders"]) == set(DESTINATIONS if historical else DESTINATIONS[:2])
+    assert report["evaluation_method"] == "exact-input-groups-v1"
     if historical:
-        assert (report["eligible"], report["fit"], report["held_out"]) == (16_000, 12_000, 4_000)
+        assert report["accuracy"] >= 0.95
+        assert all(folder["recall"] >= 0.9 for folder in report["folders"].values())
+        assert (report["eligible"], report["fit"], report["held_out"]) == (16_003, 12_002, 4_001)
     assert AccountTraining(registry, "owner", account).run()["status"] == "not_due"
 
 
@@ -281,12 +283,13 @@ def test_overlapping_uids_and_ish_move_are_isolated(tmp_path, monkeypatch, capsy
     }, automatic=True)
     operation, _ = store.start("owner", account, result["preview_id"],
                               [result["decisions"][0]["proposal_id"]], "fixture", automatic=True)
-    with registry._connect() as db:
-        db.execute("UPDATE sorting_items SET status='applied', destination_uid=10 WHERE operation_id=?", (operation,))
+    assert store.claim(operation, result["decisions"][0])
+    assert store.record(operation, result["decisions"][0], "acknowledged", destination_uid=10)
+    assert store.record(operation, result["decisions"][0], "applied", destination_uid=10)
     report = original.run()
     assert report["status"] == "published"
     assert report["excluded"]["ish_move"] == 1
-    assert report["eligible"] == 36
+    assert report["eligible"] == 39
 
 
 def test_cli_runs_without_yaml(tmp_path, monkeypatch, capsys):
@@ -303,11 +306,11 @@ def test_cli_runs_without_yaml(tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit) as result:
             main()
         assert result.value.code == 0
-        assert json.loads(capsys.readouterr().out)["eligible"] == 37
+        assert json.loads(capsys.readouterr().out)["eligible"] == 40
 
 
 def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, capsys):
-    """Deduplicate identical body inputs and exclude conflicting folder labels."""
+    """Keep independent labels for a shared input and use the same split group."""
     from ish.account_training import AccountTraining
 
     registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
@@ -320,11 +323,18 @@ def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, 
                 [message.from_addr, message.to_addr, message.subject, message.body],
             )))
             db.execute(_INSERT_OBSERVATION, (scope, folder, uid, key, 0, 0))
-    report = AccountTraining(registry, "owner", account).run()
+    from ish.training_corpus import collect
+
+    service = AccountTraining(registry, "owner", account)
+    with registry._connect(read_only=True) as db:
+        scope, index, config = service._scope(db)
+        _, labels, groups, _, _, _ = collect(db, "owner", account, scope, index, config)
+    assert any({label for label, key in zip(labels, groups) if key == group}
+               >= {DESTINATIONS[1], DESTINATIONS[2]} for group in groups)
+    report = service.run()
     assert report["status"] == "published"
-    assert report["eligible"] == 36
-    assert report["excluded"]["duplicate_input"] == 1
-    assert report["excluded"]["ambiguous"] == 4
+    assert report["eligible"] == 42
+    assert report["destination_assessment"][DESTINATIONS[2]]["eligible"] == 1
 
 
 def test_replacement_profile_reuses_staged_vectors_and_keeps_old_model_until_publish(tmp_path, monkeypatch, capsys):
@@ -401,3 +411,104 @@ def test_scheduled_training_skips_damaged_scoped_input(tmp_path, monkeypatch, ca
     assert second["status"] == "published" and second["eligible"] == first["eligible"] - 1
     assert second["excluded"]["incompatible_input"] == 1
     assert second["folders"][DESTINATIONS[1]]["eligible"] == first["folders"][DESTINATIONS[1]]["eligible"]
+
+
+def test_destination_minimums_and_publication_across_restarts(tmp_path, monkeypatch, capsys):
+    """Report each stage of qualification and retain a working model on a skip."""
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    folder = DESTINATIONS[2]
+    trainer = AccountTraining(registry, "owner", account)
+    baseline = trainer.run(force=True)
+    assert baseline["destinations"] == list(DESTINATIONS[:2])
+    assessment = baseline["destination_assessment"][folder]
+    assert (assessment["eligible"], assessment["reason"], assessment["previously_deferred"]) == (
+        0, "insufficient_messages", None,
+    )
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+        first, second = [row[0] for row in db.execute(
+            "SELECT hash FROM index_observations WHERE folder=? ORDER BY uid LIMIT 2", (DESTINATIONS[0],),
+        )]
+        db.executemany(_INSERT_OBSERVATION, ((scope, folder, uid, first, 5, 0) for uid in range(1, 10)))
+
+    trainer = AccountTraining(type(registry)(registry.path), "owner", account)
+    assessment = trainer.run(force=True)["destination_assessment"][folder]
+    assert (assessment["eligible"], assessment["reason"], assessment["repeated_deferral"]) == (
+        9, "insufficient_messages", True,
+    )
+    with registry._connect() as db:
+        db.execute(_INSERT_OBSERVATION, (scope, folder, 10, first, 6, 0))
+    assessment = trainer.run(force=True)["destination_assessment"][folder]
+    assert (assessment["eligible"], assessment["groups"], assessment["reason"]) == (10, 1, "insufficient_groups")
+
+    with registry._connect() as db:
+        db.execute("UPDATE index_observations SET hash=? WHERE folder=? AND uid=10", (second, folder))
+    published = trainer.run(force=True)
+    assert published["destinations"] == list(DESTINATIONS[:3])
+    assessment = published["destination_assessment"][folder]
+    assert assessment["eligible"] == 10 and assessment["groups"] == 2 and assessment["reason"] is None
+    assert assessment["fit"] + assessment["held_out"] == 10
+    assert assessment["fit"] and assessment["held_out"]
+
+    with registry._connect() as db:
+        db.execute("DELETE FROM index_observations WHERE folder=? AND uid=10", (folder,))
+    replaced = trainer.run(force=True)
+    assert replaced["destinations"] == list(DESTINATIONS[:2])
+    assert replaced["destination_assessment"][folder]["reason"] == "insufficient_messages"
+    with registry._connect() as db:
+        db.execute("UPDATE index_observations SET filing_eligible=0 WHERE folder=?", (DESTINATIONS[1],))
+    skipped = trainer.run(force=True)
+    assert skipped["status"] == "insufficient_examples"
+    assert skipped["destination_assessment"][DESTINATIONS[1]]["reason"] == "insufficient_messages"
+    assert trainer.report() == replaced
+    assert trainer.run()["next_at"] == replaced["published_at"] + 86_400
+
+
+def test_split_retry_protects_working_classes_on_the_third_publication(tmp_path, monkeypatch, capsys):
+    """Keep recovered classes across restarts and preserve a model during a later conflict."""
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36, seed_history=False)
+    first, second, third, fourth = DESTINATIONS[:4]
+
+    def assign(pairs):
+        with registry._connect() as db:
+            scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+            rows = db.execute(
+                """SELECT hash, json_extract(payload, '$[3]') FROM index_content
+                   WHERE json_extract(payload, '$[3]') IN ('Indexed body 0', 'Indexed body 1',
+                                                          'Indexed body 2', 'Indexed body 3')""",
+            )
+            keys = [key for key, _ in sorted(rows, key=lambda row: hashlib.sha256(row[1].encode()).digest())]
+            db.execute("DELETE FROM index_corrections")
+            db.execute("DELETE FROM index_observations")
+            db.executemany(_INSERT_OBSERVATION, (
+                (scope, folder, uid, keys[group], 5, 0)
+                for folder, groups in pairs.items()
+                for uid, group in enumerate([group for group in groups for _ in range(5)], 1)
+            ))
+
+    def restart():
+        return AccountTraining(type(registry)(registry.path), "owner", account)
+
+    assign({first: (0, 1), second: (2, 3), third: (0, 2), fourth: (1, 3)})
+    initial = restart().run(force=True)
+    assert initial["destinations"] == [first, second]
+    assert initial["destination_assessment"][third]["reason"] == "split_conflict"
+    recovered = restart().run(force=True)
+    assert recovered["destinations"] == [first, second, third, fourth]
+    stable = restart().run(force=True)
+    assert stable["status"] == "published" and stable["destinations"] == recovered["destinations"]
+
+    assign({first: (0, 1), second: (1, 2), third: (0, 2)})
+    trainer = restart()
+    result = trainer.run(force=True)
+    assert result["status"] == "established_split_conflict"
+    outcomes = result["destination_assessment"]
+    conflict, = [folder for folder in (first, second, third) if outcomes[folder]["reason"] == "split_conflict"]
+    assert outcomes[conflict]["eligible"] == 10
+    assert outcomes[fourth]["reason"] == "insufficient_messages"
+    assert trainer.report() == stable
+    assert trainer.run()["next_at"] == stable["published_at"] + 86_400

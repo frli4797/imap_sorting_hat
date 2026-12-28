@@ -536,7 +536,8 @@ def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, mon
     rows = list(indexed_examples(registry, "owner", account))
     old = next(copy for copy in rows if copy.folder == old_folder)
     new = next(copy for copy in rows if copy.folder == new_folder and copy.uid == uid)
-    assert old.state == new.state == "ambiguous"
+    assert old.state == new.state == "observed"
+    assert (old.label, new.label) == (old_folder, new_folder)
     assert old.observation_id != new.observation_id
     del mailbox.folders[old_folder][1]
     index(registry)

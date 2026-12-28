@@ -40,7 +40,7 @@ def test_unpublished_account_blocks_without_reading_mail(tmp_path, monkeypatch):
 
 def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path, monkeypatch, capsys):
     """Reuse the same small published model for automatic sorting and indexed Preview."""
-    registry, account, binding = corpus(tmp_path, monkeypatch, capsys, 36, 36, configure=enable, seed_history=False)
+    registry, account, binding = corpus(tmp_path, monkeypatch, capsys, 36, 54, configure=enable, seed_history=False, folder_count=9)
     sent = []
 
     def generate(_, texts):
@@ -65,7 +65,7 @@ def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path
     result = warm.fill(type(registry)(registry.path), "owner", account, binding, PROFILE, "history", "", 20)
     assert result["reused"] == 20
     report = AccountTraining(registry, "owner", account).run(force=True)
-    assert report["status"] == "published" and report["eligible"] == 73
+    assert report["status"] == "published" and report["eligible"] == 94
     mailbox = synthetic_mailbox()
     with registry._connect() as db:
         scope, = db.execute("SELECT id FROM training_embedding_scopes").fetchone()

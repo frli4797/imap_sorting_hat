@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import hashlib
+import json
 
 import numpy as np
 
@@ -39,74 +40,53 @@ def resolve_scope(db, registry, owner, account):
     return scope, index, settings
 
 
-def _label_exclusion(example, corrected, destinations):
-    """Apply correction precedence and reject unresolved or ineligible labels."""
-    if example.state == "retired" or (example.retained and example.key in corrected):
-        return "retired"
-    if example.state in ("ambiguous", "ish_move"):
-        return example.state
-    if not example.label or example.state not in ("imported", "observed", "manual_correction"):
-        return "missing_label"
-    if example.label not in destinations:
-        return "ineligible_destination"
-    return None
-
-
 def collect(db, owner, account, scope, index, settings):
-    """Count all rows and select at most one label and vector per exact provider input."""
-    invalid = Counter()
+    """Count each verified observation or retained record once within its input group."""
+    counts, excluded, eligible_by_source = Counter(), Counter(), Counter()
+    groups, missing = defaultdict(list), Counter()
 
     def invalid_input(retained):
-        """Count damaged evidence without letting it influence the training labels."""
-        invalid[retained] += 1
+        """Count damaged evidence without consulting its label."""
+        counts[retained] += 1
+        excluded["incompatible_input"] += 1
 
-    retained, copies = [], []
-    for item in examples_in_library(db, owner, account, index, settings, operating=True, on_invalid=invalid_input):
-        (retained if item.retained else copies).append(item)
-    corrected = {item.key for item in copies if item.state == "manual_correction"}
-    report = {"retained": len(retained) + invalid[True], "indexed": len(copies) + invalid[False], "eligible": 0}
-    excluded = Counter({"incompatible_input": invalid.total()}) if invalid else Counter()
-    eligible_by_source = Counter()
-    ambiguous_keys = {item.key for item in copies if item.state == "ambiguous"} - corrected
-    groups = defaultdict(list)
     selection = scope.selection
     profile = PROFILES.get(selection.profile) if selection and not selection.held else None
-    for example in retained + copies:
-        reason = _label_exclusion(example, corrected, scope.destinations)
-        if reason is None:
-            if example.key in ambiguous_keys:
-                reason = "ambiguous"
-            elif profile is None:
-                reason = "inactive_profile"
-            elif not has_embedding_input(example.message, profile):
-                reason = "incompatible_input"
-            else:
-                text, digest = embedding_input(example.message, profile)
-                groups[digest, text].append(example)
-        if reason:
-            excluded[reason] += 1
+    for example in examples_in_library(db, owner, account, index, settings, on_invalid=invalid_input):
+        counts[example.retained] += 1
+        if example.state in ("retired", "ambiguous", "ish_move", "uncertain_placement"):
+            excluded[example.state] += 1
+        elif example.label is None:
+            excluded["missing_label"] += 1
+        elif example.label not in scope.generations:
+            excluded["ineligible_destination"] += 1
+        elif profile is None:
+            excluded["inactive_profile"] += 1
+        elif not has_embedding_input(example.message, profile):
+            excluded["incompatible_input"] += 1
+        else:
+            text, digest = embedding_input(example.message, profile)
+            groups[digest, text].append(example)
 
-    vectors, labels = [], []
+    vectors, labels, inputs = [], [], []
     fingerprint = hashlib.sha256()
-    for (digest, _), examples in sorted(groups.items()):
-        folders = {item.label for item in examples}
-        if len(folders) != 1:
-            excluded["ambiguous"] += len(examples)
-            continue
-        example = examples[0]
-        selected = cached_vector(db, selection, profile, example.message)
-        if selected is None:
+    for group, ((digest, text), examples) in enumerate(sorted(groups.items())):
+        cached = cached_vector(db, selection, profile, examples[0].message)
+        if cached is None:
             excluded["missing_vector"] += len(examples)
+            missing.update(example.label for example in examples)
             continue
-        if len(examples) > 1:
-            excluded["duplicate_input"] += len(examples) - 1
-        label = folders.pop()
-        source = "retained" if example.retained else example.state
-        fingerprint.update(bytes.fromhex(digest))
-        fingerprint.update(label.encode() + b"\0")
-        fingerprint.update(selected)
-        vectors.append(np.frombuffer(selected, dtype="<f8"))
-        labels.append(label)
-        eligible_by_source[source] += 1
-    report.update(excluded=dict(excluded), eligible=len(labels), eligible_by_source=dict(eligible_by_source))
-    return vectors, labels, report, fingerprint.hexdigest()
+        fingerprint.update(json.dumps((digest, text), ensure_ascii=True).encode())
+        fingerprint.update(cached)
+        vector = np.frombuffer(cached, dtype="<f8")
+        for example in examples:
+            source = "retained" if example.retained else example.state
+            identity = ("retained", example.key) if example.retained else ("indexed", example.observation.observation_id)
+            fingerprint.update(json.dumps((identity, example.label), ensure_ascii=True).encode())
+            vectors.append(vector)
+            labels.append(example.label)
+            inputs.append(group)
+            eligible_by_source[source] += 1
+    report = {"retained": counts[True], "indexed": counts[False], "eligible": len(labels),
+              "excluded": dict(excluded), "eligible_by_source": dict(eligible_by_source)}
+    return vectors, labels, inputs, missing, report, fingerprint.hexdigest()

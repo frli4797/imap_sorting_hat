@@ -1,4 +1,4 @@
-"""Offline evaluation of observation labels and proposed folder corrections."""
+"""Offline verification of observation labels and durable folder corrections."""
 
 import pytest
 
@@ -18,16 +18,21 @@ def scenario(tmp_path, monkeypatch):
     return registry, account, mailbox, clock
 
 
-def proposals(registry, account, clock):
-    from ish.observation_evidence import proposed_corrections
+def inferred_corrections(registry, account, *, owner="owner"):
+    from ish.index_library import scoped_id
 
-    return proposed_corrections(registry, "owner", account, now=clock[0], window=300)
+    with registry._connect(read_only=True) as db:
+        scope, _ = scoped_id(db, registry, owner, account)
+        return db.execute(
+            "SELECT previous, replacement FROM index_corrections WHERE scope=? AND origin='inferred' ORDER BY replacement",
+            (scope,),
+        ).fetchall()
 
 
 def observations(registry, account):
     from ish.index_library import indexed_examples
 
-    return {(copy.folder, copy.uid): copy for copy in indexed_examples(registry, "owner", account, include_library_labels=True)}
+    return {(copy.folder, copy.uid): copy for copy in indexed_examples(registry, "owner", account)}
 
 
 def restart_poll(registry, account, mailbox, clock, *, seconds=30, owner="owner"):
@@ -45,7 +50,7 @@ def test_genuine_arrival_requires_two_passes_and_survives_restart(scenario):
     new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
     result = run_pass(registry, account, mailbox)
     assert result["indexed"] == 1
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     clock[0] += 60
     registry = type(registry)(registry.path)
     mailbox.commands.clear()
@@ -54,18 +59,52 @@ def test_genuine_arrival_requires_two_passes_and_survives_restart(scenario):
     assert not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
     rows = observations(registry, account)
     new = rows[destination, new_uid]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
-    assert rows[source, 1].state == new.state == "ambiguous"
-    assert rows[source, 1].library_label == source
-    assert new.library_label == destination
-    assert sum(copy.library_label is not None for copy in rows.values()) == 10
+    pair = [(old.observation_id, new.observation_id)]
+    assert inferred_corrections(registry, account) == pair
+    assert (rows[source, 1].state, new.state) == ("retired", "observed")
+    assert rows[source, 1].label is None and new.label == destination
+    assert sum(copy.label is not None for copy in rows.values()) == 9
     with registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM index_corrections").fetchone() == (0,)
-    clock[0] += 181
-    run_pass(registry, account, mailbox)
-    assert proposals(registry, account, clock) == []
+        assert db.execute("SELECT COUNT(*) FROM index_observations WHERE retirement_source IS NOT NULL").fetchone() == (0,)
+    restart_poll(registry, account, mailbox, clock, seconds=181)
+    assert inferred_corrections(registry, account) == pair
+    assert observations(registry, account)[source, 1].label is None
 
+
+
+@pytest.mark.parametrize("completion, expected", [(300, 1), (301, 0)])
+def test_retirement_window_ends_at_completed_proof(scenario, completion, expected):
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
+    mailbox.append(destination, mailbox.folders[source].pop(1))
+    restart_poll(registry, account, mailbox, clock, seconds=60)
+    restart_poll(registry, account, mailbox, clock, seconds=completion - 60)
+    assert len(inferred_corrections(registry, account)) == expected
+    assert observations(registry, account)[source, 1].label == (None if expected else source)
+
+
+
+def test_interrupted_retirement_rolls_back_the_success_marker(scenario):
+    registry, account, mailbox, clock = scenario
+    source, destination = DESTINATIONS[:2]
+    run_pass(registry, account, mailbox)
+    replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
+    restart_poll(registry, account, mailbox, clock, seconds=60)
+    with registry._connect() as db:
+        db.execute("""CREATE TRIGGER reject_inferred BEFORE INSERT ON index_corrections
+                      WHEN NEW.origin='inferred'
+                      BEGIN SELECT RAISE(ABORT, 'synthetic commit failure'); END""")
+    assert restart_poll(registry, account, mailbox, clock)["status"] == "index_pass_failed"
+    assert inferred_corrections(registry, account) == []
+    with registry._connect() as db:
+        assert db.execute("SELECT proof_complete<proof_pass FROM index_scopes").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM index_observations WHERE retirement_source IS NOT NULL").fetchone() == (1,)
+        db.execute("DROP TRIGGER reject_inferred")
+    restart_poll(registry, account, mailbox, clock)
+    assert inferred_corrections(registry, account) == []
+    rows = observations(registry, account)
+    assert (rows[source, 1].label, rows[destination, replacement].label) == (source, destination)
 
 def test_seen_copy_then_deletion_preserves_both_labels(scenario):
     registry, account, mailbox, clock = scenario
@@ -79,9 +118,9 @@ def test_seen_copy_then_deletion_preserves_both_labels(scenario):
         clock[0] += 60
         run_pass(registry, account, mailbox)
     rows = observations(registry, account)
-    assert rows[source, 1].library_label == source
-    assert rows[destination, new_uid].library_label == destination
-    assert proposals(registry, account, clock) == []
+    assert rows[source, 1].label == source
+    assert rows[destination, new_uid].label == destination
+    assert inferred_corrections(registry, account) == []
 
 
 def test_search_sees_coexisting_copy_before_body_download(scenario, monkeypatch):
@@ -118,11 +157,11 @@ def test_search_sees_coexisting_copy_before_body_download(scenario, monkeypatch)
     mailbox.folders[source].pop(1)
     for _ in range(4):
         restart_poll(registry, account, mailbox, clock)
-        assert proposals(registry, account, clock) == []
+        assert inferred_corrections(registry, account) == []
     rows = observations(registry, account)
     assert rows[source, 1].absent_checks == 2
-    assert rows[source, 1].library_label == source
-    assert rows[destination, replacement].library_label == destination
+    assert rows[source, 1].label == source
+    assert rows[destination, replacement].label == destination
 
 
 @pytest.mark.parametrize("initial", [True, False], ids=["initial_discovery", "generation_reset"])
@@ -137,8 +176,8 @@ def test_discovery_cannot_supply_a_genuine_arrival(scenario, initial):
     for _ in range(2):
         run_pass(registry, account, mailbox)
         clock[0] += 60
-    assert observations(registry, account)[destination, replacement].library_label == destination
-    assert proposals(registry, account, clock) == []
+    assert observations(registry, account)[destination, replacement].label == destination
+    assert inferred_corrections(registry, account) == []
 
 
 def test_departure_before_arrival_preserves_both_labels_across_restart(scenario):
@@ -151,13 +190,13 @@ def test_departure_before_arrival_preserves_both_labels_across_restart(scenario)
     clock[0] += 60
     new_uid = mailbox.append(destination, original)
     run_pass(registry, account, mailbox)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     for _ in range(2):
         restart_poll(registry, account, mailbox, clock, seconds=60)
-        assert proposals(registry, account, clock) == []
+        assert inferred_corrections(registry, account) == []
     rows = observations(registry, account)
-    assert rows[source, 1].library_label == source
-    assert rows[destination, new_uid].library_label == destination
+    assert rows[source, 1].label == source
+    assert rows[destination, new_uid].label == destination
 
 
 def test_inbox_filing_gets_independent_label_without_link(scenario):
@@ -171,9 +210,9 @@ def test_inbox_filing_gets_independent_label_without_link(scenario):
     clock[0] += 30
     run_pass(registry, account, mailbox)
     rows = observations(registry, account)
-    assert rows["INBOX", uid].library_label is None
-    assert rows[destination, replacement].library_label == destination
-    assert proposals(registry, account, clock) == []
+    assert rows["INBOX", uid].label is None
+    assert rows[destination, replacement].label == destination
+    assert inferred_corrections(registry, account) == []
 
 
 @pytest.mark.parametrize("kind", ["13_folders", "sparse_history"])
@@ -201,15 +240,15 @@ def test_normal_rotation_verifies_relevant_uids_despite_unrelated_history(scenar
         run_pass(registry, account, mailbox)
         clock[0] += 20
     new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
-    observed_proposals = set()
+    observed_retirements = set()
     for _ in range(5):
         run_pass(registry, account, mailbox)
-        observed_proposals.update(proposals(registry, account, clock))
+        observed_retirements.update(inferred_corrections(registry, account))
         clock[0] += 30
     rows = observations(registry, account)
-    assert observed_proposals == {(rows[source, 1].observation_id, rows[destination, new_uid].observation_id)}
+    assert observed_retirements == {(rows[source, 1].observation_id, rows[destination, new_uid].observation_id)}
     assert rows[source, 1].absent_checks == 2 and rows[destination, new_uid].absent_checks == 0
-    assert sum(copy.library_label is not None for copy in rows.values()) == (10 if kind == "13_folders" else 11)
+    assert sum(copy.label is not None for copy in rows.values()) == (9 if kind == "13_folders" else 10)
     if kind == "13_folders":
         selected = {command[1] for command in mailbox.commands if command[0] == "EXAMINE"}
         assert set(extra).issubset(selected)
@@ -406,12 +445,12 @@ def test_pending_placement_withholds_library_label(scenario):
     new_uid = mailbox.append(destination, mailbox.folders[source].pop(1))
     for _ in range(2):
         restart_poll(registry, account, mailbox, clock, seconds=3)
-    assert observations(registry, account)[destination, new_uid].library_label is None
-    assert proposals(registry, account, clock) == []
+    assert observations(registry, account)[destination, new_uid].label is None
+    assert inferred_corrections(registry, account) == []
 
 
 def test_explicit_correction_remains_scoped_to_its_observations(scenario):
-    from ish.index_library import confirm_correction, indexed_examples
+    from ish.index_library import confirm_correction
     from ish.message_library import message_library
     from test_account_indexing import index_connection
 
@@ -429,14 +468,12 @@ def test_explicit_correction_remains_scoped_to_its_observations(scenario):
     old, new, separate = rows[source, 1], rows[destination, replacement], rows[other, unrelated]
     confirm_correction(registry, "owner", account, old.observation_id, new.observation_id, clock[0],
                        connection=index_connection(mailbox))
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     registry = type(registry)(registry.path)
     owned = {entry.observation.observation_id: entry.label for entry in message_library(registry, "owner", account)}
     assert (owned[old.observation_id], owned[new.observation_id], owned[separate.observation_id]) == (
         None, destination, other,
     )
-    operating = {copy.observation_id: copy.label for copy in indexed_examples(registry, "owner", account)}
-    assert operating[separate.observation_id] is None
 
 
 def test_old_uid_backfill_and_new_folder_are_not_arrivals(scenario):
@@ -453,7 +490,7 @@ def test_old_uid_backfill_and_new_folder_are_not_arrivals(scenario):
     clock[0] += 60
     run_pass(registry, account, mailbox)
     assert observations(registry, account)[destination, 2].message.subject == older.subject
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
 
     configuration = AccountConfigurationService(registry)
     current = configuration.resolve("owner", account)
@@ -466,13 +503,12 @@ def test_old_uid_backfill_and_new_folder_are_not_arrivals(scenario):
     clock[0] += 60
     run_pass(registry, account, mailbox)
     assert (new_folder, 1) in observations(registry, account)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
 
 
-def test_proposals_and_labels_follow_owner_account_and_mailbox_binding(scenario, tmp_path, monkeypatch):
+def test_retirements_and_labels_follow_owner_account_and_mailbox_binding(scenario, tmp_path, monkeypatch):
     from ish.account_configuration import AccountConfigurationService, ConfigurationError
     from ish.message_library import message_library
-    from ish.observation_evidence import proposed_corrections
 
     registry, account, mailbox, clock = scenario
     _, second = register_index_account(tmp_path, monkeypatch, username="second@example.test")
@@ -485,15 +521,15 @@ def test_proposals_and_labels_follow_owner_account_and_mailbox_binding(scenario,
     run_pass(registry, account, mailbox)
     clock[0] += 60
     run_pass(registry, account, mailbox)
-    assert len(proposals(registry, account, clock)) == 1
-    assert proposals(registry, second, clock) == []
-    assert proposed_corrections(registry, "other", other, now=clock[0], window=300) == []
+    assert len(inferred_corrections(registry, account)) == 1
+    assert inferred_corrections(registry, second) == []
+    assert inferred_corrections(registry, other, owner="other") == []
     with pytest.raises(ConfigurationError, match="not found"):
         list(message_library(registry, "other", account))
     configuration = AccountConfigurationService(registry)
     current = configuration.resolve("owner", account)
     configuration.update("owner", account, current.revision, dict(username="rebound", password="synthetic"))
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     assert list(message_library(registry, "owner", account)) == []
     assert len(list(message_library(registry, "owner", second))) == 9
 
@@ -532,7 +568,6 @@ def test_established_label_survives_destination_policy_change(scenario, legacy):
     run_pass(registry, account, mailbox)
     entries = {item.observation.observation_id: item for item in message_library(registry, "owner", account)}
     assert entries[old.observation_id].label == folder
-    assert entries[old.observation_id].observation.label is None
 
 
 def test_decoded_field_collision_does_not_link_observations(scenario):
@@ -553,9 +588,9 @@ def test_decoded_field_collision_does_not_link_observations(scenario):
     clock[0] += 60
     run_pass(registry, account, mailbox)
     rows = observations(registry, account)
-    assert rows[source, old_uid].library_label == source
-    assert rows[destination, new_uid].library_label == destination
-    assert proposals(registry, account, clock) == []
+    assert rows[source, old_uid].label == source
+    assert rows[destination, new_uid].label == destination
+    assert inferred_corrections(registry, account) == []
 
 
 def test_copy_first_seen_in_arrival_pass_has_no_verified_source_baseline(scenario, monkeypatch):
@@ -582,7 +617,7 @@ def test_copy_first_seen_in_arrival_pass_has_no_verified_source_baseline(scenari
     copied = observations(registry, account)
     assert copied[source, source_uid].absent_checks == 2
     assert copied[destination, replacement].absent_checks == 0
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
 
 
 def test_competing_departures_remain_ambiguous_when_one_ages_out(scenario):
@@ -599,27 +634,27 @@ def test_competing_departures_remain_ambiguous_when_one_ages_out(scenario):
     run_pass(registry, account, mailbox)
     clock[0] += 60
     run_pass(registry, account, mailbox)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     restart_poll(registry, account, mailbox, clock, seconds=150)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     rows = observations(registry, account)
-    assert rows[first, 1].library_label == first
-    assert rows[second, second_uid].library_label == second
-    assert rows[destination, new_uid].library_label == destination
+    assert rows[first, 1].label == first
+    assert rows[second, second_uid].label == second
+    assert rows[destination, new_uid].label == destination
 
 
-@pytest.mark.parametrize("had_proposal", [False, True])
-def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(scenario, monkeypatch, had_proposal):
+@pytest.mark.parametrize("had_retirement", [False, True])
+def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(scenario, monkeypatch, had_retirement):
     registry, account, mailbox, clock = scenario
-    source, destination, later = DESTINATIONS[:3]
+    source, destination, later, independent = DESTINATIONS[:4]
     run_pass(registry, account, mailbox)
     clock[0] += 30
     mailbox.append(destination, mailbox.folders[source].pop(1))
     run_pass(registry, account, mailbox)
-    if had_proposal:
+    if had_retirement:
         clock[0] += 30
         run_pass(registry, account, mailbox)
-        assert len(proposals(registry, account, clock)) == 1
+        assert len(inferred_corrections(registry, account)) == 1
 
     def fail_list():
         raise OSError("Synthetic LIST failure")
@@ -628,18 +663,19 @@ def test_failed_discovery_breaks_evidence_chain_and_recovery_can_start_again(sce
     with monkeypatch.context() as patch:
         patch.setattr(mailbox, "list_folders", fail_list)
         assert run_pass(registry, account, mailbox)["status"] == "discovery_failed"
-    assert proposals(registry, account, clock) == []
+    persisted = inferred_corrections(registry, account)
+    assert len(persisted) == int(had_retirement)
     restart_poll(registry, account, mailbox, clock)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == persisted
 
-    old = observations(registry, account)[destination, 1]
+    old = observations(registry, account)[independent, 1]
     clock[0] += 30
-    replacement = mailbox.append(later, mailbox.folders[destination].pop(1))
+    replacement = mailbox.append(later, mailbox.folders[independent].pop(1))
     run_pass(registry, account, mailbox)
-    clock[0] += 30
-    run_pass(registry, account, mailbox)
+    for _ in range(3):
+        restart_poll(registry, account, mailbox, clock)
     new = observations(registry, account)[later, replacement]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
+    assert inferred_corrections(registry, account) == persisted + [(old.observation_id, new.observation_id)]
 
 
 def test_aliased_move_receipt_applies_only_to_the_bound_mailbox(scenario, tmp_path, monkeypatch):
@@ -670,7 +706,6 @@ def test_aliased_move_receipt_applies_only_to_the_bound_mailbox(scenario, tmp_pa
         db.execute("UPDATE sorting_dispatches SET binding=? WHERE operation_id=?", (alias, operation))
 
     from ish.message_library import message_library
-    from ish.observation_evidence import proposed_corrections
 
     for _ in range(2):
         clock[0] += 30
@@ -679,9 +714,9 @@ def test_aliased_move_receipt_applies_only_to_the_bound_mailbox(scenario, tmp_pa
     entries = {(row.observation.folder, row.observation.uid): row for row in message_library(registry, "other", shared)}
     placed = entries[destination, replacement]
     assert placed.label is None
-    assert proposed_corrections(registry, "other", shared, now=clock[0], window=300) == []
-    assert observations(registry, distinct)[destination, replacement].library_label == destination
-    assert len(proposals(registry, distinct, clock)) == 1
+    assert inferred_corrections(registry, shared, owner="other") == []
+    assert observations(registry, distinct)[destination, replacement].label == destination
+    assert len(inferred_corrections(registry, distinct)) == 1
 
 
 @pytest.mark.parametrize("phase", ["pending", "sending", "outcome_unknown"])
@@ -702,8 +737,8 @@ def test_unresolved_source_blocks_proposal_to_an_unrelated_folder(scenario, phas
     rows = observations(registry, account)
     assert rows[source, 1].absent_checks == 2
     assert rows[alternate, replacement].absent_checks == 0
-    assert proposals(registry, account, clock) == []
-    assert rows[source, 1].library_label is None
+    assert inferred_corrections(registry, account) == []
+    assert rows[source, 1].label is None
 
 
 @pytest.mark.parametrize("history_first", [False, True])
@@ -772,11 +807,11 @@ def test_reversed_order_waits_for_replacement_check_after_second_absence(scenari
     clock[0] += 30
     run_pass(registry, account, mailbox)
     assert observations(registry, account)[source, 1].absent_checks == 2
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     clock[0] += 30
     run_pass(registry, account, mailbox)
     new = observations(registry, account)[destination, new_uid]
-    assert proposals(registry, account, clock) == [(old.observation_id, new.observation_id)]
+    assert inferred_corrections(registry, account) == [(old.observation_id, new.observation_id)]
 
 
 def test_competing_arrival_in_last_folder_vetoes_pending_retirement(scenario):
@@ -802,15 +837,15 @@ def test_competing_arrival_in_last_folder_vetoes_pending_retirement(scenario):
     run_pass(registry, account, mailbox)
     assert ("EXAMINE", extras[-1]) not in mailbox.commands
     assert (extras[-1], second) not in observations(registry, account)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     for _ in range(3):
         clock[0] += 30
         run_pass(registry, account, mailbox)
-        assert proposals(registry, account, clock) == []
+        assert inferred_corrections(registry, account) == []
     rows = observations(registry, account)
     assert rows[source, 1].absent_checks == 2
-    assert rows[destination, first].library_label == destination
-    assert rows[extras[-1], second].library_label == extras[-1]
+    assert rows[destination, first].label == destination
+    assert rows[extras[-1], second].label == extras[-1]
 
 
 def test_embedding_cooldown_does_not_break_verified_mailbox_evidence(scenario):
@@ -835,7 +870,7 @@ def test_embedding_cooldown_does_not_break_verified_mailbox_evidence(scenario):
     clock[0] += 30
     verify_mailbox()
     rows = observations(registry, account)
-    assert proposals(registry, account, clock) == [(rows[source, 1].observation_id,
+    assert inferred_corrections(registry, account) == [(rows[source, 1].observation_id,
                                                    rows[destination, replacement].observation_id)]
 
 
@@ -853,14 +888,14 @@ def test_source_and_replacement_can_be_verified_on_different_passes(scenario, re
         clock[0] += 30
     replacement = mailbox.append(destination, mailbox.folders[source].pop(1))
     run_pass(registry, account, mailbox)
-    assert proposals(registry, account, clock) == []
+    assert inferred_corrections(registry, account) == []
     seen = set()
     for _ in range(4):
         clock[0] += 30
         run_pass(registry, account, mailbox)
-        seen.update(proposals(registry, account, clock))
+        seen.update(inferred_corrections(registry, account))
     rows = observations(registry, account)
     old, new = rows[source, 1], rows[destination, replacement]
     assert old.absent_checks == 2 and new.absent_checks == 0
-    assert (old.library_label, new.library_label) == (source, destination)
+    assert (old.label, new.label) == (None if recent_hit else source, destination)
     assert seen == ({(old.observation_id, new.observation_id)} if recent_hit else set())

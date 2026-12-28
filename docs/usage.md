@@ -217,9 +217,9 @@ This procedure applies until all supported mixed registries complete the upgrade
 
 Confirm a change only when you can identify the exact two copies and verify that a person moved the mail.
 Equal content or a missing UID alone can also result from copying and deletion.
-The index keeps those cases ambiguous until you confirm the change.
-Ordinary index passes also record evidence for offline evaluation of possible corrections.
-Use confirmation to change the current training label.
+The index keeps each independently eligible label when it cannot establish a relationship.
+Ordinary index passes can infer a correction when verified evidence completes within five minutes.
+Use confirmation to retire an earlier label when you know which two observations belong to the change.
 
 1. Run `observations` in place of `once`.
 2. Find the previous and replacement observation IDs.
@@ -247,7 +247,7 @@ The training process uses only the registry. It requires no YAML file, IMAP conn
 
 1. [Index the imported account](#index-an-imported-account).
 2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
-3. Make sure two or more destinations each have at least two eligible examples.
+3. Check that at least two destinations have ten eligible messages and two distinct inputs each.
 4. Make sure every indexed destination meets that minimum.
 5. Run training as the registry owner.
 
@@ -268,10 +268,18 @@ After a fit or publication error, the previous model stays in the registry.
 The automatic sorter loads the latest compatible publication each pass.
 It can continue to use an earlier compatible model after a failed fit.
 
-Check `eligible_by_source` for retained, indexed and confirmed correction counts.
-Check `excluded` for missing vectors, ambiguous labels and other exclusions.
+Check `eligible_by_source` for retained, indexed and explicit correction counts.
+Check `excluded` for missing vectors and other exclusions.
+Check `destination_assessment` for each folder's message count, input group count and deferral reason.
+A repeated deferral means the folder was deferred in the current run and the last comparable publication.
+A missing comparable assessment leaves the previous outcome unknown.
 Check `fit`, `held_out` and `folders` for evaluation counts, precision and recall.
-If training reports `destinations_unverified`, finish indexing the destination folders.
+If a folder reports `unverified_identity`, finish indexing it.
+
+A new destination becomes available for predictions after a model includes it.
+The existing model can continue sorting to its published destinations while they remain authorized and keep their identities.
+A skipped or unsuccessful training run preserves the last compatible model and its training schedule.
+Training skips replacement if a split conflict would drop a qualified destination from that model.
 For containers, see [Train a registry account in Docker](docker.md#train-a-registry-account-in-docker).
 
 ## Run registry automatic sorting

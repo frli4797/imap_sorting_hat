@@ -256,8 +256,8 @@ Preserve explicit user corrections. Never replace them automatically.
 This can leave duplicate examples or conflicting labels. We accept that risk to avoid erasing a valid decision on weak evidence.
 A server rule or a copy followed by deletion between scans can look like a user move.
 
-The [current indexer](architecture.md#registry-indexing) requires operator confirmation.
-It records when it first saw the message and counts absence checks. These facts alone cannot establish when a move occurred.
+The [indexer](architecture.md#registry-indexing) can infer a retirement from a complete chain of evidence.
+A first-seen time and absence count alone cannot establish when a move occurred.
 
 Use ordinary polling evidence within the same account and mailbox before retiring a label.
 Only a successful check of the relevant UID range proves presence or absence.
@@ -267,7 +267,7 @@ Do not require repeated scans of unrelated history.
 2. Find exactly one disappearance and one new arrival in a different eligible folder.
    The last verified presence must precede the first verified arrival.
    ISH must have seen the arrival by the first successful check that found the old UID absent.
-   Complete the checks within one [time limit](roadmap.md#pr-6-train-on-eligible-observations) from that last presence. Never extend it on retry.
+   Complete the checks within 300 seconds of that last presence, including the boundary. Never extend it on retry.
 3. Match all stored sender, recipient, subject and body fields exactly.
    Reject competing matches or gaps that could hide a match. Expiry cannot resolve earlier ambiguity.
 4. Verify the old UID is absent on two separate successful passes.
@@ -381,7 +381,7 @@ Count each eligible imported record and each eligible indexed observation indepe
 Replaying the same import or scanning the same observation adds no example.
 Exclude unresolved labels. Preserve independently valid labels even when they disagree.
 Uncertainty about a copy or independent delivery alone does not invalidate a folder label.
-The [current trainer](architecture.md#independent-account-training) still collapses identical inputs and excludes groups with competing labels.
+The [trainer](architecture.md#independent-account-training) uses every independently eligible label.
 
 Keep all examples with the same exact formatted input in one partition, across folders and sources.
 Apply this rule to fitting, calibration, threshold selection and final evaluation whenever those steps run.
@@ -392,7 +392,6 @@ Otherwise repeated text or threshold tuning can inflate the reported results.
 
 **Accepted for registry PR 6.** Adding a destination must never interrupt sorting to existing valid destinations.
 A user can introduce a folder and file examples there while ISH continues sorting other mail.
-The [current trainer](architecture.md#independent-account-training) still requires examples for every destination.
 
 | Set | Rule |
 | --- | --- |
@@ -422,14 +421,18 @@ An unsuccessful split does not prove that no valid split exists.
 
 Use the last compatible training report to identify previously deferred folders, including after a restart.
 Compare the same mailbox, profile generation, folder name and `UIDVALIDITY`.
-Flag a second consecutive deferral and show the current reason, eligible message count and input group count.
+Flag destinations deferred both now and in the last comparable publication.
+Show the current reason, eligible message count and input group count.
 Report deferrals even when no model can be published.
 Without a comparable report, show the current outcome and leave the previous outcome unknown.
 Keep the last publication intact if training skips publication or fails.
 
 Give qualifying deferred folders priority over other new folders.
-If the split still excludes one, try one deterministic alternative that assigns its input groups first.
-Keep the alternative only if it helps deferred folders, preserves established qualifying destinations and covers at least as many folders.
+Try one alternative if the split excludes a qualified established or previously deferred folder.
+Give the first excluded established folder priority, or the first excluded previously deferred folder if none qualifies for that priority.
+Keep every established folder included by the first split and cover at least as many folders.
+Prefer greater established coverage first, then greater coverage of previously deferred folders.
+If both attempts exclude a still-qualified established folder because of a split conflict, keep the compatible publication.
 Keep identical inputs together in both attempts. Use only filing counts and group membership to choose the split.
 Never use evaluation scores to choose a partition.
 

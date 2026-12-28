@@ -3,8 +3,10 @@
 import json
 
 from .account_mailbox import mailbox_binding
-from .index_library import matches_index_content_key, move_label_guards, scoped_id
-from .message import Message
+from .index_library import decode_stored_message, move_label_guards, scoped_id
+
+
+CORRECTION_SECONDS = 300
 
 
 def start_scan(registry, owner, account, revision):
@@ -114,58 +116,53 @@ def record_window(db, scope, folder, validity, first, last, present, *, caught_u
         )
 
 
-def proposed_corrections(registry, owner, account, *, now, window):
-    """Propose retiring an eligible label without changing the observation or training."""
-    if window <= 0:
-        raise ValueError("Supply a positive correction evaluation window.")
-    with registry._connect(read_only=True) as db:
-        db.execute("BEGIN")
-        scope, snapshot = scoped_id(db, registry, owner, account)
-        if scope is None or not db.execute(
-            "SELECT 1 FROM pragma_table_info('index_scopes') WHERE name='proof_pass'",
-        ).fetchone():
-            return []
-        rows = db.execute(
-            """SELECT a.id, b.id, b.hash, c.payload FROM index_observations b
-               JOIN index_scopes s ON s.id=b.scope
-               JOIN index_observations a ON a.scope=b.scope AND a.id=b.retirement_source
-               JOIN index_content c ON c.scope=b.scope AND c.hash=b.hash
-               JOIN index_folders old ON old.scope=a.scope AND old.name=a.folder AND old.validity=a.validity
-               JOIN index_folders new ON new.scope=b.scope AND new.name=b.folder AND new.validity=b.validity
-               WHERE b.scope=:scope AND b.retirement_source IS NOT NULL
-                 AND s.proof_pass=s.proof_complete AND s.proof_revision=:revision
-                 AND s.proof_epoch=json_extract(b.retirement_proof, '$.epoch')
-                 AND json_extract(b.retirement_proof, '$.confirmed') BETWEEN b.first_seen AND :now
-                 AND json_extract(b.retirement_proof, '$.present')>=:since
-                 AND b.first_seen<=:now AND a.absent>=2 AND b.absent=0
-                 AND old.listed=1 AND old.eligible=1 AND new.listed=1 AND new.eligible=1
-                 AND NOT EXISTS (
-                     SELECT 1 FROM index_folders f LEFT JOIN index_coverage c
-                       ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
-                     WHERE f.scope=b.scope AND f.listed=1 AND (
-                         f.arrival_baseline IS NULL OR f.arrival_baseline>b.first_seen
-                         OR f.arrival_frontier IS NULL OR f.arrival_frontier NOT BETWEEN b.first_seen AND :now
-                         OR c.high_water IS NULL OR c.high_water<>f.newest
-                     )
+def retire_proven(db, scope, snapshot, account, now):
+    """Commit valid retirements and consume their proof in the completed pass."""
+    rows = db.execute(
+        """SELECT a.id, b.id, b.hash, CAST(c.payload AS BLOB) FROM index_observations b
+           JOIN index_scopes s ON s.id=b.scope
+           JOIN index_observations a ON a.scope=b.scope AND a.id=b.retirement_source AND a.hash=b.hash
+           JOIN index_content c ON c.scope=b.scope AND c.hash=b.hash
+           JOIN index_folders old ON old.scope=a.scope AND old.name=a.folder AND old.validity=a.validity
+           JOIN index_folders new ON new.scope=b.scope AND new.name=b.folder AND new.validity=b.validity
+           WHERE b.scope=:scope AND b.retirement_source IS NOT NULL
+             AND s.proof_pass=s.proof_complete AND s.proof_revision=:revision
+             AND s.proof_epoch=json_extract(b.retirement_proof, '$.epoch')
+             AND json_extract(b.retirement_proof, '$.confirmed') BETWEEN b.first_seen AND :now
+             AND json_extract(b.retirement_proof, '$.present')>=:since
+             AND b.first_seen<=:now AND a.absent>=2 AND b.absent=0
+             AND old.listed=1 AND old.eligible=1 AND new.listed=1 AND new.eligible=1
+             AND NOT EXISTS (
+                 SELECT 1 FROM index_folders f LEFT JOIN index_coverage c
+                   ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
+                 WHERE f.scope=b.scope AND f.listed=1 AND (
+                     f.arrival_baseline IS NULL OR f.arrival_baseline>b.first_seen
+                     OR f.arrival_frontier IS NULL OR f.arrival_frontier NOT BETWEEN b.first_seen AND :now
+                     OR c.high_water IS NULL OR c.high_water<>f.newest
                  )
-                 AND NOT EXISTS (SELECT 1 FROM index_observations peer
-                                 WHERE peer.scope=b.scope AND peer.hash=b.hash AND peer.id NOT IN (a.id,b.id))
-                 AND NOT EXISTS (SELECT 1 FROM index_corrections x WHERE x.scope=b.scope
-                                 AND (x.previous IN (a.id,b.id) OR x.replacement IN (a.id,b.id)))
-               ORDER BY b.id""",
-            dict(scope=scope, revision=snapshot.revision, now=now, since=now-window),
-        ).fetchall()
-        if not rows:
-            return []
-        sources, targets, unresolved = move_label_guards(db, scope, account, mailbox_binding(snapshot.values))
-        blocked = sources | targets | unresolved
-        proposals = []
-        for previous, replacement, key, payload in rows:
-            if previous in blocked or replacement in blocked:
-                continue
-            try:
-                if matches_index_content_key(key, Message(None, *json.loads(payload))):
-                    proposals.append((previous, replacement))
-            except (TypeError, ValueError, RecursionError):
-                continue
-        return proposals
+             )
+             AND NOT EXISTS (SELECT 1 FROM index_observations peer
+                             WHERE peer.scope=b.scope AND peer.hash=b.hash AND peer.id NOT IN (a.id,b.id))
+             AND NOT EXISTS (SELECT 1 FROM index_corrections x WHERE x.scope=b.scope
+                             AND (x.previous IN (a.id,b.id) OR x.replacement IN (a.id,b.id)))
+           ORDER BY b.id""",
+        dict(scope=scope, revision=snapshot.revision, now=now, since=now-CORRECTION_SECONDS),
+    ).fetchall()
+    if not rows:
+        return
+    candidates = [observation for row in rows for observation in row[:2]]
+    sources, targets, unresolved = move_label_guards(
+        db, scope, account, mailbox_binding(snapshot.values), candidates=candidates,
+    )
+    blocked = sources | targets | unresolved
+    for previous, replacement, key, payload in rows:
+        if previous in blocked or replacement in blocked or decode_stored_message(key, payload) is None:
+            continue
+        db.execute(
+            """INSERT INTO index_corrections (scope, previous, replacement, confirmed, origin)
+               VALUES (?, ?, ?, ?, 'inferred')""", (scope, previous, replacement, now),
+        )
+        db.execute(
+            "UPDATE index_observations SET retirement_source=NULL, retirement_proof=NULL WHERE scope=? AND id=?",
+            (scope, replacement),
+        )

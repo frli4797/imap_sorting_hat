@@ -1,6 +1,6 @@
 """Fit, evaluate and atomically publish an offline account model."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import replace
 import hashlib
 import io
@@ -15,6 +15,7 @@ import numpy as np
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
 from .embedding_compatibility import PROFILES
+from .folders import configured_folder_from_entry, mailbox_name_key
 from .index_library import preserve_legacy_discovery
 from .model_training import balanced_forest
 from .registry_embeddings import set_profile
@@ -29,29 +30,109 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS account_training_models (
 )"""
 
 
-def _partition(labels, counts):
-    """Hold out about 25 percent and keep each class in both partitions."""
-    rng = np.random.default_rng(0)
-    target = max(len(counts), (len(labels) + 3) // 4)
-    quotas = {label: max(1, count // 4) for label, count in counts.items()}
-    for label in sorted(counts, key=lambda label: (-(counts[label] % 4), label)):
-        if sum(quotas.values()) >= target:
-            break
-        if quotas[label] < counts[label] - 1:
-            quotas[label] += 1
-    fit, held_out = [], []
-    for label, quota in sorted(quotas.items()):
-        indexes = rng.permutation(np.flatnonzero(labels == label))
-        held_out.extend(indexes[:quota])
-        fit.extend(indexes[quota:])
-    return fit, held_out
+def _partition(labels, inputs, eligible, established, deferred):
+    """Anchor a deterministic grouped split, with one retry for deferred folders."""
+    folder_groups, group_rows = defaultdict(set), defaultdict(list)
+    for row, (label, group) in enumerate(zip(labels, inputs, strict=True)):
+        if label in eligible:
+            folder_groups[label].add(group)
+            group_rows[group].append(row)
+
+    def anchor(order):
+        """Reserve only the groups needed to give each accepted folder both sides."""
+        assignments, included = {}, set()
+        for folder in order:
+            groups = folder_groups[folder]
+            needed = {False, True} - {assignments[group] for group in groups if group in assignments}
+            available = sorted(groups - assignments.keys(), key=lambda key: (len(group_rows[key]), key))
+            if len(available) < len(needed):
+                continue
+            if True in needed:
+                assignments[available.pop(0)] = True
+            if False in needed:
+                assignments[available[-1]] = False
+            included.add(folder)
+        return assignments, included
+
+    size = lambda folder: (len(folder_groups[folder]), folder)
+    normal = sorted(eligible, key=lambda folder: (folder not in established, folder not in deferred, *size(folder)))
+    assignments, included = anchor(normal)
+    retryable = (established | deferred) - included
+    retry = next((folder for folder in normal if folder in retryable), None)
+    if retry is not None:
+        alternative, covered = anchor([retry] + [folder for folder in normal if folder != retry])
+        previous_coverage = (len(included & established), len(included & deferred))
+        alternative_coverage = (len(covered & established), len(covered & deferred))
+        if ((included & established) <= covered and len(covered) >= len(included)
+                and alternative_coverage > previous_coverage):
+            assignments, included = alternative, covered
+
+    groups = {key: [row for row in rows if labels[row] in included] for key, rows in group_rows.items()}
+    target = sum(map(len, groups.values())) / 4
+    held_count = sum(len(groups[key]) for key, held in assignments.items() if held)
+    for key in sorted(groups.keys() - assignments.keys(), key=lambda key: (-len(groups[key]), key)):
+        count = len(groups[key])
+        hold = abs(held_count + count - target) < abs(held_count - target)
+        assignments[key] = hold
+        if hold:
+            held_count += count
+    fit, held = [], []
+    for key in sorted(groups):
+        (held if assignments[key] else fit).extend(groups[key])
+    return fit, held, included
 
 
-def _evaluate(vectors, labels, counts):
+def _assess_destinations(scope, settings, labels, inputs, missing, saved):
+    """Report each destination and compare only against a scoped published assessment."""
+    counts = Counter(labels)
+    groups = defaultdict(set)
+    for label, group in zip(labels, inputs, strict=True):
+        groups[label].add(group)
+    destinations = set(scope.destinations)
+    for entry in settings.values["destination_folders"]:
+        folder = configured_folder_from_entry(entry)
+        if not folder.include_subfolders:
+            destinations.add(mailbox_name_key(folder.name))
+    prior = saved.get("destination_assessment", {}) if saved else {}
+    assessments, eligible, deferred = {}, set(), set()
+    for folder in sorted(destinations):
+        validity = scope.generations.get(folder)
+        count, distinct = counts[folder], len(groups[folder])
+        previous = prior.get(folder) if isinstance(prior, dict) else None
+        comparable = isinstance(previous, dict) and validity is not None and previous.get("uidvalidity") == validity
+        previously_deferred = previous.get("reason") is not None if comparable else None
+        reason = None
+        if type(validity) is not int or not 1 <= validity < 2 ** 32:
+            reason = "unverified_identity"
+        elif count < 10:
+            reason = "missing_vectors" if count + missing[folder] >= 10 else "insufficient_messages"
+        elif distinct < 2:
+            reason = "insufficient_groups"
+        else:
+            eligible.add(folder)
+            if previously_deferred:
+                deferred.add(folder)
+        assessments[folder] = dict(uidvalidity=validity, eligible=count, groups=distinct,
+                                   missing_vectors=missing[folder], reason=reason,
+                                   previously_deferred=previously_deferred, fit=0, held_out=0)
+    established = set(saved["compatibility"]["destinations"]) if saved else set()
+    fit, held, included = _partition(labels, inputs, eligible, established, deferred)
+    fit_counts, held_counts = Counter(labels[row] for row in fit), Counter(labels[row] for row in held)
+    for folder, evidence in assessments.items():
+        if folder in eligible - included:
+            evidence["reason"] = "split_conflict"
+        evidence["repeated_deferral"] = (
+            None if evidence["previously_deferred"] is None
+            else bool(evidence["reason"] and evidence["previously_deferred"])
+        )
+        evidence.update(fit=fit_counts[folder], held_out=held_counts[folder])
+    return fit, held, included, assessments
+
+
+def _evaluate(vectors, labels, counts, fit, held_out):
     """Fit the real forest and report held-out precision and recall by folder."""
     X = np.asarray(vectors, dtype=np.float32)
     y = np.asarray(labels)
-    fit, held_out = _partition(y, counts)
     classifier = balanced_forest()
     classifier.fit(X[fit], y[fit])
     expected = y[held_out]
@@ -147,24 +228,33 @@ class AccountTraining:
             if changing:
                 scope = replace(scope, selection=selection._replace(profile=candidate_profile,
                                                                   generation=selection.generation + 1))
-            saved = None if force or changing else self._compatible_report(db, scope)
-            if saved:
+            saved = None if changing else self._compatible_report(db, scope)
+            if saved and not force:
                 due = saved["published_at"] + interval
                 if self.clock() < due:
                     return {"status": "not_due", "next_at": due}
 
-            vectors, labels, report, digest = collect(db, self.owner, self.account, scope, index, settings)
+            vectors, labels, inputs, missing, corpus_report, digest = collect(
+                db, self.owner, self.account, scope, index, settings,
+            )
             db.rollback()
-            counts = Counter(labels)
-            report.update(fit=0, held_out=0, destinations=list(scope.destinations))
+            fit, held, included, assessment = _assess_destinations(scope, settings, labels, inputs, missing, saved)
+            report = dict(corpus_report, fit=0, held_out=0, destinations=sorted(included),
+                          destination_assessment=assessment, evaluation_method="exact-input-groups-v1",
+                          prior_assessment="available" if any(
+                              value["previously_deferred"] is not None for value in assessment.values()
+                          ) else "unknown")
             if not scope.selection or not scope.selection.profile:
                 return dict(report, status="inactive_profile")
-            if any(type(value) is not int or not 1 <= value < 2 ** 32 for value in scope.generations.values()):
-                return dict(report, status="destinations_unverified")
-            if len(counts) < 2 or any(counts[label] < 2 for label in scope.destinations):
-                return dict(report, status="insufficient_examples", eligible_by_folder=dict(counts))
+            if saved and any(assessment[folder]["reason"] == "split_conflict"
+                             for folder in saved["compatibility"]["destinations"]):
+                return dict(report, status="established_split_conflict")
+            if len(included) < 2:
+                return dict(report, status="insufficient_examples",
+                            eligible_by_folder={folder: value["eligible"] for folder, value in assessment.items()})
             try:
-                artifact, evaluation = _evaluate(vectors, labels, counts)
+                counts = {folder: assessment[folder]["eligible"] for folder in included}
+                artifact, evaluation = _evaluate(vectors, labels, counts, fit, held)
             except Exception:
                 # Model exceptions may include input data. Return only aggregate counts.
                 return dict(report, status="fit_failed")
@@ -176,12 +266,14 @@ class AccountTraining:
                 version, current, index, settings = self._read(db)
                 if current != starting:
                     return dict(report, status="stale_inputs")
-                _, _, fresh_report, fresh_digest = collect(db, self.owner, self.account, scope, index, settings)
+                *_, fresh_report, fresh_digest = collect(db, self.owner, self.account, scope, index, settings)
                 db.rollback()
-                if fresh_digest != digest or any(report[key] != value for key, value in fresh_report.items()):
+                if fresh_digest != digest or fresh_report != corpus_report:
                     return dict(report, status="stale_inputs")
 
-            report.update(evaluation, compatibility=manifest_for(scope, self.owner, self.account), corpus_digest=digest,
+            published = replace(scope, destinations=tuple(sorted(included)),
+                                generations={folder: scope.generations[folder] for folder in sorted(included)})
+            report.update(evaluation, compatibility=manifest_for(published, self.owner, self.account), corpus_digest=digest,
                           publication=str(uuid4()), artifact_digest=hashlib.sha256(artifact).hexdigest())
             try:
                 # Coordinate the publication with native move dispatch, leaving the fit independent.

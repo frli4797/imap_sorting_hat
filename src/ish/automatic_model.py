@@ -2,7 +2,7 @@
 
 import hashlib
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import joblib
 import numpy as np
@@ -59,7 +59,8 @@ def _publication(db, registry, owner, account, revision):
     report = publication_report(saved[1], manifest, saved[2])
     if report is None or type(artifact) is not bytes or hashlib.sha256(artifact).hexdigest() != report["artifact_digest"]:
         raise PreviewError("model_corrupt")
-    return scope, report, artifact
+    subset = replace(scope, destinations=tuple(manifest["destinations"]), generations=manifest["generations"])
+    return subset, report, artifact
 
 
 def load_model(registry, owner, account, revision):

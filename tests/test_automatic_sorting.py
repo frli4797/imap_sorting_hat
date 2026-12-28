@@ -189,8 +189,8 @@ def test_training_snapshot_revalidated_before_moves(automatic_fixture, monkeypat
     def change_mailbox(state):
         original_save(state)
         if stale == "hierarchy":
-            mailbox.folders["INBOX/Work/C"] = {}
-            mailbox.generations["INBOX/Work/C"] = 99
+            mailbox.folders["INBOX/Work/A/Child"] = {}
+            mailbox.generations["INBOX/Work/A/Child"] = 99
         else:
             mailbox.generations["INBOX/Work/A"] += 1
 
@@ -1188,6 +1188,7 @@ def test_compatible_model_cannot_authorize_claim_after_threshold_edit(automatic_
 
 @pytest.mark.parametrize(("change", "expected"), [
     ("settings", "configuration_changed"),
+    ("addition", "configuration_changed"),
     ("model", "model_changed"),
     ("generation", "source_generation_changed"),
     ("automatic", "already_dispatched"),
@@ -1210,6 +1211,10 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
         assert mailbox.folders == before
         if change == "settings":
             settings(fixture, 0, poll_interval_seconds=60)
+        elif change == "addition":
+            settings(fixture, 0, destination_folders=[
+                {"name": "INBOX/Work", "include_subfolders": True}, "Later",
+            ])
         elif change == "model":
             assert AccountTraining(fixture.registry, "alice", account).run(force=True)["status"] == "published"
         elif change == "generation":
@@ -1223,3 +1228,40 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
         else:
             assert response.status_code == 200 and response.json["items"][0]["reason"] == expected
         assert len(mailbox.native_moves) == count
+
+
+def test_additive_destination_keeps_the_publication_for_preview_and_dispatch(automatic_fixture):
+    """Use only the published classes before and after the next discovery."""
+    from ish.account_training import AccountTraining
+    from ish.sorting_preview import preview_account
+
+    fixture = automatic_fixture
+    enable_live(fixture)
+    mailbox = fixture.mailboxes[0]
+    account = fixture.accounts[0].id
+    trainer = AccountTraining(fixture.registry, "alice", account)
+    published = trainer.report()
+    mailbox.folders["Later"] = {}
+    mailbox.generations["Later"] = 99
+    with fixture.registry._connect() as db:
+        before = db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall()
+    settings(fixture, 0, destination_folders=[
+        {"name": "INBOX/Work", "include_subfolders": True}, "Later",
+    ])
+    with fixture.registry._connect() as db:
+        assert db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall() == before
+    for now in (1000, 1030):
+        page = preview_account(type(fixture.registry)(fixture.registry.path), "alice", account)
+        assert page["model_status"] == "ready"
+        assert {row["destination"] for row in page["decisions"] if row.get("destination")} <= set(
+            published["compatibility"]["destinations"],
+        )
+        result = tick(fixture, now)[account]
+        assert result["status"] == "dry_run" and result["proposed"] > 0
+        assert result["model_publication"] == published["publication"]
+        index_sources(fixture, 0)
+    assert trainer.report() == published
+    result = tick(fixture, 1060, live=True)[account]
+    assert result["status"] == "complete"
+    assert {target for _, _, target in mailbox.native_moves} == set(published["compatibility"]["destinations"])
+    fixture.embeddings.assert_not_called()
