@@ -17,6 +17,7 @@ from .account_training import AccountTraining
 _EVENT = "ish_registry_v1"
 _SERVICES = {"index", "automatic", "training"}
 _MODES = {"dry_run", "live", "unknown"}
+_HEALTHY = {"complete", "dry_run", "published"}
 _DECISIONS = {"ambiguous", "confident", "disallowed_destination", "index_pending", "low_confidence",
               "same_folder", "vector_unavailable", "index_invalid"}
 _MOVES = {"pending", "sending", "acknowledged", "applied", "stale", "unsupported", "not_attempted",
@@ -73,9 +74,7 @@ def public_pass(service, result, duration):
                   if type(result.get(name)) is bool}
     if incomplete:
         event["limits"] = incomplete
-    if status in ("complete", "dry_run") and service == "automatic" and (
-        any(incomplete.values()) or set(event.get("moves", {})) - {"applied"}
-    ):
+    if status in _HEALTHY and set(event.get("moves", {})) - {"applied"}:
         event["outcome"] = "partial"
     if result.get("issues"):
         event["issues"] = sorted({_bounded(issue, _ISSUES) for issue in result["issues"]})
@@ -186,6 +185,7 @@ class Monitor:
         self.service = _bounded(service, _SERVICES)
         self.metrics = None
         self._idle_at = float("-inf")
+        self._first_healthy = True
 
     def start(self, registry, *, scope=None):
         """Start the opted-in exporter with its own registry and a restricted bind."""
@@ -208,7 +208,9 @@ class Monitor:
             self.duration = Histogram("ish_registry_pass_duration_seconds", "Observed parent pass time",
                                       ("service", "mode"), **factory)
             self.success = Gauge("ish_registry_last_success_timestamp_seconds", "Last observed successful pass",
-                                 ("service", "mode"), **factory)
+                                 ("service",), **factory)
+            self.loop_at = Gauge("ish_registry_loop_timestamp_seconds", "Last observed parent activity time",
+                                 ("service",), **factory)
             self.result_at = Gauge("ish_registry_last_result_timestamp_seconds", "Last received child report time",
                                    ("service",), **factory)
             self.work = MetricCounter("ish_registry_observed", "Observed counts from child results",
@@ -224,7 +226,7 @@ class Monitor:
     def _emit(event):
         """Write one allowlisted stdout event without waiting on a collector pipe."""
         try:
-            line = json.dumps(event, allow_nan=False, sort_keys=True) + "\n"
+            line = json.dumps(event, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
             try:
                 fd = sys.stdout.fileno()
                 pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
@@ -233,9 +235,21 @@ class Monitor:
             if not pipe:
                 print(line, end="", flush=True)
                 return
+            maximum = os.fpathconf(fd, "PC_PIPE_BUF")
             payload = line.encode()
-            if len(payload) > os.fpathconf(fd, "PC_PIPE_BUF"):
-                return
+            if len(payload) > maximum:
+                summary = {key: event[key] for key in ("event", "service", "kind", "mode", "outcome", "cause")
+                           if key in event}
+                summary["detail_omitted"] = True
+                summary["uncertain"] = (
+                    event.get("outcome") == "unknown"
+                    or bool({"outcome_unknown", "flags_unverified"} & event.get("moves", {}).keys())
+                    or "embedding_request_uncertain" in event.get("provider_batches", {})
+                    or "embedding_request_uncertain" in event.get("issues", ())
+                )
+                payload = (json.dumps(summary, separators=(",", ":")) + "\n").encode()
+                if len(payload) > maximum:
+                    return
             blocking = os.get_blocking(fd)
             if blocking:
                 os.set_blocking(fd, False)
@@ -252,12 +266,30 @@ class Monitor:
         try:
             if self.metrics is not None:
                 self.work.labels(self.service, "unknown", "schedule", "idle").inc()
+                self.loop_at.labels(self.service).set(time.time())
             now = time.monotonic()
             if now - self._idle_at >= 60:
                 self._idle_at = now
                 self._emit(dict(event=_EVENT, service=self.service, kind="idle"))
         except Exception:
             pass
+
+    def _report(self, event):
+        """Share idle cadence with quiet passes while keeping first success and recovery."""
+        healthy = event["outcome"] in _HEALTHY
+        quiet = healthy and not (
+            any(event.get("counts", {}).values()) or any(event.get("limits", {}).values())
+            or event.get("decisions") or event.get("moves") or event.get("issues")
+            or event.get("provider_batches") or event.get("provider_deferrals")
+            or event.get("progress", {}).get("discovery_complete", 1) == 0
+            or event.get("progress", {}).get("pending", 0)
+        )
+        now = time.monotonic()
+        if not quiet or self._first_healthy or now - self._idle_at >= 60:
+            if quiet:
+                self._idle_at = now
+            self._emit(event)
+        self._first_healthy = not healthy
 
     def observe(self, result, duration, *, failure=None):
         """Count one result; a lost child provides no item or provider evidence."""
@@ -268,19 +300,23 @@ class Monitor:
             event = public_pass(self.service, result, duration)
             if result is None and failure is not None:
                 event["cause"] = "child_timeout" if failure == "deadline_exceeded" else "child_result_unavailable"
-            self._emit(event)
+            self._report(event)
             if self.metrics is None:
                 return
+            self.loop_at.labels(self.service).set(time.time())
             mode, outcome = event["mode"], event["outcome"]
             self.passes.labels(self.service, mode, outcome).inc()
             self.duration.labels(self.service, mode).observe(duration)
             if result is not None:
                 self.result_at.labels(self.service).set(time.time())
-            if outcome in ("complete", "dry_run", "published"):
-                self.success.labels(self.service, mode).set(time.time())
+            if outcome in _HEALTHY:
+                self.success.labels(self.service).set(time.time())
             for kind in ("counts", "decisions", "moves", "provider_batches", "provider_deferrals"):
                 for name, count in event.get(kind, {}).items():
                     self.work.labels(self.service, mode, kind, name).inc(count)
+            for name, limited in event.get("limits", {}).items():
+                if limited:
+                    self.work.labels(self.service, mode, "limit", name).inc()
             if "cause" in event:
                 self.work.labels(self.service, mode, "failure", event["cause"]).inc()
             for issue in event.get("issues", []):

@@ -156,3 +156,66 @@ def test_full_collector_pipe_does_not_block_pass_reporting(monkeypatch):
         if reader is not None:
             os.close(reader)
         os.close(writer)
+
+
+def test_empty_successful_passes_coalesce_without_hiding_failure_or_first_recovery(monkeypatch, capsys):
+    now = [100]
+    monkeypatch.setattr(registry_monitoring, "time", Mock(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(registry_monitoring, "start_http_server", Mock())
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monitor = Monitor("automatic")
+    monitor.start(None)
+    empty = {"status": "dry_run", "mode": "dry_run", "examined": 0, "decisions": {}}
+    monitor.observe(empty, 1)
+    for _ in range(3):
+        now[0] += 5
+        monitor.observe(empty, 1)
+    monitor.observe(None, 1, failure="deadline_exceeded")
+    monitor.idle()
+    monitor.observe(empty, 1)
+    monitor.observe(dict(empty, examined=1, decisions={"low_confidence": 1}), 1)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [event["outcome"] for event in events] == ["dry_run", "unknown", "dry_run", "dry_run"]
+    assert events[-1]["decisions"] == {"low_confidence": 1}
+    assert any(sample.labels == dict(service="automatic", mode="dry_run", outcome="dry_run")
+               and sample.name == "ish_registry_passes_total" and sample.value == 6
+               for family in monitor.passes.collect() for sample in family.samples)
+
+
+def test_scrape_recovers_after_exclusive_writer_releases_lock(registry_fixture):
+    import time
+
+    fixture = registry_fixture
+    evidence = registry_monitoring._RegistryEvidence("index", fixture.registry, ("alice", fixture.accounts[0].id))
+    with fixture.registry._connect() as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        start = time.monotonic()
+        metrics = list(evidence.collect())
+        assert time.monotonic() - start < 1
+        assert [(item.name, item.samples[0].value) for item in metrics] == [("ish_registry_snapshot_available", 0)]
+    metrics = list(evidence.collect())
+    assert metrics[0].samples[0].value == 1
+
+
+def test_empty_collector_pipe_receives_uncertainty_even_if_details_do_not_fit(monkeypatch):
+    import os
+    from select import select
+
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, "w", closefd=False) as stream:
+            monkeypatch.setattr("sys.stdout", stream)
+            result = {"status": "partial", "issues": ["embedding_request_uncertain"], "indexed": 2}
+            monitor = Monitor("index")
+            monitor.observe(result, .1)
+            assert select([reader], [], [], 1)[0]
+            assert json.loads(os.read(reader, 4096))["issues"] == ["embedding_request_uncertain"]
+            monkeypatch.setattr(os, "fpathconf", lambda *_: 200)
+            result["provider_batches"] = dict.fromkeys(registry_monitoring._PROVIDER, 1)
+            monitor.observe(result, .1)
+            assert select([reader], [], [], 1)[0]
+            emitted = json.loads(os.read(reader, 4096))
+            assert emitted["outcome"] == "partial" and emitted["detail_omitted"] and emitted["uncertain"]
+    finally:
+        os.close(writer)
+        os.close(reader)

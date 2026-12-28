@@ -680,8 +680,12 @@ def test_scan_progress_is_private_to_automatic_dry_run_and_live_modes(automatic_
     assert mailbox.native_moves == [(sources[-1], 1, "INBOX/Work/A")]
 
 
-def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixture):
+def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixture, monkeypatch, capsys):
+    from prometheus_client import generate_latest
+    from unittest.mock import Mock
+
     from ish.account_registry import AccountRegistry
+    from ish.registry_monitoring import Monitor
 
     fixture = automatic_fixture
     mailbox = fixture.mailboxes[0]
@@ -700,6 +704,20 @@ def test_new_arrival_moves_on_next_visit_during_sparse_uid_sweep(automatic_fixtu
     assert mailbox.folders["INBOX/Work/A"][3].flags == {b"\\Flagged"}
     tick(fixture, 1060, live=True)
     assert len(mailbox.native_moves) == 1
+
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monkeypatch.setattr("ish.registry_monitoring.start_http_server", Mock())
+    monitor = Monitor("automatic")
+    monitor.start(fixture.registry)
+    monitor.observe(result, .2)
+    event = json.loads(capsys.readouterr().out)
+    assert event["outcome"] == "complete" and event["limits"]["source_coverage_truncated"]
+    samples = generate_latest(monitor.metrics).decode().splitlines()
+    success, = [line for line in samples if line.startswith("ish_registry_last_success_timestamp_seconds{")]
+    assert "mode=" not in success
+    monitor.observe(dict(result, outcomes=[{"status": "outcome_unknown"}]), .2)
+    assert json.loads(capsys.readouterr().out)["outcome"] == "partial"
+    assert success in generate_latest(monitor.metrics).decode().splitlines()
 
 
 def test_busy_arrival_ranges_leave_capacity_for_older_mail_after_restart(automatic_fixture, monkeypatch):
@@ -991,10 +1009,18 @@ def test_legacy_content_key_cannot_alias_structured_input(automatic_fixture):
     assert mailbox.native_moves == [("INBOX", 2, "INBOX/Work/A")]
 
 
-def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixture, monkeypatch):
+def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixture, monkeypatch, capsys, caplog):
     """Simulate a stopped process after the send claim and before receipt recording."""
+    from threading import Event
+    from time import monotonic
+    from types import SimpleNamespace
+    import logging
+
+    from ish import automatic_sorting
     from ish.account_registry import AccountRegistry
     from ish.move_store import MoveStore
+    from ish.preview_runner import PreviewError
+    from ish.registry_monitoring import Monitor, registry_snapshot
 
     fixture = automatic_fixture
     enable_live(fixture)
@@ -1009,11 +1035,34 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
         mailbox.native_moves.append(("INBOX", uids[0], destination))
         raise SystemExit("fixture stopped after send")
 
+    monitor = Monitor("automatic")
+
+    def serve_at(now):
+        stopped = Event()
+
+        def run_child(registry, owner, selected, allow_live):
+            try:
+                return automatic_sorting.run_account(registry, owner, selected, now=now, allow_live=allow_live)
+            except SystemExit as exc:
+                assert "stopped after send" in str(exc)
+                raise PreviewError("preview_failed") from None
+            finally:
+                stopped.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(automatic_sorting, "_run_child", run_child)
+            patch.setattr(automatic_sorting, "time", SimpleNamespace(time=lambda: now, monotonic=monotonic))
+            automatic_sorting.serve(fixture.registry, allow_live=True, stopped=stopped, monitor=monitor)
+
+    capsys.readouterr()
     with monkeypatch.context() as patch:
         patch.setattr(client.move, "side_effect", crash)
         patch.setattr(MoveStore, "finish", lambda *args: None)
-        with pytest.raises(SystemExit, match="stopped after send"):
-            tick(fixture, 1000, live=True)
+        serve_at(1000)
+    streams = capsys.readouterr()
+    lost = json.loads(streams.out)
+    assert lost["outcome"] == "unknown" and lost["cause"] == "child_result_unavailable"
+    assert not ({"moves", "counts", "provider_batches"} & lost.keys())
 
     fixture.registry = AccountRegistry(fixture.registry.path)
     with fixture.registry._connect() as db:
@@ -1021,13 +1070,25 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
         assert status == "running"
         assert db.execute("SELECT status FROM sorting_items").fetchone() == ("sending",)
         db.execute("UPDATE sorting_operations SET lease_until=0")
+    assert key in streams.err and key not in streams.out and account not in streams.out
+    before = fixture.registry.path.read_bytes()
+    assert registry_snapshot(fixture.registry, ("alice", account), now=1030)["moves"]["expired_sending"] == 1
+    assert fixture.registry.path.read_bytes() == before and len(mailbox.native_moves) == 1
     record = MoveStore(fixture.registry).get_operation("alice", account, key)
     assert record["items"][0]["status"] == "outcome_unknown"
     assert 1 in mailbox.folders["INBOX"]
 
     mailbox.folders["INBOX"][2] = message("Memo")
     index_sources(fixture, 0)
-    tick(fixture, 1030, live=True)
+    with caplog.at_level(logging.INFO, logger="ish.automatic_sorting"):
+        serve_at(1030)
+    recovery = capsys.readouterr()
+    event = json.loads(recovery.out)
+    assert event["moves"] == {"applied": 1}
+    from ish.account_training import AccountTraining
+
+    publication = AccountTraining(fixture.registry, "alice", account).report()["publication"]
+    assert publication in caplog.text and publication not in recovery.out
     assert mailbox.native_moves == [("INBOX", 1, "INBOX/Work/A"), ("INBOX", 2, "INBOX/Work/B")]
 
 
