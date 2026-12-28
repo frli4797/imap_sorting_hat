@@ -69,6 +69,7 @@ _SCHEMA = (
 
 # Index tables are optional on existing registries. Upgrade them on the index path.
 _OBSERVATION_COLUMNS = {
+    "index_corrections": ("origin TEXT NOT NULL DEFAULT 'explicit'",),
     "index_scopes": (
         "proof_pass INTEGER NOT NULL DEFAULT 0",
         "proof_complete INTEGER NOT NULL DEFAULT 0",
@@ -209,14 +210,30 @@ def discovery_keys(snapshot):
     return destination_policy(snapshot.values), snapshot.revision
 
 
-def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=None):
-    """Retag a known current discovery before its full revision becomes obsolete."""
+# An empty revision marks old folder identities awaiting a new LIST.
+AWAITING_DISCOVERY = ""
+
+
+def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=None, next_values=None):
+    """Preserve legacy stamps for unrelated edits and invalidate proof on folder edits."""
+    policy, revision = discovery_keys(snapshot)
+    if next_values is not None:
+        if destination_policy(next_values) != policy:
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_folders'").fetchone():
+                db.execute(
+                    """UPDATE index_folders SET revision=? WHERE revision<>?
+                       AND scope IN (SELECT id FROM index_scopes WHERE owner=? AND account=?)""",
+                    (AWAITING_DISCOVERY, AWAITING_DISCOVERY, owner, account),
+                )
+            return
+        if mailbox_binding(next_values) != mailbox_binding(snapshot.values):
+            return
     if scope is None:
-        scope, _ = scoped_id(db, registry, owner, account, revision=snapshot.revision)
+        scope, _ = scoped_id(db, registry, owner, account, revision=revision)
     if scope is not None:
         db.execute(
             "UPDATE index_folders SET revision=? WHERE scope=? AND revision=?",
-            (destination_policy(snapshot.values), scope, snapshot.revision),
+            (policy, scope, revision),
         )
 
 
@@ -232,52 +249,20 @@ class IndexedExample:
     absent_checks: int
     state: str
     label: str | None
-    library_label: str | None
-
-
-_MOVE_ITEMS = """FROM sorting_previews AS v
-    JOIN sorting_operations AS o ON o.preview_id=v.id AND o.account_id=v.account_id
-    JOIN sorting_items AS i ON i.operation_id=o.id
-    JOIN sorting_proposals AS p ON p.id=i.proposal_id AND p.preview_id=v.id
-    WHERE v.owner_id=? AND v.account_id=? AND (
-        o.binding=? OR o.binding IN (
-            SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding=?
-        )
-    )"""
-
-
-def _move_receipts(db, owner, account, binding):
-    """Return canonical destination copy IDs acknowledged by ISH in this account."""
-    return {(mailbox_name_key(folder), validity, uid) for folder, validity, uid in db.execute(
-        f"""SELECT p.destination, p.destination_uidvalidity, i.destination_uid {_MOVE_ITEMS}
-            AND i.destination_uid IS NOT NULL AND i.status IN ('acknowledged', 'applied', 'flags_unverified')""",
-        (owner, account, binding, binding),
-    )}
 
 
 def _verified_index_difference(source_key, source_payload, target_key, target_payload):
     """Rule out a content match only when both stored records verify."""
-    messages = []
-    for key, payload in ((source_key, source_payload), (target_key, target_payload)):
-        try:
-            fields = json.loads(payload)
-        except (TypeError, ValueError, RecursionError):
-            return False
-        if not isinstance(fields, list) or len(fields) != 4 or any(
-            field is not None and not isinstance(field, str) for field in fields
-        ):
-            return False
-        message = Message(None, *fields)
-        if not matches_index_content_key(key, message):
-            return False
-        messages.append(message)
-    return messages[0] != messages[1]
+    first = decode_stored_message(source_key, source_payload)
+    second = decode_stored_message(target_key, target_payload)
+    return first is not None and second is not None and first != second
 
 
-def move_label_guards(db, scope, account, binding):
-    """Return only this scope's observation IDs affected by a mailbox move."""
+def move_label_guards(db, scope, account, binding, *, candidates=None):
+    """Return local MOVE guards for the library or just the retirement candidates."""
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
     guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
+    selected = "AND {copy}.id IN (SELECT value FROM json_each(:candidates))" if candidates is not None else ""
     # An unresolved target has no destination UID to match, even after a reset.
     # The callback returns a Boolean. The query projects local observation IDs.
     db.create_function("ish_verified_content_differs", 4, _verified_index_difference, deterministic=True)
@@ -296,7 +281,10 @@ def move_label_guards(db, scope, account, binding):
                 LEFT JOIN sorting_dispatches d ON d.operation_id=op.id
                   AND d.source_key=CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END
                   AND d.uidvalidity=p.uidvalidity AND d.uid=p.uid
-                WHERE (i.status='pending' AND op.status='running' AND op.binding IN (SELECT * FROM bindings))
+                WHERE (op.binding IN (SELECT * FROM bindings) AND (
+                           (i.status='pending' AND op.status='running')
+                           OR (i.destination_uid IS NOT NULL AND i.status IN ('acknowledged', 'applied', 'flags_unverified'))
+                       ))
                    OR ((d.binding IN (SELECT * FROM bindings) OR
                           (d.binding IS NOT NULL AND op.account_id=:account AND v.configuration_revision IS NULL
                            AND NOT EXISTS (SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding=d.binding)))
@@ -305,10 +293,12 @@ def move_label_guards(db, scope, account, binding):
             SELECT src.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_source' END
             FROM moves m JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
+              {selected.format(copy="src")}
             UNION ALL
             SELECT target.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_target' END
             FROM moves m JOIN index_observations target ON target.scope=:scope AND target.folder=m.target
               AND (target.validity=m.target_validity OR m.target_uid IS NULL)
+              {selected.format(copy="target")}
             LEFT JOIN index_observations src ON m.target_uid IS NULL AND src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
             LEFT JOIN index_content local ON local.scope=src.scope AND local.hash=src.hash
@@ -316,7 +306,7 @@ def move_label_guards(db, scope, account, binding):
             WHERE target.uid=m.target_uid OR (
                 m.target_uid IS NULL AND target.first_seen>=m.proposed AND CASE
                     WHEN src.id IS NOT NULL THEN NOT ish_verified_content_differs(
-                        src.hash, local.payload, target.hash, own.payload
+                        src.hash, CAST(local.payload AS BLOB), target.hash, CAST(own.payload AS BLOB)
                     )
                     WHEN m.bound_dispatch THEN NOT EXISTS (
                         SELECT 1 FROM index_scopes dispatched
@@ -325,11 +315,14 @@ def move_label_guards(db, scope, account, binding):
                         JOIN index_content sent ON sent.scope=original.scope AND sent.hash=original.hash
                         WHERE dispatched.owner=m.dispatch_owner AND dispatched.account=m.dispatch_account
                           AND dispatched.binding=:binding
-                          AND ish_verified_content_differs(original.hash, sent.payload, target.hash, own.payload)
+                          AND ish_verified_content_differs(
+                              original.hash, CAST(sent.payload AS BLOB), target.hash, CAST(own.payload AS BLOB)
+                          )
                     )
                     ELSE 1 END
             )""",
-        dict(scope=scope, binding=binding, account=account, preview_seconds=PREVIEW_SECONDS),
+        dict(scope=scope, binding=binding, account=account, preview_seconds=PREVIEW_SECONDS,
+             candidates=json.dumps(candidates) if candidates is not None else None),
     ):
         guards[guard].add(observation)
     return resolved_sources, resolved_targets, unresolved
@@ -360,34 +353,22 @@ def moved_messages(db, scope, name, validity, first, last):
             if (message := decode_stored_message(key, payload, uid)) is not None}
 
 
-def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_labels=False, on_invalid=None):
-    """Read intact observation payloads and report damaged copies to the caller."""
+def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
+    """Project one label per intact, independently eligible indexed observation."""
     binding = mailbox_binding(snapshot.values)
-    receipts = _move_receipts(db, owner, account, binding)
-    withheld = set()
-    if include_library_labels:
-        _, move_targets, unresolved = move_label_guards(db, scope, account, binding)
-        withheld = move_targets | unresolved
-    labels_available = include_library_labels and db.execute(
-        "SELECT 1 FROM pragma_table_info('index_observations') WHERE name='filing_eligible'",
-    ).fetchone()
-    stored_label = "COALESCE(o.filing_eligible, f.eligible)" if labels_available else "f.eligible"
-    policy_clause = "" if include_library_labels else "AND f.revision IN (?, ?)"
-    params = (scope,) if include_library_labels else (scope, *discovery_keys(snapshot))
-    for (observation, folder, validity, uid, key, payload, absent, eligible, retired, corrected,
-         ambiguous, owned) in db.execute(
-        f"""SELECT o.id, o.folder, o.validity, o.uid, o.hash, c.payload, o.absent, f.eligible,
-                  outgoing.previous IS NOT NULL, incoming.replacement IS NOT NULL,
-                  EXISTS (SELECT 1 FROM index_observations peer
-                          WHERE peer.scope=o.scope AND peer.hash=o.hash AND peer.id<>o.id
-                          AND NOT EXISTS (SELECT 1 FROM index_corrections retired
-                                          WHERE retired.scope=peer.scope AND retired.previous=peer.id)),
-                  {stored_label}
-           FROM index_observations o LEFT JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
-           JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
-           LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
-           LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
-           WHERE o.scope=? {policy_clause} ORDER BY o.id""", params,
+    _, moved, unresolved = move_label_guards(db, scope, account, binding)
+    has_label = db.execute("SELECT 1 FROM pragma_table_info('index_observations') WHERE name='filing_eligible'").fetchone()
+    has_origin = db.execute("SELECT 1 FROM pragma_table_info('index_corrections') WHERE name='origin'").fetchone()
+    stored_label = "COALESCE(o.filing_eligible, f.eligible)" if has_label else "f.eligible"
+    explicit = "incoming.origin='explicit'" if has_origin else "incoming.replacement IS NOT NULL"
+    for observation, folder, validity, uid, key, payload, absent, retired, corrected, owned in db.execute(
+        f"""SELECT o.id, o.folder, o.validity, o.uid, o.hash, CAST(c.payload AS BLOB), o.absent,
+                   outgoing.previous IS NOT NULL, {explicit}, {stored_label}
+            FROM index_observations o LEFT JOIN index_content c USING (scope, hash)
+            JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
+            LEFT JOIN index_corrections outgoing ON outgoing.scope=o.scope AND outgoing.previous=o.id
+            LEFT JOIN index_corrections incoming ON incoming.scope=o.scope AND incoming.replacement=o.id
+            WHERE o.scope=? ORDER BY o.id""", (scope,),
     ):
         message = decode_stored_message(key, payload, uid)
         if message is None:
@@ -396,32 +377,28 @@ def examples_in_scope(db, scope, snapshot, owner, account, *, include_library_la
             continue
         if retired:
             state = "retired"
+        elif observation in moved:
+            state = "ish_move"
+        elif observation in unresolved:
+            state = "uncertain_placement"
         elif corrected:
             state = "manual_correction"
-        elif (folder, validity, uid) in receipts:
-            state = "ish_move"
-        elif ambiguous and eligible:
-            state = "ambiguous"
         else:
             state = "observed"
-        label = folder if eligible and state in ("observed", "manual_correction") else None
-        independently_eligible = owned and state not in ("retired", "ish_move") and observation not in withheld
-        library_label = folder if include_library_labels and (corrected or independently_eligible) and not retired else None
-        yield IndexedExample(observation, folder, validity, uid, message, absent, state, label, library_label)
+        label = folder if (corrected or owned) and state in ("observed", "manual_correction") else None
+        yield IndexedExample(observation, folder, validity, uid, message, absent, state, label)
 
 
-def indexed_examples(registry, owner, account, *, include_library_labels=False):
+def indexed_examples(registry, owner, account):
     """Yield the indexed half of the training library for the current mailbox."""
     with registry._connect(read_only=True) as db:
         db.execute("BEGIN")
         scope, snapshot = scoped_id(db, registry, owner, account)
         if scope is not None:
-            yield from examples_in_scope(
-                db, scope, snapshot, owner, account, include_library_labels=include_library_labels,
-            )
+            yield from examples_in_scope(db, scope, snapshot, account)
 
 
-def _correction_evidence(db, scope, snapshot, owner, account, previous, replacement):
+def _correction_evidence(db, scope, snapshot, account, previous, replacement):
     """Resolve the same two indexed copies and enforce persisted correction rules."""
     if scope is None:
         raise PreviewError("correction_evidence_unavailable")
@@ -443,8 +420,11 @@ def _correction_evidence(db, scope, snapshot, owner, account, previous, replacem
             or old[4] >= new[4] or old[5] < 2 or new[5] or not new[6]):
         raise PreviewError("correction_evidence_unavailable")
     binding = mailbox_binding(snapshot.values)
-    if new[1:4] in _move_receipts(db, owner, account, binding):
+    _, placed, unresolved = move_label_guards(db, scope, account, binding, candidates=[replacement])
+    if replacement in placed:
         raise PreviewError("correction_is_ish_move")
+    if replacement in unresolved:
+        raise PreviewError("correction_placement_uncertain")
     if db.execute(
         "SELECT 1 FROM index_corrections WHERE scope=? AND (replacement=? OR previous=?)",
         (scope, replacement, replacement),
@@ -488,7 +468,7 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
         with registry._connect(read_only=True) as db:
             db.execute("BEGIN")
             scope, snapshot = scoped_id(db, registry, owner, account)
-            evidence = _correction_evidence(db, scope, snapshot, owner, account, previous, replacement)
+            evidence = _correction_evidence(db, scope, snapshot, account, previous, replacement)
         if evidence is None:
             return
 
@@ -505,11 +485,14 @@ def confirm_correction(registry, owner, account, previous, replacement, now, *, 
             db.execute("BEGIN IMMEDIATE")
             time_remaining(deadline)
             current_scope, current = scoped_id(db, registry, owner, account, revision=revision)
-            latest = _correction_evidence(db, current_scope, current, owner, account, previous, replacement)
+            latest = _correction_evidence(db, current_scope, current, account, previous, replacement)
             if current_scope != scope or latest != evidence:
                 raise PreviewError("correction_evidence_unavailable")
             initialize_library(db)
-            db.execute("INSERT INTO index_corrections VALUES (?, ?, ?, ?)", (scope, previous, replacement, now))
+            db.execute(
+                """INSERT INTO index_corrections (scope, previous, replacement, confirmed, origin)
+                   VALUES (?, ?, ?, ?, 'explicit')""", (scope, previous, replacement, now),
+            )
             key, = db.execute("SELECT hash FROM index_observations WHERE scope=? AND id=?",
                               (scope, replacement)).fetchone()
             prioritize_embedding(db, scope, key, 1)

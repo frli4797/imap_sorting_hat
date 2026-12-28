@@ -15,7 +15,7 @@ from .index_library import (
     decode_stored_message, destination_policy, initialize_library, moved_messages, prioritize_embedding,
     scoped_id, store_observation,
 )
-from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, start_scan
+from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, retire_proven, start_scan
 from .preview_runner import PreviewError
 from .registry_embeddings import EmbeddingService, openai_provider, training_profile_selection
 
@@ -590,9 +590,11 @@ def index_account(registry, owner, account, *, connection=account_connection,
             if not errors and not gaps:
                 with registry._connect() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    if scoped_id(db, registry, owner, account, revision=revision)[0] != scope:
+                    current_scope, snapshot = scoped_id(db, registry, owner, account, revision=revision)
+                    if current_scope != scope:
                         raise PreviewError("configuration_changed")
                     db.execute("UPDATE index_scopes SET proof_complete=proof_pass WHERE id=?", (scope,))
+                    retire_proven(db, scope, snapshot, account, time.time())
             embeddings, embedding_issues = _process_embeddings(
                 registry, owner, account, scope, binding, revision, select_profile, ensure_embeddings,
             )

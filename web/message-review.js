@@ -7,6 +7,7 @@ const reasons = {
   message_unavailable: "Message unavailable",
   message_read: "Already read",
   message_deleted: "Marked for deletion",
+  awaiting_folder_discovery: "Waiting for folder discovery",
   model_missing: "Waiting for a published model",
   model_incompatible: "Published model is incompatible",
   model_corrupt: "Published model is unavailable",

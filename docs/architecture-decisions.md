@@ -136,7 +136,7 @@ Keep temporary data local to the operation when possible.
 Judge simplification by the update rules, synchronization and recovery steps it removes.
 Moving the same rules into JSON or wider rows does not simplify them.
 Use table and column counts as indicators. Set no numerical target.
-Apply these principles in the [PR 5b persistence review](roadmap.md#pr-5b-review-and-simplify-persistence).
+[PR 5b](https://github.com/frli4797/imap_sorting_hat/pull/72) replaced per-input completion records with outstanding work and a bounded scan.
 
 ## Preserve training history for each account
 
@@ -166,7 +166,7 @@ Require a measured benefit before adding complexity. A small gain in overall acc
 | --- | --- | --- |
 | [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
 | [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Rebuild from retained content under one active profile. | Final input format, token limit and dimensions. |
-| [Training](#count-distinct-labelled-messages-during-training) | Count eligible observations. Group identical inputs for evaluation. | Minimum evidence for the first model and for small folders. |
+| [Training](#select-destinations-for-each-training-run) | Require 10 eligible messages per destination and a grouped split. | Evidence window for inferred corrections. |
 | [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
 | [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Evaluate errors and coverage separately. Preserve move checks. | Production precision target and thresholds. |
 
@@ -256,8 +256,8 @@ Preserve explicit user corrections. Never replace them automatically.
 This can leave duplicate examples or conflicting labels. We accept that risk to avoid erasing a valid decision on weak evidence.
 A server rule or a copy followed by deletion between scans can look like a user move.
 
-The [current indexer](architecture.md#registry-indexing) requires operator confirmation.
-It records when it first saw the message and counts absence checks. These facts alone cannot establish when a move occurred.
+The [indexer](architecture.md#registry-indexing) can infer a retirement from a complete chain of evidence.
+A first-seen time and absence count alone cannot establish when a move occurred.
 
 Use ordinary polling evidence within the same account and mailbox before retiring a label.
 Only a successful check of the relevant UID range proves presence or absence.
@@ -267,7 +267,7 @@ Do not require repeated scans of unrelated history.
 2. Find exactly one disappearance and one new arrival in a different eligible folder.
    The last verified presence must precede the first verified arrival.
    ISH must have seen the arrival by the first successful check that found the old UID absent.
-   Complete the checks within one [time limit](roadmap.md#simplify-embeddings-and-training-before-production-migration) from that last presence. Never extend it on retry.
+   Complete the checks within 300 seconds of that last presence, including the boundary. Never extend it on retry.
 3. Match all stored sender, recipient, subject and body fields exactly.
    Reject competing matches or gaps that could hide a match. Expiry cannot resolve earlier ambiguity.
 4. Verify the old UID is absent on two separate successful passes.
@@ -279,7 +279,9 @@ We accept occasional missed corrections to avoid tracking disappearances in case
 
 If ISH saw both copies present together, never infer a correction between them from a later deletion.
 If evidence is incomplete or expires, leave the relationship unresolved.
-Record each inferred correction once, even after a restart. Use the replacement at the next training run.
+Record each inferred correction once in the successful indexing pass that completes the checks.
+Keep its origin distinct from an explicit correction. Replay must preserve the decision without duplicating it.
+The evidence can expire before daily training. Use the saved replacement at the next training run.
 Leave unrelated observations, message content, embeddings and mailbox state unchanged.
 
 ### Rebuild embeddings and models from message history
@@ -375,13 +377,85 @@ The [offline findings](#evidence-from-the-pre-58-backup) do not select a product
 ### Count distinct labelled messages during training
 
 **Accepted design.** Count each [eligible observation](#handle-identical-messages-and-vectors) once before sampling and evaluation.
-Count an imported example and its verified indexed counterpart once. Exclude unresolved labels.
+Count each eligible imported record and each eligible indexed observation independently, even when they probably overlap.
+Replaying the same import or scanning the same observation adds no example.
+Exclude unresolved labels. Preserve independently valid labels even when they disagree.
 Uncertainty about a copy or independent delivery alone does not invalidate a folder label.
-The [current trainer](architecture.md#independent-account-training) still collapses identical inputs and excludes groups with competing labels.
+The [trainer](architecture.md#independent-account-training) uses every independently eligible label.
 
-Keep identical inputs together when splitting training and evaluation data.
+Keep all examples with the same exact formatted input in one partition, across folders and sources.
+Apply this rule to fitting, calibration, threshold selection and final evaluation whenever those steps run.
 Use the same held-out messages across candidates. Keep threshold selection separate from final evaluation.
 Otherwise repeated text or threshold tuning can inflate the reported results.
+
+### Select destinations for each training run
+
+**Accepted for registry PR 6.** After [folder discovery](#rediscover-folders-after-destination-or-ignore-edits), a new folder with too few examples must never block sorting to existing valid destinations.
+Users can file examples there while ISH sorts other mail.
+
+| Set | Rule |
+| --- | --- |
+| Configured destinations | Collect filing evidence for the eligible folders selected by the user, including empty folders. |
+| Training destinations | Recalculate the eligible subset at every training run. Use one application-wide minimum of **10 distinct eligible messages per folder**. |
+| Model destinations | Predict only folders represented in the published classifier. A new folder becomes available after successful publication. |
+
+Count [eligible examples](#count-distinct-labelled-messages-during-training) with verified vectors before splitting the data.
+Report missing vectors separately. Retain the messages and labels for later runs.
+The minimum limits reliance on very few filings. It gives no guarantee of prediction quality.
+Use the same confidence and move checks for every folder.
+
+Each included folder needs at least one independent input group for fitting and another for evaluation.
+Ten observations with identical formatted input count as ten messages but form only one group.
+Defer that folder until a grouped split is possible. Continue training on the other qualifying folders.
+Aim to hold out about 25% of examples. Keep groups intact even if the resulting proportion differs.
+
+Report each deferred folder, its message and group counts, and the reason for exclusion.
+If fewer than two folders qualify, skip publication. Reconsider all folders automatically at the next run.
+Derive eligibility from the library. Avoid per-folder settings, stored readiness flags and new tables.
+
+#### Reconsider deferred destinations
+
+Reassess every configured destination on each training run.
+Report insufficient messages, missing vectors and insufficient input groups separately from split conflicts.
+An unsuccessful split does not prove that no valid split exists.
+
+Use the last compatible training report to identify previously deferred folders, including after a restart.
+Compare the same mailbox, profile generation, folder name and `UIDVALIDITY`.
+Flag destinations deferred both now and in the last comparable publication.
+Show the current reason, eligible message count and input group count.
+Report deferrals even when no model can be published.
+Without a comparable report, show the current outcome and leave the previous outcome unknown.
+Keep the last publication intact if training skips publication or fails.
+
+Give qualifying deferred folders priority over other new folders.
+Try one alternative if the split excludes a qualified established or previously deferred folder.
+Give the first excluded established folder priority, or the first excluded previously deferred folder if none qualifies for that priority.
+Keep every established folder included by the first split and cover at least as many folders.
+Prefer greater established coverage first, then greater coverage of previously deferred folders.
+If both attempts exclude a still-qualified established folder because of a split conflict, keep the compatible publication.
+Keep identical inputs together in both attempts. Use only filing counts and group membership to choose the split.
+Never use evaluation scores to choose a partition.
+
+### Rediscover folders after destination or ignore edits
+
+**Accepted for registry PR 6.** When a destination or ignore selection changes, pause Preview predictions and automatic sorting for that account.
+Apply the same rule to a simple addition and a change to a recursive selection.
+Keep the published model and its training due time. Leave mail in place.
+
+The indexer reads IMAP `LIST` at the start of each ordinary pass.
+Wait for successful discovery under the current settings, including after a restart.
+A failed discovery leaves the pause in effect. Report the wait separately from a model failure.
+The indexer and sorter run independently, so the polling interval does not guarantee a recovery time.
+
+Resume with the same model if every published destination remains authorized and has the same verified `UIDVALIDITY`.
+Keep all other compatibility checks. The fitted classes must match the published destinations exactly.
+Use the same destinations in Preview, automatic sorting and move verification.
+Publish the classifier, destinations and evaluation together. Predict a new folder only when the published classifier includes it.
+Reject stale approvals. Recheck the full configuration revision, publication and live mailbox permissions before dispatch.
+
+Folder edits are infrequent. We accept the delay to keep hierarchy resolution in ordinary discovery.
+Do not persist the hierarchy delimiter, reconstruct the hierarchy during settings edits or add a separate refresh job.
+Resuming a compatible model requires no full mailbox scan, embedding generation or retraining.
 
 ### Separate retention from training selection
 
@@ -422,7 +496,7 @@ Continue using the last compatible model while training or after a failed fit.
 Reject a stale publication before activation.
 
 Keep model compatibility separate from the full configuration revision.
-Check ownership, mailbox binding, library scope, active profile, runtime, eligible destinations and destination UIDVALIDITY values.
+Check ownership, mailbox binding, library scope, active profile, runtime and [model destinations](#rediscover-folders-after-destination-or-ignore-edits).
 Changing only polling, confidence thresholds, dry-run settings or source selection preserves a compatible model and its training schedule.
 
 Use the full revision for in-flight work, settings, probes, Preview and approvals.
@@ -567,10 +641,12 @@ destination leaves. A failed or empty listing clears the allowed destinations.
 The sorter excludes destinations from source scans. It refuses moves within one folder.
 Only ASCII case variants refer to the special name `INBOX`.
 
-The model must match the embedding profile. Its saved destinations and fitted classes
+The standalone model must match the embedding profile. Its saved destinations and fitted classes
 must both match the current destinations. A change to sources alone permits reuse. A
 destination change requires a compatible model before sorting resumes.
 [#27](https://github.com/frli4797/imap_sorting_hat/pull/27)
+
+For registry accounts, apply the [PR 6 destination rules](#rediscover-folders-after-destination-or-ignore-edits).
 
 ## Adapt IMAP reads and keep move checks strict
 

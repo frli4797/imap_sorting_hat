@@ -77,20 +77,18 @@ def retained_examples(db, scope, library, *, after="", limit=-1, on_invalid=None
                 raise
             on_invalid(key)
             continue
-        yield LibraryExample(key, message, folder, state)
+        yield LibraryExample(key, message, folder if state == "imported" else None, state)
 
 
-def examples_in_library(db, owner, account, scope, settings, *, operating=False, on_invalid=None):
-    """Read history and indexed labels without changing the existing training projection."""
+def examples_in_library(db, owner, account, scope, settings, *, on_invalid=None):
+    """Read the same verified labels for inspection and training."""
     library = retained_library(db, owner, account, mailbox_binding(settings.values))
     invalid_history = None if on_invalid is None else lambda _: on_invalid(True)
     yield from retained_examples(db, scope, library, on_invalid=invalid_history)
     if scope is not None:
         invalid_copy = None if on_invalid is None else lambda: on_invalid(False)
-        for copy in examples_in_scope(db, scope, settings, owner, account, include_library_labels=not operating,
-                                      on_invalid=invalid_copy):
-            label = copy.label if operating else copy.library_label
-            yield LibraryExample(copy.message.hash(), copy.message, label, copy.state, copy)
+        for copy in examples_in_scope(db, scope, settings, account, on_invalid=invalid_copy):
+            yield LibraryExample(copy.message.hash(), copy.message, copy.label, copy.state, copy)
 
 
 def message_library(registry, owner, account):

@@ -120,8 +120,9 @@ def _reject(store, operation, item, reason, status="stale"):
 def verify_training_folders(imap, folders, generations, deadline):
     """Match canonical model labels to current, verified IMAP folder names."""
     names = {mailbox_name_key(folder): folder for folder in folders.training_folders}
-    if names.keys() != generations.keys():
+    if not generations.keys() <= names.keys():
         raise StaleMove("training_destinations_changed")
+    names = {key: names[key] for key in generations}
     for key, folder in names.items():
         time_remaining(deadline)
         current = imap.folder_status(folder, ["UIDVALIDITY"])

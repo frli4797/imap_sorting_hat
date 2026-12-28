@@ -145,13 +145,13 @@ The later queue upgrade retires completion records and preserves compatible publ
 
 [Account training](../src/ish/account_training.py) runs offline on request or on an independent schedule.
 It uses current indexed destinations and verified vectors for the selected embedding profile.
-Confirmed corrections replace earlier labels for the same content. Import receipts remain intact.
-The [training set builder](../src/ish/training_corpus.py) groups eligible messages by exact embedding input before splitting the data.
-It counts one example when labels agree and reports extra rows as `duplicate_input`.
-It excludes the group as `ambiguous` when eligible labels disagree.
+Corrections retire individual indexed labels. They preserve independent labels and retained import records.
+The [training set builder](../src/ish/training_corpus.py) counts each eligible import and indexed observation once.
+It keeps observations with the same formatted input in one partition, even if their labels differ.
 
-Training requires at least two destinations and two eligible examples per destination.
-The trainer holds out about a quarter of the examples and keeps each folder in both sets.
+Each training run reassesses the destinations. A folder needs ten eligible messages and at least two input groups.
+Training requires at least two destinations. It aims to hold out one quarter of the examples.
+Each included folder appears in both sets. The report lists counts and reasons for any deferral.
 It fits a class-balanced random forest with 100 trees and reports precision and recall by folder.
 This evaluation scores all held-out predictions before the automatic sorting thresholds apply.
 
@@ -164,7 +164,10 @@ Training releases the read snapshot before fitting. It checks for stale inputs b
 A per-account process lock prevents concurrent fits for that account.
 The manifest records the library scopes, embedding activation, eligible destinations, destination UIDVALIDITY values and model runtime.
 Indexed destination eligibility is tied to the mailbox and to destination and ignore settings.
-Polling, thresholds, dry-run, permissions and same-mailbox credential changes preserve the last successful training time.
+Destination and ignore edits pause predictions until [ordinary index discovery](architecture-decisions.md#rediscover-folders-after-destination-or-ignore-edits) succeeds.
+If the published destinations remain authorized with matching identities, use the same model and training schedule.
+Preview, automatic sorting and dispatch use the published subset. Live folder discovery can still rule out a former destination.
+Polling, thresholds, dry-run and same-mailbox credential changes preserve the last successful training time.
 Publication waits for a new attempt if a move holds the account lock.
 An unsuccessful fit leaves the previous publication available while its manifest still matches.
 
@@ -258,7 +261,10 @@ A missing UID contributes absence evidence only after a complete reconciliation 
 Folder removal and UIDVALIDITY resets do not erase examples.
 The indexer uses exact move receipts to link destination observations to stored content.
 Unknown copies require a complete download before they can reuse a vector.
-The indexer preserves ambiguous copies for review.
+An uncertain copy relationship leaves each independent filing label available.
+Known and possible ISH placements do not provide filing labels.
+When verified polling evidence completes within 300 seconds, the indexer can retire an earlier label.
+The successful pass records the correction with its inferred origin before processing embeddings.
 An operator can confirm a manual move after two recorded absence checks.
 Confirmation checks the exact former and replacement UIDs in a fresh read-only IMAP session.
 The registry rechecks the account revision and both observations before recording the correction.

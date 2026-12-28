@@ -481,7 +481,7 @@ class AccountConfigurationService:
             if existing.imported:
                 from .index_library import preserve_legacy_discovery
 
-                preserve_legacy_discovery(db, self.registry, owner, account, existing)
+                preserve_legacy_discovery(db, self.registry, owner, account, existing, next_values=values)
             db.execute(
                 """INSERT INTO account_imap_configuration VALUES (?, 1, ?, ?)
                    ON CONFLICT(account_id) DO UPDATE SET version = version + 1,

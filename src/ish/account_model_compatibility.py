@@ -1,5 +1,6 @@
 """Compatibility and publication metadata shared by account training and sorting."""
 
+from dataclasses import replace
 import json
 import re
 from platform import python_version_tuple
@@ -24,15 +25,22 @@ def manifest_for(scope, owner, account):
 
 def compatible_manifest(raw, scope, owner, account):
     """Return a known manifest that matches the current indexed model scope."""
-    expected = manifest_for(scope, owner, account)
-    if (expected["profile"] not in PROFILES or scope.selection.held or len(scope.destinations) < 2
-            or any(type(value) is not int or not 1 <= value < 2 ** 32 for value in scope.generations.values())):
+    if not scope.selection or scope.selection.profile not in PROFILES or scope.selection.held:
         return None
     try:
         saved = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    return saved if saved == expected else None
+    destinations = saved.get("destinations") if isinstance(saved, dict) else None
+    if (not isinstance(destinations, list) or len(destinations) < 2
+            or any(not isinstance(folder, str) or folder not in scope.generations for folder in destinations)
+            or destinations != sorted(set(destinations))):
+        return None
+    generations = {folder: scope.generations[folder] for folder in destinations}
+    if any(type(value) is not int or not 1 <= value < 2 ** 32 for value in generations.values()):
+        return None
+    subset = replace(scope, destinations=tuple(destinations), generations=generations)
+    return saved if saved == manifest_for(subset, owner, account) else None
 
 
 def publication_report(raw, manifest, published_at):
