@@ -51,12 +51,15 @@ Treat gaps in the event stream as missing evidence.
 Check `ish_registry_observed_total{kind="log",outcome="dropped"}` when the exporter is enabled.
 
 Idle checks and repetitive healthy empty passes share a one-minute log cadence.
-Metrics still record every received pass. The first healthy pass after an error still logs.
+Metrics still record every received pass and coverage flag.
+Coverage flags alone do not make an empty automatic pass log immediately.
+The first healthy pass after an error still logs.
 Training remains offline and reports aggregate progress. A missing child result shows an unknown pass without item counts. It cannot establish success, record zero work or authorize a retry.
 
 ## Investigate stalled or uncertain work
 
 Use the following PromQL expressions as starting points. Adjust windows to match the job cadence and filter by the scrape target.
+Process counters reset on restart. Use `rate()` for rates and `increase()` for counts in a time window.
 
 ```promql
 time() - ish_registry_loop_timestamp_seconds
@@ -85,7 +88,10 @@ Use these field examples after parsing the event JSON.
 | Local cooldown | `provider_deferrals.embedding_rate_wait > 0` |
 | Provider returned a throttle response | `provider_batches.embedding_rate_wait > 0` |
 | Request response recovered | `provider_batches.response_ok > 0` on a later pass |
-| Worker report lost or outcome uncertain | `outcome=unknown`, or `uncertain=true` on an abbreviated event |
+| Worker report lost | `outcome=unknown` |
+| MOVE outcome or flags uncertain | `moves.outcome_unknown > 0` or `moves.flags_unverified > 0` |
+| Provider request uncertain | `provider_batches.embedding_request_uncertain > 0` or `issues` contains `embedding_request_uncertain` |
+| Abbreviated event still has uncertainty | `uncertain=true` |
 | Useful index work | `counts.indexed > 0` or `counts.created > 0` |
 
 For uncertain MOVE results, inspect the restricted recovery key and the operation receipt before taking action. Check mailbox evidence only with separate authorization. A metric cannot authorize resending a MOVE or an embedding request. Keep detailed quality, latency and billing evaluation separate.

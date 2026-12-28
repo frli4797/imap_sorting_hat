@@ -172,21 +172,27 @@ def test_empty_successful_passes_coalesce_without_hiding_failure_or_first_recove
     monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
     monitor = Monitor("automatic")
     monitor.start(None)
-    empty = {"status": "dry_run", "mode": "dry_run", "examined": 0, "decisions": {}}
-    monitor.observe(empty, 1)
-    for _ in range(3):
-        now[0] += 5
+    empty = {"status": "dry_run", "mode": "dry_run", "examined": 0, "decisions": {},
+             "source_coverage_truncated": True, "limit_reached": True}
+    for poll in range(6):
+        now[0] = 100 + 30 * poll
         monitor.observe(empty, 1)
+        monitor.idle()
     monitor.observe(None, 1, failure="deadline_exceeded")
     monitor.idle()
     monitor.observe(empty, 1)
     monitor.observe(dict(empty, examined=1, decisions={"low_confidence": 1}), 1)
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [event["outcome"] for event in events] == ["dry_run", "unknown", "dry_run", "dry_run"]
+    assert [event.get("outcome", "idle") for event in events] == ["dry_run"] * 3 + ["unknown", "dry_run", "dry_run"]
+    assert all(event["limits"]["source_coverage_truncated"] for event in events if event["outcome"] == "dry_run")
     assert events[-1]["decisions"] == {"low_confidence": 1}
     assert any(sample.labels == dict(service="automatic", mode="dry_run", outcome="dry_run")
-               and sample.name == "ish_registry_passes_total" and sample.value == 6
+               and sample.name == "ish_registry_passes_total" and sample.value == 8
                for family in monitor.passes.collect() for sample in family.samples)
+    for name in ("source_coverage_truncated", "limit_reached"):
+        assert monitor.metrics.get_sample_value("ish_registry_observed_total", {
+            "service": "automatic", "mode": "dry_run", "kind": "limit", "outcome": name,
+        }) == 8
 
 
 def test_scrape_recovers_after_exclusive_writer_releases_lock(registry_fixture):

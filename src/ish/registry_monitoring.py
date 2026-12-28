@@ -300,7 +300,7 @@ class Monitor:
         """Share idle cadence with quiet passes while keeping first success and recovery."""
         healthy = event["outcome"] in _HEALTHY
         quiet = healthy and not (
-            any(event.get("counts", {}).values()) or any(event.get("limits", {}).values())
+            any(event.get("counts", {}).values()) or event.get("limits", {}).get("backlog")
             or event.get("decisions") or event.get("moves") or event.get("issues")
             or event.get("provider_batches") or event.get("provider_deferrals")
             or event.get("training_exclusions") or event.get("training_deferrals")
