@@ -8,6 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### Registry observability before the release candidate
 
+Follow [draft PR #78](https://github.com/frli4797/imap_sorting_hat/pull/78) for the monitoring implementation.
 The [registry monitoring guide](registry-monitoring.md) covers restricted Prometheus metrics, read-only claim and model gauges, and allowlisted progress events.
 The implementation covers index, training and automatic passes without mailbox or provider work from monitoring.
 Before cutover, verify VictoriaMetrics and VictoriaLogs collection from the pinned image.
