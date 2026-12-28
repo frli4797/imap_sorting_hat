@@ -8,7 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### PR 7. Select and implement the embedding profile
 
-Follow [draft PR #74](https://github.com/frli4797/imap_sorting_hat/pull/74) for the offline evaluation.
+Use the offline comparison from [PR #74](https://github.com/frli4797/imap_sorting_hat/pull/74).
 Use the [grouped evaluation from PR 6](https://github.com/frli4797/imap_sorting_hat/pull/73) to compare [input formats and vector sizes](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately).
 Keep one active profile per account. Start with the [existing offline evidence](architecture-decisions.md#evidence-from-the-pre-58-backup) and synthetic messages.
 The [offline evaluation](embedding-profile-evaluation.md) records synthetic results and remaining evidence. Profile selection and runtime integration remain open.
@@ -36,7 +36,6 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
 - Identify the authoritative records for later corrections and unresolved provider or move claims.
   Agree on the scope and spending limit before authorizing embeddings for historical mail.
 - Choose a [training selection rule](architecture-decisions.md#separate-retention-from-training-selection) from the sampling results. Check per-folder errors and coverage before limiting the training set.
-- Set an arrival-to-prediction target. Measure time to an eligible move separately.
 
 ### Select automatic sorting thresholds
 
@@ -52,13 +51,16 @@ Use the [offline findings](architecture-decisions.md#evidence-from-the-pre-58-ba
 
 Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
 
-#### Steps after PR 7
+### Steps after PR 7
 
-| Proposed step | Scope and acceptance criteria |
+Follow the rows in order. The step numbers identify the original work items.
+Migration and rollback take priority over reducing sorting delays for new mail.
+
+| Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| 8. Prioritize arrivals | Measure arrival delays and lock contention during background work. Verify that arrivals and history both progress without weakening move checks. |
 | 9. Rehearse migration and rollback | Complete the [offline rehearsal](#rehearse-the-one-time-v011-migration) before production cutover. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
+| 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |
 
 ### Verify unattended sorting after the redesign
 
@@ -66,7 +68,7 @@ Keep the [shared prediction service](architecture-decisions.md#share-account-dat
 
 1. [Rebuild embeddings and models](architecture-decisions.md#rebuild-embeddings-and-models-from-message-history) from retained messages and labels under one active profile per account.
 2. Count each eligible observation once before sampling. Verify label corrections and prevent overlap between training and evaluation.
-3. Test one arrival during initial indexing, catch-up, embedding replacement and training. Verify prompt prediction without waiting for a full batch.
+3. Verify that the indexer checks arrivals before history. Test a single arrival without waiting for a full batch.
 4. Resume background work after restarts and temporary failures. Verify that new mail and older work both progress.
 5. Train when enough examples exist. Verify retraining at least every 24 hours without arrivals. Test recovery after a failed fit.
 6. Verify that Preview and automatic sorting agree for the same eligible message. Recheck permissions and mailbox state before each move.
@@ -106,6 +108,12 @@ Use these checks for each future registry schema change.
 4. Test rollback and safe restart. Verify that an unresolved account stays paused and cannot expose another account's data.
 
 ### After production migration
+
+#### Prioritize arrivals
+
+After retiring the migration tooling, set an arrival-to-prediction target. Measure time to an eligible move separately.
+Check delays and lock contention during initial indexing, catch-up, embedding replacement and training.
+Verify that [new mail and background work](architecture-decisions.md#sort-new-mail-before-background-work) both progress. Preserve all move checks.
 
 #### Revisit database complexity
 
