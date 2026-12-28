@@ -577,12 +577,19 @@ The registry continues to use a random forest.
 Never use them to populate the cache, train a model, run Preview or sort mail.
 Keep the original private backup intact for rollback and offline analysis.
 
-Populate a fresh registry from production v0.1.1. Use that installation as the baseline for cutover checks and rollback.
+Use production standalone v0.1.1 as the sole source for the fresh registry and the reference for rollback.
 Keep only one sorter authorized to move mail at a time.
-Keep messages unique to local #58 in its protected archive. Do not import them into the new registry.
-Preserve the matching key separately for recovery. This avoids building a second migration path.
-Review explicit corrections, move receipts and unresolved provider claims separately. A fresh registry cannot enforce the old claims automatically.
-Both sorters previously moved mail in the same mailbox. Do not treat either sorter's moves as user corrections.
+
+**One-time decision for local #58.** Both installations previously moved mail in the same mailbox.
+The review found no outstanding moves or explicit corrections to transfer from #58.
+The maintainer accepts possible duplicate charges for three unresolved embedding requests and uncertainty about some historical filing labels.
+This avoids a second migration path for one installation.
+
+Keep #58 stopped. Leave its protected archive and separate recovery key untouched.
+Do not import or reconcile its records. Do not release its claims or replay its moves.
+Apply the usual label rules to v0.1.1 history without filtering against #58.
+Never treat an automatic move as a user correction.
+This exception applies only to the reviewed #58 history. All new operations and future upgrades retain the usual safeguards.
 
 Only one user needs this import. We accept the cost of regeneration to avoid permanent legacy verification and conflict handling.
 Historical messages and filing decisions can be irreplaceable. The selected profile can generate fresh vectors from retained text.
@@ -596,7 +603,7 @@ Never infer a missing UIDVALIDITY or link two deliveries by content alone.
 **Provider charges and privacy.** Import grants no permission to send content or move mail.
 Permission to embed incoming mail does not extend to imported history.
 Require explicit authorization and a limit before sending historical text to the provider.
-Preserve outstanding provider and move claims across the transition. A change of storage must never authorize a retry.
+Preserve outstanding provider and move claims from the migration source. A change of storage must never authorize a retry.
 
 Use the [ordinary embedding service](#rebuild-embeddings-and-models-from-message-history) under the selected profile.
 Switch indexing, retained message access, training, Preview and automatic sorting together.
@@ -628,7 +635,7 @@ If a legacy record has conflicting folder associations, leave its label unresolv
 Keep migration reconciliation in the converter. Never infer a live correction from an import.
 Historical evidence cannot authorize a live move.
 
-For the [planned production migration](roadmap.md#rehearse-the-one-time-v011-migration), fill the verified registry cache from retained content.
+For the [planned production migration](roadmap.md#production-cutover), fill the verified registry cache from retained content.
 Use [bounded historical authorization](usage.md#fill-registry-embeddings) for each fill.
 
 ### Change historical labels without moving mail
