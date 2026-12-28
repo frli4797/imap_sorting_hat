@@ -21,7 +21,10 @@ The registry exporter serves only its own metrics at `/metrics`. An unset port d
 | `ish_registry_provider_claims` and `ish_registry_move_items` | Check outstanding provider inputs, pending or in-flight moves, expired leases, uncertain outcomes and unverified flags. |
 | `ish_registry_model_accounts` and `ish_registry_oldest_publication_timestamp_seconds` | Check model compatibility from publication metadata and the oldest compatible publication in scope. |
 
-The index exporter covers one authorized owner and account. The sorter exporter covers its enabled accounts. Current MOVE counts include manual approvals. Outstanding claims include earlier bindings and profiles under those accounts. Scrape targets may overlap. Avoid summing them as distinct accounts.
+The scoped index exporter owns all durable gauges for its authorized account.
+The automatic exporter reports pass and loop evidence. It does not duplicate registry scrapes.
+Current MOVE counts include manual approvals. Outstanding claims include earlier bindings and profiles under the account.
+Scrape one index target for each account you want to monitor.
 
 A scrape uses one read-only registry snapshot. It never advances an expired lease. Expired sending items are uncertain until the operator inspects their receipts. An unavailable or interrupted read omits the current model and claim gauges. Index progress is the last observed pass, with `NaN` after a lost report. Use `ish_registry_last_result_timestamp_seconds` to detect stale pass evidence.
 
@@ -35,14 +38,17 @@ Send only allowlisted stdout events tagged `"event":"ish_registry_v1"` from the 
 | `mode`, `outcome`, `duration_seconds` | Fixed pass mode and outcome, with a nonnegative duration. |
 | `counts`, `progress`, `limits` | Allowlisted work counts, progress counts and boolean limits. |
 | `decisions`, `moves`, `provider_batches`, `provider_deferrals` | Fixed category names and nonnegative integer counts. |
+| `training_exclusions`, `training_deferrals`, `training_repeated_deferrals` | Fixed reasons and aggregate counts, including failed training attempts. |
 | `issues`, `cause` | Fixed issue categories. Lost reports use `child_timeout` or `child_result_unavailable`. |
 | `detail_omitted`, `uncertain` | Booleans on a compact event whose full details exceeded the atomic pipe limit. |
 
-Exclude stderr, one-shot CLI output and generic container log forwarding. The automatic worker writes the private recovery key to stderr before applying an operation. The parent keeps model publication and decision correlation in restricted stderr. Keep those logs under local operator access. If the collector cannot enforce the separation and allowlist, leave central collection disabled. No collector configuration changes ship with this feature.
+Exclude stderr, one-shot CLI output and generic container log forwarding. The automatic worker writes the private recovery key to stderr before applying an operation.
+The automatic and training parents keep model publication correlation in restricted stderr. Keep those logs under local operator access. If the collector cannot enforce the separation and allowlist, leave central collection disabled. No collector configuration changes ship with this feature.
 
 Use a pipe for the central stdout stream. The producer drops an event if the pipe is full.
 If details exceed the atomic limit, a compact event retains the outcome and uncertainty.
 Treat gaps in the event stream as missing evidence.
+Check `ish_registry_observed_total{kind="log",outcome="dropped"}` when the exporter is enabled.
 
 Idle checks and repetitive healthy empty passes share a one-minute log cadence.
 Metrics still record every received pass. The first healthy pass after an error still logs.
@@ -68,7 +74,8 @@ A fresh loop and rising idle counter indicate an active scheduler with no due wo
 Use result freshness on permanent index gaps. Alert on those gaps as a separate condition.
 A bounded automatic pass can succeed while coverage is limited. An uncertain MOVE makes the pass partial.
 Check the discovery bit, both gap counts and the last index outcomes before assuming a queue is drained.
-Review the training report for an unavailable model.
+Review training events for exclusion and deferral counts after a failed attempt.
+Use the private training report to inspect the last compatible publication.
 
 In VictoriaLogs, match parsed events with `event=ish_registry_v1` and `kind=pass`.
 Use these field examples after parsing the event JSON.

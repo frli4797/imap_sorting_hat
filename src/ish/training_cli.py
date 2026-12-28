@@ -66,6 +66,8 @@ def main(argv):
                 result = service.run(interval=args.interval_seconds)
             except sqlite3.Error:
                 result = {"status": "training_storage_error"}
+            if result["status"] == "published":
+                LOGGER.info("Account %s model publication %s", args.account, result["publication"])
             monitor.observe(result, monotonic() - started)
             stopped.wait(min(CHECK_SECONDS, args.interval_seconds))
     except ConfigurationError as exc:

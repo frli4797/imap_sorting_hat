@@ -104,7 +104,7 @@ def test_models_are_scoped_and_scrapes_do_not_load_artifacts(automatic_fixture, 
     fixture.imap_factory.reset_mock()
     monkeypatch.setattr("ish.automatic_model.joblib.load", Mock(side_effect=AssertionError("model loaded")))
     account = fixture.accounts[0].id
-    assert registry_snapshot(fixture.registry, None, now=0)["models"]["compatible"] == 1
+    assert registry_snapshot(fixture.registry, ("alice", account), now=0)["models"]["compatible"] == 1
     settings(fixture, 0, ignore_folders=["Ignored"])
     assert registry_snapshot(fixture.registry, ("alice", account), now=0)["models"] == {
         "compatible": 0, "awaiting_folder_discovery": 1, "unavailable": 0,
@@ -131,6 +131,10 @@ def test_full_collector_pipe_does_not_block_pass_reporting(monkeypatch):
     import os
     from threading import Thread
 
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monkeypatch.setattr(registry_monitoring, "start_http_server", Mock())
+    monitor = Monitor("automatic")
+    monitor.start(None)
     reader, writer = os.pipe()
     try:
         os.set_blocking(writer, False)
@@ -142,7 +146,7 @@ def test_full_collector_pipe_does_not_block_pass_reporting(monkeypatch):
         os.set_blocking(writer, True)
         with os.fdopen(writer, "w", closefd=False) as stream:
             monkeypatch.setattr("sys.stdout", stream)
-            task = Thread(target=Monitor("automatic").observe,
+            task = Thread(target=monitor.observe,
                           args=({"status": "complete", "examined": 2}, 1), daemon=True)
             task.start()
             task.join(.5)
@@ -152,6 +156,9 @@ def test_full_collector_pipe_does_not_block_pass_reporting(monkeypatch):
             task.join(2)
             assert not blocked
             assert os.get_blocking(writer)
+            exposition = generate_latest(monitor.metrics).decode()
+            assert 'kind="log",mode="unknown",outcome="dropped",service="automatic"} 1.0' in exposition
+            assert 'kind="counts",mode="unknown",outcome="examined",service="automatic"} 2.0' in exposition
     finally:
         if reader is not None:
             os.close(reader)
@@ -219,3 +226,52 @@ def test_empty_collector_pipe_receives_uncertainty_even_if_details_do_not_fit(mo
     finally:
         os.close(writer)
         os.close(reader)
+
+
+def test_automatic_metrics_do_not_duplicate_index_snapshot_reads(monkeypatch, automatic_fixture):
+    listen = Mock()
+    snapshot = Mock(side_effect=AssertionError("automatic exporter read the registry"))
+    monkeypatch.setattr(registry_monitoring, "start_http_server", listen)
+    monkeypatch.setattr(registry_monitoring, "registry_snapshot", snapshot)
+    monkeypatch.setenv("ISH_REGISTRY_METRICS_PORT", "9112")
+    monitor = Monitor("automatic")
+    monitor.start(automatic_fixture.registry)
+    text = generate_latest(monitor.metrics).decode()
+    snapshot.assert_not_called()
+    assert "ish_registry_passes_total" in text
+    assert "ish_registry_snapshot_available" not in text
+
+
+def test_failed_training_exposes_only_aggregate_causes(tmp_path, monkeypatch, capsys):
+    from ish.account_training import AccountTraining
+    from test_account_training import corpus
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    training = AccountTraining(registry, "owner", account)
+    published = training.run()
+    assert published["status"] == "published"
+    with registry._connect() as db:
+        db.execute("DELETE FROM generated_training_vectors")
+    attempt = training.run(force=True)
+    observed = public_pass("training", attempt, .2)
+    assert observed["outcome"] == "insufficient_examples"
+    assert observed["training_exclusions"]["missing_vector"] == attempt["excluded"]["missing_vector"]
+    assert sum(observed["training_deferrals"].values()) == 9
+    assert "Filed/" not in json.dumps(observed) and account not in json.dumps(observed)
+    assert training.report()["publication"] == published["publication"]
+
+    event = public_pass("training", {"status": "fit_failed", "destination_assessment": {
+        "Private/Folder": {"reason": "split_conflict", "repeated_deferral": True},
+    }}, .2)
+    assert event["training_repeated_deferrals"] == {"split_conflict": 1}
+    assert "Private/Folder" not in json.dumps(event)
+
+
+def test_importing_index_worker_does_not_eagerly_load_the_trainer(monkeypatch):
+    from pathlib import Path
+    import subprocess
+
+    monkeypatch.delenv("ISH_REGISTRY_METRICS_PORT", raising=False)
+    subprocess.run([sys.executable, "-c",
+                    "import sys; import ish.index_cli; assert 'ish.account_training' not in sys.modules"],
+                   cwd=Path(__file__).resolve().parents[1], check=True)

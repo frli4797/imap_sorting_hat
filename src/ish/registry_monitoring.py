@@ -12,8 +12,6 @@ import time
 from prometheus_client import CollectorRegistry, Counter as MetricCounter, Gauge, Histogram, start_http_server
 from prometheus_client.core import GaugeMetricFamily
 
-from .account_training import AccountTraining
-
 _EVENT = "ish_registry_v1"
 _SERVICES = {"index", "automatic", "training"}
 _MODES = {"dry_run", "live", "unknown"}
@@ -35,6 +33,9 @@ _OUTCOMES = {"complete", "partial", "dry_run", "published", "index_pass_failed",
              "fit_failed", "publication_failed", "stale_inputs", "training_busy", "training_storage_error",
              "configuration_busy", "configuration_changed", "configuration_invalid", "discovery_failed",
              "credential_unavailable", "deadline_exceeded", "mailbox_read_failed", "account_not_found"}
+_EXCLUSIONS = {"ambiguous", "retired", "ish_move", "uncertain_placement", "inactive_profile",
+               "incompatible_input", "ineligible_destination", "missing_label", "missing_vector"}
+_DEFERRALS = {"insufficient_groups", "insufficient_messages", "missing_vectors", "split_conflict", "unverified_identity"}
 _COUNTS = {"indexed", "examined", "proposed", "skipped", "messages_unavailable", "vectors_unavailable",
            "eligible", "fit", "held_out"}
 _PROGRESS = ("pending", "discovery_complete", "oversized_pending", "unreadable_pending")
@@ -76,6 +77,22 @@ def public_pass(service, result, duration):
         event["limits"] = incomplete
     if status in _HEALTHY and set(event.get("moves", {})) - {"applied"}:
         event["outcome"] = "partial"
+    if service == "training":
+        exclusions = _counts(result.get("excluded", {}), _EXCLUSIONS)
+        if exclusions:
+            event["training_exclusions"] = exclusions
+        deferred, repeated = Counter(), Counter()
+        for assessment in result.get("destination_assessment", {}).values():
+            reason = assessment.get("reason")
+            if reason:
+                reason = _bounded(reason, _DEFERRALS)
+                deferred[reason] += 1
+                if assessment.get("repeated_deferral") is True:
+                    repeated[reason] += 1
+        if deferred:
+            event["training_deferrals"] = dict(deferred)
+        if repeated:
+            event["training_repeated_deferrals"] = dict(repeated)
     if result.get("issues"):
         event["issues"] = sorted({_bounded(issue, _ISSUES) for issue in result["issues"]})
     embeddings = result.get("embeddings", {})
@@ -91,54 +108,53 @@ def public_pass(service, result, duration):
 
 
 def registry_snapshot(registry, scope, *, now):
-    """Read aggregate model and claim evidence in a short SQLite snapshot."""
+    """Read model and claim evidence for one owned account in a short SQLite snapshot."""
+    from .account_training import AccountTraining
+
+    owner, account = scope
+    trainer = AccountTraining(registry, owner, account)
     with registry._connect(read_only=True) as db:
         db.execute("PRAGMA busy_timeout=50")
         deadline = time.monotonic() + .10
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         db.execute("BEGIN")
-        if scope is None:
-            accounts = db.execute("""SELECT a.owner_id,a.id FROM accounts a
-                                     JOIN account_automation s ON a.id=s.account_id WHERE s.enabled=1""").fetchall()
+        registered = db.execute(
+            """SELECT i.account_id FROM accounts a LEFT JOIN account_yaml_imports i ON a.id=i.account_id
+               WHERE a.owner_id=? AND a.id=?""", scope,
+        ).fetchone()
+        if registered is None:
+            raise ValueError("Monitoring scope unavailable.")
+        models = dict(compatible=0, awaiting_folder_discovery=0, unavailable=0)
+        publication = None
+        report = None
+        if registered[0] is not None:
+            model_scope, _, _ = trainer._scope(db)
+            report = trainer._compatible_report(db, model_scope)
+        if report is None:
+            models["unavailable"] = 1
+        elif model_scope.awaiting_discovery:
+            models["awaiting_folder_discovery"] = 1
         else:
-            accounts = db.execute("SELECT owner_id,id FROM accounts WHERE owner_id=? AND id=?", scope).fetchall()
-            if not accounts:
-                raise ValueError("Monitoring scope unavailable.")
-        has_claims = db.execute("SELECT 1 FROM sqlite_schema WHERE name='embedding_claims'").fetchone()
-        models = Counter(dict(compatible=0, awaiting_folder_discovery=0, unavailable=0))
+            models["compatible"] = 1
+            publication = report["published_at"]
+
+        claims = 0
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='embedding_claims'").fetchone():
+            claims = db.execute(
+                """SELECT COUNT(*) FROM training_embedding_scopes s JOIN embedding_claims c ON c.scope_id=s.id
+                   WHERE s.owner_id=? AND s.account_id=?""", scope,
+            ).fetchone()[0]
         moves = Counter(dict.fromkeys(_MOVES, 0))
-        publications, claims = [], 0
-        for owner, account in accounts:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Registry evidence was not available promptly.")
-            trainer = AccountTraining(registry, owner, account)
-            if db.execute("SELECT 1 FROM account_yaml_imports WHERE account_id=?", (account,)).fetchone():
-                model_scope, _, _ = trainer._scope(db)
-                report = trainer._compatible_report(db, model_scope)
-            else:
-                report = None
-            if report is None:
-                models["unavailable"] += 1
-            elif model_scope.awaiting_discovery:
-                models["awaiting_folder_discovery"] += 1
-            else:
-                models["compatible"] += 1
-                publications.append(report["published_at"])
-            if has_claims:
-                claims += db.execute(
-                    """SELECT COUNT(*) FROM training_embedding_scopes s JOIN embedding_claims c ON c.scope_id=s.id
-                       WHERE s.owner_id=? AND s.account_id=?""", (owner, account),
-                ).fetchone()[0]
-            for status, count in db.execute(
-                """SELECT CASE WHEN o.status='running' AND o.lease_until<=?
-                              AND i.status IN ('sending','pending','acknowledged')
-                              THEN 'expired_' || i.status ELSE i.status END AS evidence, COUNT(*)
-                   FROM sorting_operations o JOIN sorting_previews p ON p.id=o.preview_id
-                   JOIN sorting_items i ON i.operation_id=o.id
-                   WHERE o.account_id=? AND p.owner_id=? GROUP BY evidence""", (now, account, owner),
-            ):
-                moves[_bounded(status, _MOVES)] += count
-        return dict(models=models, oldest_publication=min(publications, default=None), moves=moves, claims=claims)
+        for status, count in db.execute(
+            """SELECT CASE WHEN o.status='running' AND o.lease_until<=?
+                          AND i.status IN ('sending','pending','acknowledged')
+                          THEN 'expired_' || i.status ELSE i.status END AS evidence, COUNT(*)
+               FROM sorting_operations o JOIN sorting_previews p ON p.id=o.preview_id
+               JOIN sorting_items i ON i.operation_id=o.id
+               WHERE o.account_id=? AND p.owner_id=? GROUP BY evidence""", (now, account, owner),
+        ):
+            moves[_bounded(status, _MOVES)] += count
+        return dict(models=models, oldest_publication=publication, moves=moves, claims=claims)
 
 
 class _RegistryEvidence:
@@ -201,7 +217,8 @@ class Monitor:
                     or getattr(address, "ipv4_mapped", None) is not None):
                 raise ValueError("Use a restricted address.")
             local = CollectorRegistry()
-            local.register(_RegistryEvidence(self.service, registry, scope))
+            if self.service == "index" and scope is not None:
+                local.register(_RegistryEvidence(self.service, registry, scope))
             factory = dict(registry=local)
             self.passes = MetricCounter("ish_registry_passes", "Observed child pass outcomes",
                                        ("service", "mode", "outcome"), **factory)
@@ -234,7 +251,7 @@ class Monitor:
                 pipe = False
             if not pipe:
                 print(line, end="", flush=True)
-                return
+                return True
             maximum = os.fpathconf(fd, "PC_PIPE_BUF")
             payload = line.encode()
             if len(payload) > maximum:
@@ -249,17 +266,22 @@ class Monitor:
                 )
                 payload = (json.dumps(summary, separators=(",", ":")) + "\n").encode()
                 if len(payload) > maximum:
-                    return
+                    return False
             blocking = os.get_blocking(fd)
             if blocking:
                 os.set_blocking(fd, False)
             try:
-                os.write(fd, payload)
+                return os.write(fd, payload) == len(payload)
             finally:
                 if blocking:
                     os.set_blocking(fd, True)
         except (OSError, ValueError):
-            pass
+            return False
+
+    def _log(self, event):
+        """Keep an exporter-visible count even when a collector does not accept a log."""
+        if not self._emit(event) and self.metrics is not None:
+            self.work.labels(self.service, "unknown", "log", "dropped").inc()
 
     def idle(self):
         """Count a schedule check and emit a periodic sanitized idle event."""
@@ -270,7 +292,7 @@ class Monitor:
             now = time.monotonic()
             if now - self._idle_at >= 60:
                 self._idle_at = now
-                self._emit(dict(event=_EVENT, service=self.service, kind="idle"))
+                self._log(dict(event=_EVENT, service=self.service, kind="idle"))
         except Exception:
             pass
 
@@ -281,6 +303,7 @@ class Monitor:
             any(event.get("counts", {}).values()) or any(event.get("limits", {}).values())
             or event.get("decisions") or event.get("moves") or event.get("issues")
             or event.get("provider_batches") or event.get("provider_deferrals")
+            or event.get("training_exclusions") or event.get("training_deferrals")
             or event.get("progress", {}).get("discovery_complete", 1) == 0
             or event.get("progress", {}).get("pending", 0)
         )
@@ -288,7 +311,7 @@ class Monitor:
         if not quiet or self._first_healthy or now - self._idle_at >= 60:
             if quiet:
                 self._idle_at = now
-            self._emit(event)
+            self._log(event)
         self._first_healthy = not healthy
 
     def observe(self, result, duration, *, failure=None):
