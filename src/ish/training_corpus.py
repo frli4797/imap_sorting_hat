@@ -9,7 +9,7 @@ import numpy as np
 
 from .account_mailbox import mailbox_binding
 from .embedding_compatibility import PROFILES, embedding_input, has_embedding_input
-from .index_library import discovery_keys, scoped_id
+from .index_library import AWAITING_DISCOVERY, discovery_keys, scoped_id
 from .message_library import examples_in_library
 from .registry_embeddings import Selection, cached_vector, selection_in_scope
 
@@ -24,19 +24,25 @@ class TrainingScope:
     destinations: tuple[str, ...]
     generations: dict[str, int]
     index: int | None
+    awaiting_discovery: bool
 
 
 def resolve_scope(db, registry, owner, account):
-    """Use only destinations from the latest index discovery for this destination policy."""
+    """Read current identities or the prior identities of a paused publication."""
     index, settings = scoped_id(db, registry, owner, account)
     binding = mailbox_binding(settings.values)
-    generations = {} if index is None else dict(db.execute(
-        """SELECT name, CASE WHEN disappeared=0 THEN validity END
-           FROM index_folders WHERE scope=? AND revision IN (?, ?)
-           AND eligible=1 AND listed=1 ORDER BY name""", (index, *discovery_keys(settings)),
-    ))
+    rows = () if index is None else db.execute(
+        """SELECT name, CASE WHEN disappeared=0 THEN validity END, revision
+           FROM index_folders WHERE scope=? AND revision IN (?, ?, ?)
+           AND eligible=1 AND listed=1 ORDER BY name""", (index, *discovery_keys(settings), AWAITING_DISCOVERY),
+    ).fetchall()
+    generations = {folder: validity for folder, validity, revision in rows if revision != AWAITING_DISCOVERY}
+    awaiting = not generations and bool(rows)
+    if awaiting:
+        # Only use previous identities to identify a compatible publication that is waiting.
+        generations = {folder: validity for folder, validity, _ in rows}
     selection = selection_in_scope(db, owner, account, binding)
-    scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index)
+    scope = TrainingScope(binding, settings.revision, selection, tuple(generations), generations, index, awaiting)
     return scope, index, settings
 
 

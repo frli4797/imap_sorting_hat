@@ -164,7 +164,8 @@ Training releases the read snapshot before fitting. It checks for stale inputs b
 A per-account process lock prevents concurrent fits for that account.
 The manifest records the library scopes, embedding activation, eligible destinations, destination UIDVALIDITY values and model runtime.
 Indexed destination eligibility is tied to the mailbox and to destination and ignore settings.
-Adding a destination preserves the model and schedule while its existing destinations remain authorized with matching identities.
+Destination and ignore edits pause predictions until [ordinary index discovery](architecture-decisions.md#rediscover-folders-after-destination-or-ignore-edits) succeeds.
+If the published destinations remain authorized with matching identities, use the same model and training schedule.
 Preview, automatic sorting and dispatch use the published subset. Live folder discovery can still rule out a former destination.
 Polling, thresholds, dry-run and same-mailbox credential changes preserve the last successful training time.
 Publication waits for a new attempt if a move holds the account lock.

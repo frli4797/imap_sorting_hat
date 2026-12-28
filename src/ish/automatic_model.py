@@ -59,6 +59,8 @@ def _publication(db, registry, owner, account, revision):
     report = publication_report(saved[1], manifest, saved[2])
     if report is None or type(artifact) is not bytes or hashlib.sha256(artifact).hexdigest() != report["artifact_digest"]:
         raise PreviewError("model_corrupt")
+    if scope.awaiting_discovery:
+        raise PreviewError("awaiting_folder_discovery")
     subset = replace(scope, destinations=tuple(manifest["destinations"]), generations=manifest["generations"])
     return subset, report, artifact
 

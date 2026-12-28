@@ -276,9 +276,11 @@ Check `fit`, `held_out` and `folders` for evaluation counts, precision and recal
 If a folder reports `unverified_identity`, finish indexing it.
 
 A new destination becomes available for predictions after a model includes it.
-The existing model can continue sorting to its published destinations while they remain authorized and keep their identities.
-Run an ordinary index pass after upgrading an older registry before rewriting destination selections to use a recursive parent.
-If you make the edit first, the next successful discovery can restore the compatible model and its original training due time.
+After a destination or ignore edit, Preview predictions and automatic sorting wait for the next successful index discovery.
+This applies to a simple addition and a change to a recursive selection.
+If you see `awaiting_folder_discovery`, let the ordinary indexer discover the new selection.
+The existing model and its training due time resume if its published destinations remain authorized with their original identities.
+See [the folder discovery rules](architecture-decisions.md#rediscover-folders-after-destination-or-ignore-edits).
 A skipped or unsuccessful training run preserves the last compatible model and its training schedule.
 Training skips replacement if a split conflict would drop a qualified destination from that model.
 For containers, see [Train a registry account in Docker](docker.md#train-a-registry-account-in-docker).

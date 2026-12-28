@@ -1155,9 +1155,6 @@ def test_source_edit_refreshes_discovery_without_invalidating_model(automatic_fi
     assert trainer.report() == before
     assert trainer.run()["status"] == "not_due"
 
-    settings(fixture, 0, destination_folders=["INBOX/Work/A"])
-    assert tick(fixture, 1030, live=True)[account]["status"] == "model_incompatible"
-    assert trainer.report()["status"] == "no_compatible_model"
     assert not mailbox.native_moves
 
 
@@ -1189,6 +1186,7 @@ def test_compatible_model_cannot_authorize_claim_after_threshold_edit(automatic_
 @pytest.mark.parametrize(("change", "expected"), [
     ("settings", "configuration_changed"),
     ("addition", "configuration_changed"),
+    ("revert", "configuration_changed"),
     ("model", "model_changed"),
     ("generation", "source_generation_changed"),
     ("automatic", "already_dispatched"),
@@ -1211,10 +1209,12 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
         assert mailbox.folders == before
         if change == "settings":
             settings(fixture, 0, poll_interval_seconds=60)
-        elif change == "addition":
-            settings(fixture, 0, destination_folders=[
-                {"name": "INBOX/Work", "include_subfolders": True}, "Later",
-            ])
+        elif change in ("addition", "revert"):
+            work = {"name": "INBOX/Work", "include_subfolders": True}
+            settings(fixture, 0, destination_folders=[work, "Later"])
+            if change == "revert":
+                settings(fixture, 0, destination_folders=[work])
+                index_sources(fixture, 0)
         elif change == "model":
             assert AccountTraining(fixture.registry, "alice", account).run(force=True)["status"] == "published"
         elif change == "generation":
@@ -1230,61 +1230,69 @@ def test_indexed_manual_approval_rechecks_prediction_state(automatic_fixture, ch
         assert len(mailbox.native_moves) == count
 
 
-@pytest.mark.parametrize("edit", [
-    "add-exact", "replace-exact-with-recursive", "uncreated-exact", "broader-recursive",
-    "narrower-recursive", "old-registry",
-])
-def test_additive_destination_keeps_the_publication_for_preview_and_dispatch(automatic_fixture, edit):
-    """Use only the published classes before and after the next discovery."""
+@pytest.mark.parametrize("edit", ["addition", "recursive", "ignore-and-revert", "removal"])
+def test_destination_edit_waits_for_discovery_and_preserves_publication(automatic_fixture, monkeypatch, edit):
+    """Wait offline across restart and resume only a compatible published model."""
     from ish.account_training import AccountTraining
+    from ish.automatic_sorting import run_account
+    from ish.preview_runner import PreviewError
     from ish.sorting_preview import preview_account
 
     fixture = automatic_fixture
-    work = {"name": "INBOX/Work", "include_subfolders": True}
-    inbox = {"name": "INBOX", "include_subfolders": True}
-    exact = ["INBOX/Work/A", "INBOX/Work/B"]
-    old, new, added = {
-        "add-exact": ([work], [work, "Later"], "Later"),
-        "replace-exact-with-recursive": (exact, [work], "INBOX/Work/C"),
-        "uncreated-exact": ([*exact, "INBOX/Work/NotCreated"], [work], "INBOX/Work/C"),
-        "broader-recursive": ([work], [inbox], "INBOX/Other"),
-        "narrower-recursive": ([inbox], [work], "INBOX/Work/C"),
-        "old-registry": (exact, [work], "INBOX/Work/C"),
-    }[edit]
-    settings(fixture, 0, destination_folders=old)
+    if edit == "recursive":
+        settings(fixture, 0, destination_folders=["INBOX/Work/A", "INBOX/Work/B"])
     enable_live(fixture)
     mailbox = fixture.mailboxes[0]
     account = fixture.accounts[0].id
+    work = {"name": "INBOX/Work", "include_subfolders": True}
     trainer = AccountTraining(fixture.registry, "alice", account, clock=lambda: 100)
     published = trainer.report()
-    mailbox.folders[added] = {}
-    mailbox.generations[added] = 99
+    mailbox.folders["Later"] = {}
+    mailbox.generations["Later"] = 99
     with fixture.registry._connect() as db:
-        if edit == "old-registry":
-            db.execute("ALTER TABLE index_folders DROP COLUMN hierarchy_delimiter")
-        before = db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall()
-    settings(fixture, 0, destination_folders=new)
-    with fixture.registry._connect() as db:
-        assert db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall() == before
-    if edit in ("old-registry", "narrower-recursive"):
-        assert trainer.report() == {"status": "no_compatible_model"}
-        assert trainer.run(force=True)["status"] == "insufficient_examples"
-        assert preview_account(fixture.registry, "alice", account)["model_status"] == "model_incompatible"
-        index_sources(fixture, 0)
-    assert trainer.report() == published
-    assert trainer.run()["next_at"] == published["published_at"] + 86_400
-    for now in (1000, 1030):
-        page = preview_account(type(fixture.registry)(fixture.registry.path), "alice", account)
-        assert page["model_status"] == "ready"
-        assert {row["destination"] for row in page["decisions"] if row.get("destination")} <= set(
-            published["compatibility"]["destinations"],
-        )
-        result = tick(fixture, now)[account]
-        assert result["status"] == "dry_run" and result["proposed"] > 0
-        assert result["model_publication"] == published["publication"]
-        index_sources(fixture, 0)
-    assert trainer.report() == published
-    result = tick(fixture, 1060, live=True)[account]
-    assert result["status"] == "complete"
-    assert {target for _, _, target in mailbox.native_moves} == set(published["compatibility"]["destinations"])
+        coverage = db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall()
+
+    edits = {
+        "addition": [dict(destination_folders=[work, "Later"])],
+        "recursive": [dict(destination_folders=[work])],
+        "ignore-and-revert": [dict(ignore_folders=["INBOX/Work/B"]), dict(ignore_folders=[])],
+        "removal": [dict(destination_folders=["INBOX/Work/A"])],
+    }[edit]
+    for number, update in enumerate(edits):
+        settings(fixture, 0, **update)
+        restarted = type(fixture.registry)(fixture.registry.path)
+        waiting = AccountTraining(restarted, "alice", account, clock=lambda: 100)
+        reads = fixture.imap_factory.call_count
+        assert waiting.report() == {"status": "awaiting_folder_discovery"}
+        assert waiting.run(force=True) == {"status": "awaiting_folder_discovery"}
+        page = preview_account(restarted, "alice", account)
+        assert page["model_status"] == "awaiting_folder_discovery" and not page["counts"]["proposed"]
+        assert run_account(restarted, "alice", account, now=1000 + 30 * number)["status"] == "awaiting_folder_discovery"
+        assert fixture.imap_factory.call_count == reads
+        with restarted._connect() as db:
+            assert db.execute("SELECT * FROM index_coverage ORDER BY scope, folder").fetchall() == coverage
+
+    if edit == "recursive":
+        with monkeypatch.context() as patch:
+            def failed_list():
+                raise OSError("synthetic LIST failure")
+
+            patch.setattr(mailbox, "list_folders", failed_list)
+            with pytest.raises(PreviewError, match="discovery_failed"):
+                index_sources(fixture, 0)
+        assert waiting.report() == {"status": "awaiting_folder_discovery"}
+
+    index_sources(fixture, 0)
+    page = preview_account(restarted, "alice", account)
+    result = run_account(restarted, "alice", account, now=1060)
+    if edit == "removal":
+        assert page["model_status"] == result["status"] == "model_incompatible"
+        assert waiting.report() == {"status": "no_compatible_model"}
+    else:
+        assert page["model_status"] == "ready" and result["status"] == "dry_run"
+        assert page["model_publication"] == result["model_publication"] == published["publication"]
+        assert result["proposed"] > 0
+        assert waiting.report() == published
+        assert waiting.run()["next_at"] == published["published_at"] + 86_400
+    assert not mailbox.native_moves
     fixture.embeddings.assert_not_called()

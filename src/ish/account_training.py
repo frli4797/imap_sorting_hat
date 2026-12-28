@@ -192,7 +192,10 @@ class AccountTraining:
         with self.registry._connect(read_only=True) as db:
             db.execute("BEGIN")
             scope, _, _ = self._scope(db)
-            return self._compatible_report(db, scope) or {"status": "no_compatible_model"}
+            report = self._compatible_report(db, scope)
+            if report and scope.awaiting_discovery:
+                return {"status": "awaiting_folder_discovery"}
+            return report or {"status": "no_compatible_model"}
 
     def run(self, *, force=False, interval=DEFAULT_INTERVAL, candidate_profile=None):
         """Train on demand or when due, and keep the prior model on failure."""
@@ -224,6 +227,9 @@ class AccountTraining:
             selection = scope.selection
             if selection and selection.held:
                 return {"status": "embedding_upgrade_held"}
+            if scope.awaiting_discovery:
+                return {"status": "awaiting_folder_discovery" if self._compatible_report(db, scope)
+                        else "no_compatible_model"}
             changing = candidate_profile is not None and selection and selection.profile not in (None, candidate_profile)
             if changing:
                 scope = replace(scope, selection=selection._replace(profile=candidate_profile,

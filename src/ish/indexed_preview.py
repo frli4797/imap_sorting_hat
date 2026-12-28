@@ -178,7 +178,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         except StaleMove as exc:
             model_status = str(exc)
         except PreviewError as exc:
-            if exc.code not in ("model_missing", "model_incompatible", "model_corrupt"):
+            if exc.code not in ("awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt"):
                 raise
             model_status = exc.code
     except ConfigurationError as exc:
