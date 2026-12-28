@@ -9,7 +9,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 ### PR 5. Simplify embedding management
 
 Review [draft #69](https://github.com/frli4797/imap_sorting_hat/pull/69) against the [PR 5 acceptance criteria](#pr-5-acceptance-criteria).
-Test [converter replay](migration.md#convert-v011-message-history-offline) and imported history with the indexed registry.
+Test converter replay and imported history with the indexed registry.
 
 ### Simplify embeddings and training before production migration
 
@@ -51,7 +51,9 @@ Existing vectors support offline dimension comparisons. They cannot represent pr
 
 ### Simplify the implementation before production migration
 
-Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) throughout the redesign.
+Apply the [simplification principles](architecture-decisions.md#simplify-code-and-tests-together) after the [offline history converter](migration.md#convert-v011-message-history-offline).
+The step numbers indicate the proposed PR order.
+
 Complete [PR 5b](#pr-5b-review-and-simplify-persistence) after [PR 5](#pr-5-simplify-embedding-management) and before starting PR 6.
 
 #### PR 5b. Review and simplify persistence
