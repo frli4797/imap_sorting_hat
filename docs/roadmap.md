@@ -8,6 +8,7 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### Qualify the first registry release candidate
 
+Track release preparation in [PR #79](https://github.com/frli4797/imap_sorting_hat/pull/79).
 Follow the [release procedure](development.md#prepare-a-release-candidate). Review the [v0.3.0-rc.1 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
@@ -15,7 +16,8 @@ Keep `latest` on the stable release.
 
 ### Prepare for the production maintenance window
 
-**Cutover is postponed.** Keep production standalone v0.1.1 running as the sole sorter.
+**Cutover is postponed.** The maintainer intentionally stopped production standalone v0.1.1.
+Leave it stopped during preparation. Preserve its installation as the migration source and rollback reference.
 Wait for the maintainer to approve the maintenance window and authorize the switch.
 Keep local [#58 outside the migration](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades). Leave it stopped and archived.
 
@@ -25,7 +27,7 @@ The rehearsal used simulated services. Never promote its registry or use its cou
 - Verify the [CI-built release or release candidate](architecture-decisions.md#share-the-image-and-isolate-staging) and matching converter. Repeat the isolated smoke and registry restore checks on that digest.
 - Confirm the fresh registry location and separate key backup.
 - List checks for settings, mailbox identity, access controls, recovery and the unread backlog.
-- Plan for two to four hours without automatic filing. Agree on a progress check after one hour and a rollback deadline.
+- Reserve two to four hours for cutover and recovery. Agree on a progress check after one hour and a rollback deadline.
 
 Preparation does not authorize production changes, live mailbox access, provider requests or moves.
 
@@ -52,7 +54,7 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 **Caution.** A restore cannot reverse moves or charges. [Reconcile later actions](migration.md#reconcile-actions-before-resuming) before restarting either sorter.
 
-1. During the approved window, stop v0.1.1 and prevent automatic restart. Verify that no sorter can move mail.
+1. During the approved window, verify that v0.1.1 is stopped. Prevent automatic restart. Verify that no sorter can move mail.
    Take a final consistent backup. Import only v0.1.1 settings and history into a fresh registry.
    Verify the import and replay against the frozen source.
 2. Verify [profile A](architecture-decisions.md#choose-the-embedding-input-and-vector-size-separately) and the [registry thresholds](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification).

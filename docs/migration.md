@@ -697,11 +697,12 @@ A registry restore cannot undo mailbox moves or recover claims made after the ba
 
 ## Rehearse the standalone migration
 
-**Caution.** Keep production v0.1.1 running as the sole sorter during rehearsal.
+**Caution.** Leave the stopped v0.1.1 container offline during rehearsal.
+Preserve its image, settings and data. Do not start a replacement sorter.
 Keep local #58 stopped. Preserve its archive and separate recovery key.
 Never promote the rehearsal files. A dry run alone cannot prevent external requests.
 
-1. Verify the running image, start time, mounted settings and effective data directory.
+1. Verify the original image, stop time, mounted settings and effective data directory.
    Compare the host and login privately with the mailbox binding. Stop on a mismatch.
 2. Use SQLite online backup through a read-only connection. Check the source identity and settings again after copying.
    Verify the copy's checksum, integrity, permissions and journal mode. Do not copy a running database file directly.
@@ -727,7 +728,7 @@ Never promote the rehearsal files. A dry run alone cannot prevent external reque
    Keep both writers stopped in the simulation if reconciliation fails.
 
 Report only aggregate findings. Stop for review before any paid generation or cutover.
-At an authorized cutover, stop the outgoing writer before taking the final consistent backup.
+At an authorized cutover, verify that the outgoing writer is stopped before taking the final consistent backup.
 Recheck changes since rehearsal and repeat the import on a new target. Never overlay a different snapshot.
 Follow the [switch procedure](#switch-to-registry-automatic-sorting) with the outgoing writer stopped.
 
