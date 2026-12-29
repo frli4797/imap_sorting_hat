@@ -14,6 +14,8 @@
 
 ## Select and promote one image
 
+For the registry candidate, check the [release notes](release-notes.md) first.
+Use the Docker tag without the Git tag’s leading `v`.
 Use the same published image for the standalone sorter, simulation and API. The image
 starts the sorter by default. The [API example](compose.accounts.example.yaml) starts
 Gunicorn.

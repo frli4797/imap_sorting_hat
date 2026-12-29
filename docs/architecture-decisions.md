@@ -2,7 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-28.
+First recorded 2026-12-14. Updated 2026-12-29.
 
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
@@ -897,6 +897,15 @@ use its locks. A local restore cannot undo IMAP moves.
 
 For production cutover, use a CI-built image from a tagged release or release candidate.
 Verify the tag, source commit and published digest together. Test that exact image on the target platform.
+
+Apply the same offline suite and required browser checks to tagged and manual releases.
+A manual build must not bypass checks by selecting an older revision.
+A revision without the required tests or migration converter cannot qualify for a new release.
+Existing published images remain available for recovery.
+Keep the converter check until [migration tooling retires](roadmap.md#migration-sequence).
+
+Reserve version tags for the release workflow. Only a stable release can update `latest`.
+This keeps an edge build or release candidate from replacing the image that stable installations pull.
 
 The standalone sorter, simulation and Gunicorn API use different commands
 from the same compatible published image. Pin the multi-platform index
