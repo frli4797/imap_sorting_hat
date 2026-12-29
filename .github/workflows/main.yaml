@@ -1,6 +1,18 @@
 name: edge build
 
 on:
+  workflow_call:
+    inputs:
+      target_ref:
+        type: string
+        required: true
+      tests_only:
+        type: boolean
+        default: true
+    outputs:
+      sha:
+        description: Commit checked by the full offline suite
+        value: ${{ jobs.test.outputs.sha }}
   push:
     branches:
       - main
@@ -33,11 +45,14 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     env:
       IMAGE_NAME: ${{ vars.DOCKER_HUB_USER }}/ish
 
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.target_ref || github.sha }}
@@ -102,7 +117,7 @@ jobs:
   build:
     # Keep publishing on main and explicit dispatches, with a publish-free validation option.
     if: >-
-      !cancelled() && needs.test.result == 'success' &&
+      !cancelled() && !inputs.tests_only && needs.test.result == 'success' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' &&
       (inputs.push_to_docker == 'true' || inputs.validate_build)))
@@ -150,6 +165,10 @@ jobs:
           else
             if [[ ! "$EDGE_TAG_INPUT" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
               echo "The edge tag is not a valid Docker tag." >&2
+              exit 1
+            fi
+            if [[ "$EDGE_TAG_INPUT" = latest || "$EDGE_TAG_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+              echo "Use the release workflow for this tag." >&2
               exit 1
             fi
             EDGE_TAG="$EDGE_TAG_INPUT"
