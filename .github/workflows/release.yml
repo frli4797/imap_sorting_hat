@@ -105,6 +105,6 @@ jobs:
           TAGS: ${{ steps.release.outputs.tags }}
           CONVERTER: ${{ steps.release.outputs.converter }}
         run: |
-          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
           printf 'Source: %s\nCommit: %s\nTags: %s\nImage: %s@%s\nConverter SHA-256: %s\n' \
             "$SOURCE_REF" "$TESTED_SHA" "$TAGS" "$IMAGE_NAME" "$DIGEST" "$CONVERTER"
