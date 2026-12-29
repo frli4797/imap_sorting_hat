@@ -25,6 +25,30 @@ In the **edge build** workflow, choose **Run workflow** and enable
 `validate_build` for a cold, dual-platform build without publishing. The
 offline suite and the build both run on GitHub-hosted runners.
 
+## Prepare a release candidate
+
+**Caution.** Pushing a release tag or starting the [release workflow](../.github/workflows/release.yml) can publish an image.
+Use [edge validation](#validate-the-edge-image) for a build without publication.
+
+1. Choose a version. For example, Git tag `v0.3.0-rc.1` corresponds to Docker tag `0.3.0-rc.1` and Python version `0.3.0rc1`.
+2. Check the package version in [pyproject.toml](../pyproject.toml).
+3. Review the [release notes](release-notes.md) and [offline tests](#offline-tests).
+4. Obtain approval before tagging the reviewed commit.
+5. Check the release log for the tested commit, Docker tags, image digest and converter SHA-256 checksum.
+6. Compare the tag and converter from a clean checkout with that record.
+7. [Verify the published image](docker.md#select-and-promote-one-image) by its multi-platform index digest.
+
+For a manual release, run the [release workflow](../.github/workflows/release.yml) from `main`.
+Specify the source in `ref`.
+Enter the Docker tag without the leading `v` in `version`.
+The release builds the commit that passed the tests, even if a branch moves.
+Manual and tagged releases require the same browser checks and converter.
+An older commit that lacks either requirement cannot pass.
+
+A stable version such as `0.3.0` also updates `latest` unless you select `skip_latest` during manual release.
+Candidates always leave `latest` unchanged.
+Use other names for custom edge builds.
+
 ## Offline tests
 
 The fixtures simulate IMAP and embeddings. Run the tests for your change first. Then run

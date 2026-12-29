@@ -6,13 +6,12 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### Registry observability before the release candidate
+### Qualify the first registry release candidate
 
-Follow [draft PR #78](https://github.com/frli4797/imap_sorting_hat/pull/78) for the monitoring implementation.
-The [registry monitoring guide](registry-monitoring.md) covers restricted Prometheus metrics, read-only claim and model gauges, and allowlisted progress events.
-The implementation covers index, training and automatic passes without mailbox or provider work from monitoring.
-Before cutover, verify VictoriaMetrics and VictoriaLogs collection from the pinned image.
-Test stalled-work and uncertain-outcome alerts. Verify that the collector excludes private recovery evidence.
+Follow the [release procedure](development.md#prepare-a-release-candidate). Review the [v0.3.0-rc.1 release notes](release-notes.md) before tagging.
+Require the same offline and browser checks for manual and tagged releases.
+After approval, verify the CI build against the source commit, image digest and converter checksum.
+Keep `latest` on the stable release.
 
 ### Prepare for the production maintenance window
 
@@ -43,8 +42,8 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| Release candidate | Complete [registry observability](#registry-observability-before-the-release-candidate) before tagging. |
-| Monitoring verification | Before cutover, verify collection in VictoriaMetrics. Test alerts for stalled work and uncertain outcomes with the pinned image. |
+| Release candidate | [Qualify the candidate](#qualify-the-first-registry-release-candidate) before the maintenance window. |
+| Monitoring verification | Verify [VictoriaMetrics and VictoriaLogs collection](registry-monitoring.md) on the pinned image. Exclude private recovery evidence. Test alerts for stalled work and uncertain outcomes. |
 | [Production cutover](#production-cutover) | Wait for the approved window. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
 | 8. Prioritize arrivals | After retiring the migration tooling, [measure and reduce sorting delays](#prioritize-arrivals). |
