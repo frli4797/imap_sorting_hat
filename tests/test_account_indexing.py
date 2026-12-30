@@ -36,6 +36,9 @@ class IndexMailbox(FakeImapClient):
         return [uid for uid in self.folders[self.selected_folder] if first <= uid <= last]
 
     def fetch(self, uids, data):
+        if data == ["FLAGS", "INTERNALDATE"]:
+            self.commands.append(("UID FETCH", *data))
+            return {uid: {b"FLAGS": flags} for uid, flags in self.get_flags(uids).items()}
         if data == ["RFC822.SIZE"]:
             self.commands.append(("UID SIZE",))
             return {uid: {b"RFC822.SIZE": len(self.folders[self.selected_folder][uid].raw_parts()[BODY_KEY])}

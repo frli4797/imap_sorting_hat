@@ -19,6 +19,12 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
         ))
     for _ in range(9):
         run_pass(registry, account, mailbox)
+    with registry._connect() as db:
+        db.execute(
+            """INSERT INTO index_observations (scope, folder, validity, uid, hash, first_seen, absent)
+               SELECT o.scope, o.folder, o.validity, o.uid + 100, o.hash, o.first_seen, 2
+               FROM index_observations o WHERE o.folder='INBOX'""",
+        )
     unexpected = Mock(side_effect=AssertionError("Pending preview must use the index only"))
     monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", unexpected)
     monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
@@ -29,10 +35,12 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
         headers = {"Authorization": f"Bearer {token}"}
         first = client.post(path, headers=headers, json={}, query_string={"include_review": "true"})
         assert first.status_code == 200 and first.json["model_status"] == "model_missing"
+        assert first.json["counts"] == {"examined": 40, "proposed": 0, "skipped": 40}
         cursor = first.json["next_after"]
         assert all(type(part) is int for part in json.loads(cursor))
         second = client.post(path, headers=headers, json={}, query_string={"after": cursor})
         assert second.status_code == 200 and second.json["next_after"] is None
+        assert second.json["counts"] == {"examined": 24, "proposed": 0, "skipped": 24}
         rows = first.json["decisions"] + second.json["decisions"]
         assert len(rows) == 64
         assert len({(row["source_folder"], row["uidvalidity"], row["uid"]) for row in rows}) == 64
@@ -152,7 +160,7 @@ def test_preview_pages_unreadable_gaps_and_keeps_legacy_index_readable(tmp_path,
         parts = fetch(uids, fields)
         if fields == ["RFC822.SIZE"] and 1 in uids:
             parts[1][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
-        if fields != ["RFC822.SIZE"]:
+        if fields not in (["RFC822.SIZE"], ["FLAGS", "INTERNALDATE"]):
             parts.pop(2, None)
         return parts
 

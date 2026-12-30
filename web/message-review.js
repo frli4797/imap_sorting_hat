@@ -66,7 +66,7 @@ function messageDate(item) {
 }
 
 function confidenceText(item) {
-  return Number.isFinite(item.confidence) ? `${Math.round(item.confidence * 100)}%` : "Unavailable";
+  return Number.isFinite(item.confidence) ? `${Math.round(item.confidence * 100)}%` : "Not scored";
 }
 
 /** Render one preview decision using text from the API. */
@@ -133,8 +133,9 @@ export function messageRow(item, index, onSelectionChange) {
 
   const confidence = document.createElement("div");
   confidence.className = "row-score";
-  confidence.append(messageLine("strong", confidenceText(item)), messageLine("span", " confidence", "confidence-label"));
+  confidence.append(messageLine("strong", confidenceText(item)));
   if (Number.isFinite(item.confidence)) {
+    confidence.append(messageLine("span", " confidence", "confidence-label"));
     const meter = document.createElement("meter");
     meter.min = 0;
     meter.max = 1;
@@ -151,6 +152,7 @@ export function messageRow(item, index, onSelectionChange) {
   extra.id = `message-details-${index}`;
   extra.hidden = true;
   extra.append(messageLine("p", `Source: ${item.source_folder}`));
+  extra.append(messageLine("p", `Confidence: ${confidenceText(item)}`));
   if (item.destination) extra.append(messageLine("p", `Move to ${item.destination}`));
   extra.append(
     messageExcerpt(item),
