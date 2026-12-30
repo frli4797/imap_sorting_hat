@@ -7,6 +7,14 @@ First recorded 2026-12-14. Updated 2026-12-30.
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
 
+| Task | Decisions |
+| --- | --- |
+| Review a change | [Roles](#architecture-review-roles) · [Review tiers](#review-tiers) · [Departures](#discuss-departures-with-the-human-maintainer) · [Complexity](#review-complexity-against-business-value) |
+| Change registry data | [Ownership](#give-each-stored-fact-one-source-of-truth) · [Training history](#preserve-training-history-for-each-account) · [Embedding reuse](#reuse-stored-messages-and-embeddings) · [Migration](#separate-the-one-time-v011-import-from-future-upgrades) |
+| Check a filing decision | [Training](#select-destinations-for-each-training-run) · [Preview](#share-account-data-between-preview-and-automatic-sorting) · [Move authorization](#separate-prediction-from-permission-to-move) · [Manual labels](#learn-from-confirmed-manual-moves) |
+| Change a client | [Account authorization](#share-account-authorization-across-clients) · [Web UI](#use-the-web-ui-for-setup-review-and-correction) · [Packaging](#separate-frontend-source-and-keep-one-deployment) |
+| Operate ISH | [Monitoring](#monitor-registry-services-for-operational-decisions) · [Simulation](#keep-simulation-separate-from-live-state) · [Cutover](#make-the-configuration-cutover-explicit) · [Release and staging](#share-the-image-and-isolate-staging) |
+
 ## Architecture review roles
 
 | Role | Responsibility |
@@ -167,7 +175,9 @@ Use table and column counts as indicators. Set no numerical target.
 ## Monitor registry services for operational decisions
 
 **Accepted decision.** Publish a metric only when it helps the [Operator](codex-playbook.md#operator-evidence) decide what to investigate or escalate.
-The [standalone sorter](../src/ish/app.py) starts the Prometheus exporter. The [registry commands](../src/ish/cli.py) bypass it.
+The [standalone sorter](../src/ish/app.py) has its own optional Prometheus exporter.
+The index poller and automatic sorter can each start a separate [registry exporter](registry-monitoring.md#enable-restricted-metrics).
+The training poller reports events without starting an exporter.
 After cutover, a reachable API alone cannot show whether the indexer, trainer and sorter still make progress.
 
 | Operator question | Evidence to publish | Action |
@@ -222,7 +232,7 @@ Use observed production behaviour to decide which changes warrant investigation.
 | --- | --- | --- |
 | [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
 | [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Use profile A for the first registry migration. | Whether production evidence justifies a later change. |
-| [Training](#select-destinations-for-each-training-run) | Require 10 eligible messages per destination and a grouped split. | Evidence window for inferred corrections. |
+| [Training](#select-destinations-for-each-training-run) | Require 10 eligible messages per destination and a grouped split. Use a [300-second evidence window](#learn-from-unambiguous-folder-changes) for inferred corrections. | None for these rules. |
 | [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
 | [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Keep the existing confidence thresholds and move checks. | Whether observed errors or abstentions warrant recalibration. |
 

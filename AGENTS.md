@@ -56,9 +56,11 @@ Keep every separately required gate. Pending checks remain pending.
   Check the relevant [risk areas](docs/codex-playbook.md#risk-areas).
   Explain what each new abstraction solves. Specify when to remove any temporary compatibility path.
 - Document behavior in concise docstrings for new or changed classes, functions and methods, including private ones. Explain intent in comments.
-- For mail movement behavior, think through `ClassificationService.move_messages()` and `ImapHandler.move()` together.
-- For fetch and embedding work, preserve the cache-first flow across `MessageRepository` and `EmbeddingStore`.
-- For persistence changes, account for the current SQLite cache schema and the legacy shelve migration path.
+- For standalone moves, check `ClassificationService.move_messages()` and `ImapHandler.move()` together.
+  Preserve cache-first reads in `MessageRepository` and `EmbeddingStore`.
+  For standalone storage changes, account for the SQLite cache schema and legacy shelve migration.
+- For registry moves, trace manual and automatic dispatch through `move_apply.apply_operation()` and `MoveStore.claim()`.
+  Check [registry embedding reuse](docs/architecture.md#verify-registry-embeddings) and [stored evidence](docs/architecture-decisions.md#give-each-stored-fact-one-source-of-truth) when changing registry storage.
 - Preserve YAML, registry and environment threshold handling across sorter and preview paths. The standalone polling interval is fixed in the runtime.
 - If you change behavior that a user will notice, update the related docs in the same change.
 - Keep business logic and stateful operations in services shared by the CLI, API and UI.
