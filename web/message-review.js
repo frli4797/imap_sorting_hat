@@ -85,14 +85,16 @@ export function messageRow(item, index, onSelectionChange) {
 
   const selectionCell = document.createElement("div");
   selectionCell.className = "row-select";
-  if (item.proposal_id) {
+  const reference = item.row_ref || item.proposal_id;
+  if (reference) {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
-    checkbox.value = item.proposal_id;
-    checkbox.setAttribute("aria-label", `Select ${subject} by ${sender} from ${item.source_folder} to ${item.destination}`);
+    checkbox.value = reference;
+    const suggested = item.destination ? ` to ${item.destination}` : "";
+    checkbox.setAttribute("aria-label", `Select ${subject} by ${sender} from ${item.source_folder}${suggested}`);
     checkbox.addEventListener("change", () => {
       row.classList.toggle("selected", checkbox.checked);
-      onSelectionChange(item.proposal_id, checkbox.checked);
+      onSelectionChange(reference, checkbox.checked);
     });
     const label = document.createElement("label");
     label.append(checkbox);
@@ -174,15 +176,25 @@ export function messageRow(item, index, onSelectionChange) {
   return row;
 }
 
-/** Render the decision details shown before a move is confirmed. */
-export function confirmationItem(item) {
+/** Render the move destination and the original prediction before confirmation. */
+export function confirmationItem(item, filingDestination) {
   const row = document.createElement("li");
+  const filing = filingDestination !== null;
+  const destination = filing ? filingDestination : item.destination;
   row.append(
     messageLine("h3", item.review?.subject || "(No subject)"),
     messageContext(item, firstSeenDate(item)),
-    messageLine("p", `${item.source_folder} → ${item.destination}`, "confirm-destination"),
-    messageLine("p", `Confidence: ${confidenceText(item)}`),
+    messageLine("p", destination ? `${item.source_folder} → ${destination}` : item.source_folder, "confirm-destination"),
   );
+  if (filing) {
+    row.append(messageLine("p", item.destination ? `Suggested folder: ${item.destination}` : "No suggested folder"));
+  }
+  const confidenceLabel = filing ? "Suggestion confidence" : "Confidence";
+  row.append(messageLine("p", `${confidenceLabel}: ${confidenceText(item)}`));
+  if (item.reason && (filing || item.reason !== "confident")) {
+    const reason = reasons[item.reason] || item.reason;
+    row.append(messageLine("p", filing ? `Suggestion reason: ${reason}` : reason));
+  }
   if (item.review?.excerpt) row.append(messageDetails("Show excerpt", item.review.excerpt));
   else row.append(messageExcerpt(item));
   row.append(messageDetails("IMAP details", `UID ${item.uid} · UIDVALIDITY ${item.uidvalidity}`));

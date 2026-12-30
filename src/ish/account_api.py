@@ -12,7 +12,9 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_registry import SESSION_SECONDS, AccountRegistry
 from .imap_configuration_probe import probe_revision, run_probe
 from .move_runner import run_apply
-from .move_store import KEY_PATTERN, MAX_SELECTION, MoveRequestError, MoveStore
+from .move_store import (
+    APPROVE_SUGGESTIONS, CONFIRMATION_VERSION, FILE, KEY_PATTERN, MAX_SELECTION, MoveRequestError, MoveStore,
+)
 from .preview_runner import ERRORS, PreviewError, run_preview
 
 COOKIE_NAME = "ish_account_session"
@@ -219,7 +221,7 @@ def create_app(
 
     @app.post("/v1/accounts/<account_id>/previews/<preview_id>/apply")
     def apply_preview(account_id, preview_id):
-        """Accept only ID-based, explicitly confirmed, same-origin approvals."""
+        """Accept only scoped, explicitly confirmed suggestion or filing requests."""
         owner = authenticated_owner()
         if owner is None:
             return unauthorized()
@@ -230,17 +232,35 @@ def create_app(
             raise MoveRequestError(415, "json_required", "Content-Type must be application/json.")
         request.max_content_length = 8192
         payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or set(payload) != {"confirm", "proposal_ids", "idempotency_key"}:
-            raise MoveRequestError(400, "invalid_approval", "Send selected proposal IDs, a key, and explicit confirmation.")
-        selection, key = payload["proposal_ids"], payload["idempotency_key"]
+        invalid = MoveRequestError(400, "invalid_approval", "Send a valid selection, a key, and explicit confirmation.")
+        if not isinstance(payload, dict):
+            raise invalid
+        common = {"confirm", "idempotency_key"}
+        action, destination = None, None
+        if "version" in payload:
+            action = payload.get("action")
+            if type(payload["version"]) is not int or payload["version"] != CONFIRMATION_VERSION:
+                raise invalid
+            common |= {"version", "action"}
+            if action == FILE:
+                destination = payload.get("destination")
+                if not isinstance(destination, str) or not destination:
+                    raise invalid
+                common.add("destination")
+            elif action != APPROVE_SUGGESTIONS:
+                raise invalid
+        field = "row_refs" if action == FILE else "proposal_ids"
+        if set(payload) != common | {field}:
+            raise invalid
+        selection, key = payload[field], payload["idempotency_key"]
         if (
             payload["confirm"] is not True or not isinstance(key, str) or not KEY_PATTERN.fullmatch(key)
             or not isinstance(selection, list) or not 1 <= len(selection) <= MAX_SELECTION
             or any(not isinstance(item, str) or len(item) != 36 for item in selection)
             or len(set(selection)) != len(selection)
         ):
-            raise MoveRequestError(400, "invalid_approval", "Send selected proposal IDs, a key, and explicit confirmation.")
-        operation, created = moves.start(owner, account_id, preview_id, selection, key)
+            raise invalid
+        operation, created = moves.start(owner, account_id, preview_id, selection, key, action=action, destination=destination)
         if created:
             try:
                 apply_runner(registry, operation)

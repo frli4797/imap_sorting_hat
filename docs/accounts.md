@@ -192,8 +192,15 @@ Proposals expire after ten minutes. Run a new preview after any settings change.
 4. Check the message details and destination for each selected move.
 5. Choose **Confirm and move** to submit the selected moves for server checks.
 
-Dry-run mode blocks **Confirm and move**. You can still review suggestions.
-The server checks dry-run settings and unread status again before a move.
+To choose a folder yourself, select indexed source messages and choose **File in…**.
+Choose one permitted folder for the entire selection. Check the destination and choose **Confirm and file**.
+You can file read, unread and unscored messages, including when a model is unavailable.
+The selection can include messages with low confidence or tied suggestions.
+
+Both confirmations explain the training effect. Each verified move labels the original
+source message with the chosen folder for future training. Normal vector and eligibility rules apply.
+Dry-run mode blocks both actions. The server checks current settings, folder identities
+and message flags. Automatic sorting still moves unread mail only.
 
 Filters keep earlier selections. The confirmation includes every selected message.
 Choose **Clear selection** to clear all checkboxes. If you cancel before confirmation,
@@ -208,6 +215,14 @@ confirm the moves.
 ```sh
 ish accounts apply "$ACCOUNT_ID" PREVIEW_ID PROPOSAL_ID
 ```
+
+For **File in…**, use the `row_ref` values and a folder from `filing_destinations` in the same preview.
+
+```sh
+ish accounts file "$ACCOUNT_ID" PREVIEW_ID 'Archive/Receipts' ROW_REF
+```
+
+Both commands show the selected moves and training effect before asking for confirmation.
 
 ## Recover an interrupted approval
 

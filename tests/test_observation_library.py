@@ -391,6 +391,129 @@ def test_native_placement_label_after_destination_generation_change(
         assert labels("owner", account)[destination, 2, 2] == destination
 
 
+@pytest.mark.parametrize("versioned", [False, True], ids=["legacy", "shared_registration"])
+def test_moves_preserve_independent_source_labels(native_move_mailbox, tmp_path, monkeypatch, versioned):
+    """Keep an owned source label unless that registration deliberately files the copy."""
+    from ish.account_configuration import AccountConfigurationService
+    from ish.index_library import indexed_examples
+    from ish.indexed_preview import preview_account
+    from ish.move_apply import apply_operation
+    from ish.move_store import FILE, MoveStore
+    from test_account_indexing import index_connection
+
+    registry, account, mailbox, clock = native_move_mailbox
+    source, destination = DESTINATIONS[:2]
+    mailbox.folders[source][1].flags.discard(b"\\Seen")
+    run_pass(registry, account, mailbox)
+    original = observations(registry, account)[source, 1]
+    assert original.label == source
+    if versioned:
+        _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+        run_pass(registry, shared, mailbox, owner="other")
+    config = AccountConfigurationService(registry)
+
+    def update(sources, destinations):
+        """Rediscover the same mailbox after changing folder roles."""
+        revision = config.resolve("owner", account).revision
+        config.update("owner", account, revision, dict(source_folders=sources, destination_folders=list(destinations)))
+        restart_poll(registry, account, mailbox, clock)
+
+    update(["INBOX", source], DESTINATIONS[1:])
+    assert observations(registry, account)[source, 1].label == source
+    if versioned:
+        store = MoveStore(registry)
+        preview = store.publish("owner", account, preview_account(registry, "owner", account))
+        ref = next(row["row_ref"] for row in preview["decisions"] if row["source_folder"] == source)
+        operation, created = store.start("owner", account, preview["preview_id"], [ref], "file",
+                                         action=FILE, destination=destination)
+        assert created
+        monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
+        apply_operation(registry, operation)
+        assert store.get_operation("owner", account, "file")["items"][0]["status"] == "applied"
+    else:
+        store, operation, item = move_item(registry, account, source, destination, 1)
+        historical_placement(mailbox, store, operation, item, acknowledged=True)
+
+    update(["INBOX"], DESTINATIONS)
+    restart_poll(registry, account, mailbox, clock)
+    rows = observations(registry, account)
+    assert rows[source, 1].observation_id == original.observation_id
+    assert rows[source, 1].label == (destination if versioned else source)
+    assert rows[destination, 2].label is None
+    if versioned:
+        for _ in range(2):
+            restart_poll(registry, shared, mailbox, clock, owner="other")
+        reopened = type(registry)(registry.path)
+        other = {(row.folder, row.uid): row for row in indexed_examples(reopened, "other", shared)}
+        assert (other[source, 1].state, other[source, 1].label) == ("observed", source)
+        assert other[destination, 2].label is None
+
+
+@pytest.mark.parametrize("receipt_present", [False, True], ids=["missing_receipt", "wrong_uid_verified"])
+def test_manual_feedback_stays_on_source_when_receipt_disagrees(
+    native_move_mailbox, tmp_path, monkeypatch, receipt_present,
+):
+    """Keep #85 placement vetoes across index catch-up, shared binding, and external refiling."""
+    from fake_imap import FakeMailboxMessage
+    from ish.account_api import create_app
+    from ish.index_library import indexed_examples
+    from ish.indexed_preview import preview_account
+    from ish.move_apply import apply_operation
+    from test_account_indexing import index_connection
+
+    registry, account, mailbox, clock = native_move_mailbox
+    destination, later = DESTINATIONS[:2]
+    mailbox.folders[destination][8788] = mailbox.folders[destination].pop(1)
+    _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+    for owner, selected in (("owner", account), ("other", shared)):
+        run_pass(registry, selected, mailbox, owner=owner)
+    source_id = observations(registry, account)["INBOX", 1].observation_id
+    monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
+    move = mailbox.move
+
+    def mismatched_receipt(uids, folder):
+        response = move(uids, folder)
+        mailbox.folders[folder][8790] = mailbox.folders[folder].pop(8789)
+        if receipt_present:
+            mailbox.folders[folder][8789] = FakeMailboxMessage("Unrelated", "sender", "", "Separate")
+        return response
+
+    monkeypatch.setattr(mailbox, "move", mismatched_receipt)
+    app = create_app(registry.path, preview_runner=preview_account, apply_runner=apply_operation)
+    path = f"/v1/accounts/{account}"
+    headers = {"Authorization": f"Bearer {registry.issue_token('owner')}"}
+    with app.test_client() as client:
+        preview = client.post(path + "/sorting-preview", headers=headers, json={}).json
+        ref = next(row["row_ref"] for row in preview["decisions"] if row["source_folder"] == "INBOX")
+        result = client.post(path + f"/previews/{preview['preview_id']}/apply", headers=headers, json=dict(
+            version=1, action="file", row_refs=[ref], destination=destination, confirm=True,
+            idempotency_key="receipt-disagrees",
+        ))
+        assert result.status_code == 200
+        item, = result.json["items"]
+        assert item["destination_uid"] == 8789
+        assert item["status"] == ("applied" if receipt_present else "flags_unverified")
+    for owner, selected in (("owner", account), ("other", shared)):
+        for _ in range(2):
+            restart_poll(registry, selected, mailbox, clock, owner=owner)
+        projected = {(copy.folder, copy.uid): copy for copy in indexed_examples(registry, owner, selected)}
+        assert projected[destination, 8790].label is None
+        if receipt_present:
+            assert projected[destination, 8789].label is None
+        if owner == "other":
+            assert projected["INBOX", 1].label is None
+    original = observations(registry, account)["INBOX", 1]
+    assert original.observation_id == source_id
+    assert original.label == (destination if receipt_present else None)
+    assert original.absent_checks == 2
+    mailbox.folders[later][2] = mailbox.folders[destination].pop(8790)
+    restart_poll(registry, account, mailbox, clock)
+    rows = observations(registry, account)
+    assert rows[later, 2].label == later
+    assert rows["INBOX", 1].label == original.label
+    assert mailbox.native_moves == [("INBOX", 1, destination)]
+
+
 @pytest.mark.parametrize("side", ["source", "target"])
 @pytest.mark.parametrize("body", ["Changed synthetic text", None], ids=["changed_body", "null_body"])
 def test_damage_cannot_rule_out_an_uncertain_placement(native_move_mailbox, tmp_path, monkeypatch, side, body):

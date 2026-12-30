@@ -40,10 +40,10 @@ export const accountApi = {
     return fetch(`${accountPath(id)}/sorting-preview?${query}`, jsonRequest("POST", {}, signal));
   },
 
-  applyMoves(id, previewId, proposalIds, key) {
+  applyMoves(id, previewId, selection, key) {
     return fetch(`${accountPath(id)}/previews/${encodeURIComponent(previewId)}/apply`, jsonRequest("POST", {
       confirm: true,
-      proposal_ids: proposalIds,
+      ...selection,
       idempotency_key: key,
     }));
   },

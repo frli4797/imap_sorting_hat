@@ -107,6 +107,7 @@ Current availability and flags are unknown. A suggestion carries no permission t
 | `account_id` | Selected account |
 | `counts` | Page counts for `examined`, `proposed` and `skipped` |
 | `decisions` | Source folder, UIDVALIDITY, UID, destination, confidence and reason |
+| `filing_destinations` | Currently indexed move targets, including permitted leaves outside the published model |
 | `model_status`, `model_publication` | Prediction availability and the publication ID when ready |
 | `training` | Published training counts, fit and evaluation counts by folder, and publication time |
 | `coverage` | Folder status and last recorded complete scan. `live_checked` is false. |
@@ -137,7 +138,8 @@ Source suggestions require a successful discovery for the current source, destin
 Use the training tools to inspect retained examples from earlier generations.
 
 Each proposed move has a `proposal_id`. Keep the preview and proposal IDs for approval.
-Select proposals from one page at a time.
+Eligible source rows have a `row_ref` for **File in…**, including rows without a proposal.
+Select messages from one page at a time.
 
 ### Request email details for review
 
@@ -167,7 +169,7 @@ contain only move metadata.
 Each recorded fetch gap in a current folder generation counts as one skipped row.
 An oversized message has reason `index_message_too_large`.
 An unreadable message has reason `index_message_unreadable`.
-These rows have null confidence and destination. They omit review text and proposal IDs.
+These rows have null confidence and destination. They omit review text and selection IDs.
 Unreadable gaps keep folder coverage partial until the index resolves them.
 
 Preview makes no embedding requests and trains no model.
@@ -175,14 +177,16 @@ The automatic sorter has separate bounded scans for eligible unread mail.
 
 ## Approve selected moves
 
-**Caution** This request can move mail. The server must support native UID MOVE. The
-worker checks dry-run settings, the current publication and live mailbox state before dispatch.
+**Caution** This request can move mail. The server must support native UID MOVE.
+The worker checks dry-run settings and live mailbox state before dispatch.
+Suggestion approvals also require the publication that produced the preview.
 
 1. Send `GET /v1/accounts/{id}/previews/{preview_id}`.
-2. Show the user the source, UID and destination from `proposals`.
-3. Select 1–40 distinct proposal IDs from this preview.
+2. Show the source, UID and destination for each move.
+3. Select 1–40 distinct proposal IDs, or row references and one filing destination, from this preview.
 4. Save a unique `idempotency_key` as the operation ID.
-5. After the user confirms, send `POST /v1/accounts/{id}/previews/{preview_id}/apply`.
+5. Explain that verified moves label the selected source messages for future training.
+6. After confirmation, send `POST /v1/accounts/{id}/previews/{preview_id}/apply`.
 
 Each proposal includes source and destination UIDVALIDITY values. The key must contain
 1–128 characters. Start with an ASCII letter or digit. The remaining characters can
@@ -192,16 +196,36 @@ Replace the example proposal ID and key before use.
 
 ```json
 {
+  "version": 1,
+  "action": "approve_suggestions",
   "confirm": true,
   "proposal_ids": ["00000000-0000-4000-8000-000000000001"],
   "idempotency_key": "client-operation-001"
 }
 ```
 
+For **File in…**, show the source records from `sources` and one destination from
+`filing_destinations` in the preview lookup. This action works without a published model.
+
+```json
+{
+  "version": 1,
+  "action": "file",
+  "confirm": true,
+  "row_refs": ["00000000-0000-4000-8000-000000000002"],
+  "destination": "Archive/Receipts",
+  "idempotency_key": "client-operation-002"
+}
+```
+
+Both versioned actions accept read and unread copies and verify persistent flags.
+The original unversioned `proposal_ids` request still approves unread suggestions without training feedback.
+Send only the fields for the chosen action.
+
 The API returns 202 while the operation runs or 200 when it finishes.
 
 Use `GET /v1/accounts/{id}/operations/{key}` to check status. This lookup never moves
-mail. The same key, preview and selection return the stored result even after expiry.
+mail. The same key, preview, action, selection and destination return the stored result even after expiry.
 Reusing the key for a different request returns 409.
 
 The worker checks the whole selection first. It checks each message again before
@@ -237,6 +261,8 @@ For `flags_unverified`, check the item's reason before inspecting the destinatio
 | `flag_verification_interrupted` | The worker stopped after recording the receipt. |
 
 Matching flags can occur on different messages. The worker preserves the receipt UID and sends the MOVE once.
+Only applied items in versioned manual operations contribute the chosen label to their original source observations.
+The destination UID in a receipt is used for flag checks.
 
 The first failure stops the batch. Earlier moves remain in effect. Never retry an
 uncertain move with a new key.

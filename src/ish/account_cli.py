@@ -17,7 +17,7 @@ import requests
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import AccountRegistry
 from .imap_configuration_probe import PROBE_SECONDS
-from .move_store import APPLY_SECONDS, KEY_PATTERN, MAX_SELECTION
+from .move_store import APPROVE_SUGGESTIONS, APPLY_SECONDS, CONFIRMATION_VERSION, FILE, KEY_PATTERN, MAX_SELECTION
 from .preview_runner import DEADLINE_SECONDS, ERRORS
 
 
@@ -107,20 +107,34 @@ def _request(path, *, payload=None, timeout=10, method=None):
 def _apply(path, args):
     """Show the server's selected moves and dispatch only after a typed confirmation."""
     preview_path = path + "/previews/" + _part(args.preview_id)
-    selection = args.proposal_ids
+    filing = args.action == FILE
+    selection = args.row_refs if filing else args.proposal_ids
     key = args.idempotency_key or str(uuid4())
     if not KEY_PATTERN.fullmatch(key) or not 1 <= len(selection) <= MAX_SELECTION or len(set(selection)) != len(selection):
-        raise ClientError("Choose distinct proposal IDs and a valid idempotency key.")
+        raise ClientError("Choose distinct message references and a valid idempotency key.")
 
     result = _request(preview_path)
-    proposals = {proposal["proposal_id"]: proposal for proposal in result["proposals"]}
-    if any(proposal_id not in proposals for proposal_id in selection):
-        raise ClientError("Select proposals from this preview only.")
-    print(f"Apply {len(selection)} selected move(s) to account {args.id}?", file=sys.stderr)
-    for proposal_id in selection:
-        item = proposals[proposal_id]
+    versioned = "sources" in result
+    if filing:
+        if args.destination not in result.get("filing_destinations", []):
+            raise ClientError("Choose a filing destination from this preview.")
+        items = {row["row_ref"]: row | {"destination": args.destination} for row in result["sources"]}
+        payload = dict(row_refs=selection, action=FILE, destination=args.destination, version=CONFIRMATION_VERSION)
+    else:
+        items = {proposal["proposal_id"]: proposal for proposal in result["proposals"]}
+        payload = {"proposal_ids": selection}
+        if versioned:
+            payload.update(action=APPROVE_SUGGESTIONS, version=CONFIRMATION_VERSION)
+    if any(reference not in items for reference in selection):
+        raise ClientError("Select eligible messages from this preview only.")
+    verb = "File" if filing else "Apply"
+    print(f"{verb} {len(selection)} selected move(s) to account {args.id}?", file=sys.stderr)
+    for reference in selection:
+        item = items[reference]
         source, destination = json.dumps(item["source_folder"]), json.dumps(item["destination"])
         print(f"  {source} UID {item['uid']} → {destination}", file=sys.stderr)
+    if versioned:
+        print("Verified moves label the selected source messages for future training.", file=sys.stderr)
     print("Type yes to confirm: ", end="", flush=True, file=sys.stderr)
     if sys.stdin.readline().strip().lower() != "yes":
         print("Cancelled.", file=sys.stderr)
@@ -128,7 +142,7 @@ def _apply(path, args):
 
     print(f"Operation ID: {key}", file=sys.stderr, flush=True)
     data = _request(preview_path + "/apply", payload={
-        "proposal_ids": selection, "idempotency_key": key, "confirm": True,
+        **payload, "idempotency_key": key, "confirm": True,
     }, timeout=APPLY_SECONDS + 10)
     print(json.dumps(data))
     if any(item["reason"] == "dry_run_enabled" for item in data["items"]):
@@ -203,7 +217,7 @@ def _query(args):
         path = "/v1/accounts"
         if args.action != "list":
             path += "/" + _part(args.id)
-        if args.action == "apply":
+        if args.action in ("apply", FILE):
             return _apply(path, args)
         if args.action == "operation":
             if not KEY_PATTERN.fullmatch(args.operation_id):
@@ -238,6 +252,12 @@ def main(argv: list[str]) -> int:
     apply.add_argument("preview_id")
     apply.add_argument("proposal_ids", nargs="+", metavar="proposal-id")
     apply.add_argument("--idempotency-key")
+    file = commands.add_parser(FILE, help="Confirm filing selected indexed messages in one folder")
+    file.add_argument("id", metavar="account-id")
+    file.add_argument("preview_id")
+    file.add_argument("destination")
+    file.add_argument("row_refs", nargs="+", metavar="row-ref")
+    file.add_argument("--idempotency-key")
     operation = commands.add_parser("operation", help="Get a move operation's status and item results")
     operation.add_argument("id", metavar="account-id")
     operation.add_argument("operation_id")
@@ -298,7 +318,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.action == "import-yaml" and len(args.config) != 1:
         importer.error("Supply exactly one --config per import.")
-    if args.action in ("list", "show", "preview", "apply", "operation", "imap"):
+    if args.action in ("list", "show", "preview", "apply", FILE, "operation", "imap"):
         return _query(args)
 
     try:

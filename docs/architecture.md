@@ -146,6 +146,8 @@ The later queue upgrade retires completion records and preserves compatible publ
 [Account training](../src/ish/account_training.py) runs offline on request or on an independent schedule.
 It uses current indexed destinations and verified vectors for the selected embedding profile.
 Corrections retire individual indexed labels. They preserve independent labels and retained import records.
+Verified manual moves can label the indexed source observation with the selected folder.
+The [manual feedback decision](architecture-decisions.md#learn-from-confirmed-manual-moves) defines the required evidence.
 The [training set builder](../src/ish/training_corpus.py) counts each eligible import and indexed observation once.
 It keeps observations with the same formatted input in one partition, even if their labels differ.
 
@@ -336,8 +338,9 @@ UIDVALIDITY values, flags and settings.
 The [move store](../src/ish/move_store.py) permits one active operation per account and
 mailbox identity. A shared file lock holds that mailbox through dispatch and flag checks.
 Before dispatch, one transaction checks the revision and dry-run settings and records
-a durable claim. Automatic dispatch also checks the live opt-in and all current
-model publication, training destinations and generations.
+a durable claim. Versioned manual moves also check the source observation.
+Suggestion approvals and automatic dispatch recheck the model publication, training destinations and generations.
+Automatic dispatch also checks the live opt-in and unread status.
 
 The worker records matching COPYUID evidence before it checks the destination UID and
 persistent flags. It ignores the session flag `\Recent`. An interrupted confirmation or

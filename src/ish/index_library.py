@@ -12,7 +12,7 @@ from .account_mailbox import account_connection, discover_folders, mailbox_bindi
 from .embedding_upgrade import EMBEDDING_QUEUE_ORDER, EMBEDDING_QUEUE_TABLE
 from .folders import configured_folder_from_entry, mailbox_name_key
 from .message import Message
-from .move_store import DISPATCH_MAILBOX_BINDINGS, PREVIEW_SECONDS
+from .move_store import APPROVE_SUGGESTIONS, CONFIRMATION_VERSION, DISPATCH_MAILBOX_BINDINGS, FILE, PREVIEW_SECONDS
 from .preview_runner import DEADLINE_SECONDS, PreviewError
 
 _SCHEMA = (
@@ -272,6 +272,49 @@ def _verified_content_identity(key, payload):
     return decoded_content_key(encode_index_content(message)) if message is not None else None
 
 
+def verify_source_evidence(db, owner, account, binding, item, evidence):
+    """Verify the confirmed source remains intact in the same current index scope."""
+    observation, expected = evidence
+    row = db.execute(
+        """SELECT o.hash, CAST(c.payload AS BLOB) FROM index_observations o
+           JOIN index_content c USING (scope, hash)
+           JOIN index_scopes s ON s.id=o.scope
+           JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder AND f.validity=o.validity
+           WHERE o.id=? AND s.owner=? AND s.account=? AND s.binding=?
+             AND o.folder=? AND o.validity=? AND o.uid=? AND o.absent=0 AND f.listed=1 AND f.disappeared=0""",
+        (observation, owner, account, binding, item["source_folder"], item["uidvalidity"], item["uid"]),
+    ).fetchone()
+    return row is not None and _verified_content_identity(*row) == expected
+
+
+def _manual_move_labels(db, scope):
+    """Find explicit, verified moves and attach their choice only to the original copy."""
+    return {observation: (label, digest) for observation, label, digest in db.execute(
+        """WITH confirmed AS (
+               SELECT p.source_folder, p.uidvalidity, p.uid, p.destination, a.training_generations,
+                      json_extract(o.selection, '$.ids[' || i.position || ']') AS ref,
+                      json_extract(o.selection, '$.action') AS action,
+                      json_extract(o.selection, '$.destination') AS chosen, p.id
+               FROM index_scopes s JOIN sorting_operations o ON o.account_id=s.account AND o.binding=s.binding
+               JOIN sorting_previews v ON v.id=o.preview_id
+                   AND v.owner_id=s.owner AND v.account_id=s.account AND v.binding=s.binding
+               JOIN automatic_previews a ON a.preview_id=v.id AND json_extract(a.training_generations, '$.automatic')=0
+               JOIN sorting_items i ON i.operation_id=o.id
+               JOIN sorting_proposals p ON p.preview_id=v.id AND p.id=i.proposal_id
+               JOIN sorting_dispatches d ON d.operation_id=o.id AND d.binding=s.binding
+                   AND d.source_key=p.source_folder AND d.uidvalidity=p.uidvalidity AND d.uid=p.uid
+               WHERE s.id=:scope AND json_extract(o.selection, '$.version')=:version
+                 AND i.status='applied' AND i.reason IS NULL AND i.destination_uid>0
+           )
+           SELECT src.id, m.destination, json_extract(m.training_generations, '$.sources."' || m.ref || '"[4]')
+           FROM confirmed m JOIN index_observations src ON src.scope=:scope AND src.folder=m.source_folder
+                AND src.validity=m.uidvalidity AND src.uid=m.uid
+           WHERE src.id=json_extract(m.training_generations, '$.sources."' || m.ref || '"[3]')
+             AND ((m.action=:approve AND m.ref=m.id) OR (m.action=:file AND m.chosen=m.destination))""",
+        dict(scope=scope, version=CONFIRMATION_VERSION, approve=APPROVE_SUGGESTIONS, file=FILE),
+    )}
+
+
 def move_label_guards(db, scope, account, binding, *, candidates=None):
     """Return local MOVE guards for the library or just the retirement candidates."""
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
@@ -370,6 +413,7 @@ def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
     """Project one label per intact, independently eligible indexed observation."""
     binding = mailbox_binding(snapshot.values)
     _, moved, unresolved = move_label_guards(db, scope, account, binding)
+    manual = _manual_move_labels(db, scope)
     has_label = db.execute("SELECT 1 FROM pragma_table_info('index_observations') WHERE name='filing_eligible'").fetchone()
     has_origin = db.execute("SELECT 1 FROM pragma_table_info('index_corrections') WHERE name='origin'").fetchone()
     stored_label = "COALESCE(o.filing_eligible, f.eligible)" if has_label else "f.eligible"
@@ -388,6 +432,7 @@ def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
             if on_invalid is not None:
                 on_invalid()
             continue
+        label = None
         if retired:
             state = "retired"
         elif observation in moved:
@@ -396,9 +441,16 @@ def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
             state = "uncertain_placement"
         elif corrected:
             state = "manual_correction"
+            label = folder
+        elif observation in manual:
+            destination, digest = manual[observation]
+            if digest == decoded_content_key(encode_index_content(message)):
+                state, label = "manual_filing", destination
+            else:
+                state = "uncertain_placement"
         else:
             state = "observed"
-        label = folder if (corrected or owned) and state in ("observed", "manual_correction") else None
+            label = folder if owned else None
         yield IndexedExample(observation, folder, validity, uid, message, absent, state, label)
 
 
