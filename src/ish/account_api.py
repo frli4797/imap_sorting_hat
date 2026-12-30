@@ -145,8 +145,14 @@ def create_app(
             except (ValueError, RecursionError):
                 return {"error": "Invalid preview cursor.", "code": "invalid_cursor"}, 400
             review_options["after"] = after
+        runner = preview_runner
+        if (runner is run_preview and os.name == "posix"
+                and request.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn/")):
+            from .reusable_preview import worker
+
+            runner = worker.run
         try:
-            result = preview_runner(registry, owner, account_id, **review_options)
+            result = runner(registry, owner, account_id, **review_options)
         except PreviewError as exc:
             status, message = ERRORS[exc.code]
             return {"error": message, "code": exc.code}, status

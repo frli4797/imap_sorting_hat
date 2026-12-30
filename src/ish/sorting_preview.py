@@ -231,11 +231,11 @@ def _preview(imap, config: dict, deadline: float, *, include_review=False) -> di
     }
 
 
-def preview_account(registry, owner: str, account: str, *, include_review=False, after=(0, 0, 0)) -> dict:
+def preview_account(registry, owner: str, account: str, *, include_review=False, after=(0, 0, 0), deadline=None) -> dict:
     """Read an indexed account page at the verified effective revision."""
     from .indexed_preview import preview_account as indexed_preview
 
-    return indexed_preview(registry, owner, account, include_review=include_review, after=after)
+    return indexed_preview(registry, owner, account, include_review=include_review, after=after, deadline=deadline)
 
 
 def sorting_account_config(registry, owner, account, *, require_imported=False):
@@ -257,17 +257,25 @@ def simulate_sorting(config, deadline, *, include_review=False):
         return _preview(imap, config, deadline, include_review=include_review)
 
 
+def preview_envelope(params, *, deadline=None):
+    """Run a fresh indexed request and return only its result or a sanitized error."""
+    try:
+        registry_path, owner, account, include_review, *cursor = params
+        result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review,
+                                 after=cursor[0] if cursor else (0, 0, 0), deadline=deadline)
+        return {"result": result}
+    except PreviewError as exc:
+        return {"error": exc.code}
+    except Exception:
+        return {"error": "preview_failed"}
+
+
 def main() -> None:
     """Provide one bounded preview result to the API process on stdout."""
     logging.disable(logging.CRITICAL)
     try:
-        registry_path, owner, account, include_review, *cursor = json.load(sys.stdin)
-        result = preview_account(AccountRegistry(Path(registry_path)), owner, account, include_review=include_review,
-                                 after=cursor[0] if cursor else (0, 0, 0))
-        envelope = {"result": result}
-    except PreviewError as exc:
-        envelope = {"error": exc.code}
-    except Exception:
+        envelope = preview_envelope(json.load(sys.stdin))
+    except (ValueError, RecursionError):
         envelope = {"error": "preview_failed"}
     print(json.dumps(envelope, allow_nan=False))
 
