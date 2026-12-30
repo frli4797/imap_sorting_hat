@@ -118,7 +118,7 @@ def registry_fixture(tmp_path, monkeypatch):
     embeddings = Mock(side_effect=AssertionError("Indexed workflows must not request simulation embeddings"))
     imap_factory = Mock(side_effect=lambda host, **kwargs: clients[host])
     monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", imap_factory)
-    monkeypatch.setattr(sorting_preview, "OpenAI", Mock(return_value=SimpleNamespace(
+    monkeypatch.setattr("openai.OpenAI", Mock(return_value=SimpleNamespace(
         embeddings=SimpleNamespace(create=embeddings), close=Mock(),
     )))
     run = Mock(wraps=sorting_preview.preview_account)

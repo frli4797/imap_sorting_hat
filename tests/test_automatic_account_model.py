@@ -92,8 +92,8 @@ def test_restarted_sorter_matches_indexed_preview_for_nine_destinations(tmp_path
     def unexpected(*args, **kwargs):
         raise AssertionError("Automatic sorting must not fit or contact an embedding provider")
 
-    monkeypatch.setattr("ish.sorting_preview.fit_classifier", unexpected)
-    monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
+    monkeypatch.setattr("ish.model_training.fit_classifier", unexpected)
+    monkeypatch.setattr("openai.OpenAI", unexpected)
     monkeypatch.setattr("sklearn.ensemble.RandomForestClassifier.fit", unexpected)
     from ish import automatic_prediction
 

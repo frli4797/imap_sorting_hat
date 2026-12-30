@@ -27,7 +27,7 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
         )
     unexpected = Mock(side_effect=AssertionError("Pending preview must use the index only"))
     monkeypatch.setattr("ish.account_mailbox.imapclient.IMAPClient", unexpected)
-    monkeypatch.setattr("ish.sorting_preview.OpenAI", unexpected)
+    monkeypatch.setattr("openai.OpenAI", unexpected)
 
     token = registry.issue_token("owner")
     path = f"/v1/accounts/{account}/sorting-preview"

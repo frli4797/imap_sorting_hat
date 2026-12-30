@@ -523,7 +523,8 @@ def _rotate_from_file(registry, account, key_file):
 @pytest.mark.usefixtures("simulation_embeddings")
 @pytest.mark.parametrize("line_ending", [None, b"\n", b"\r\n"], ids=["same-file", "copy-lf", "copy-crlf"])
 def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_path, capsys, line_ending):
-    from ish import sorting_preview
+    from openai import OpenAI
+
     from ish.account_configuration import AccountConfigurationService
 
     fixture, source, _, operator_key = import_fixture
@@ -542,11 +543,11 @@ def test_embedding_rotation_never_sends_the_registry_key(import_fixture, tmp_pat
 
     with fixture.app.test_client() as client:
         assert request_preview(client, account, fixture.tokens[0]).status_code == 200
-    sorting_preview.OpenAI.assert_not_called()
+    OpenAI.assert_not_called()
     from ish.account_worker import simulate_account
 
     assert simulate_account(fixture.registry, account)["dry_run"]
-    assert sorting_preview.OpenAI.call_args.kwargs["api_key"] == "embedding-secret", "Provider credential changed"
+    assert OpenAI.call_args.kwargs["api_key"] == "embedding-secret", "Provider credential changed"
     assert outcome == 1
     current = service.resolve("alice", account)
     assert current.revision == previous.revision and current.sealed_embedding_key == previous.sealed_embedding_key
