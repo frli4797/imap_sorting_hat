@@ -113,6 +113,7 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
 .folder-entry { padding-block: 0.5rem; }
 #imap-discovery-status:empty, #imap-targets:empty, #imap-unlisted:empty, .folder-tree-roles small:empty { display: none; }
 #imap-listed-folders, #imap-listed-folders ul { list-style: none; padding-inline-start: 0.6rem; }
+#imap-listed-folders ul ul ul ul ul { padding-inline-start: 0; }
 #imap-listed-folders { max-height: 32rem; overflow: auto; overflow-wrap: anywhere; }
 .folder-tree-row { border-bottom: 1px solid var(--line); padding: 0.4rem; }
 #imap-settings .folder-tree-row button { margin: 0 0.4rem 0 0; padding: 0.15rem 0.45rem; }

@@ -73,11 +73,13 @@ export function createFolderTree(list, changeRule) {
         const label = document.createElement("label");
         const select = document.createElement("select");
         select.setAttribute("aria-label", `${title} for ${folder.name}`);
-        select.add(new Option("Off", ""));
+        select.add(new Option("No direct rule", ""));
         select.add(new Option("This folder", "folder"));
         select.options[1].disabled = !folder.selectable;
         select.add(new Option("Include subfolders", "recursive"));
         const inherited = document.createElement("small");
+        inherited.id = `folder-inheritance-${controls.length}`;
+        select.setAttribute("aria-describedby", inherited.id);
         select.addEventListener("change", () => changeRule(role, folder.name, select.value));
         label.append(title, select, inherited);
         choices.append(label);

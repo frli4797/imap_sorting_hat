@@ -102,6 +102,7 @@ def test_browser_session_over_http(url, accounts):
             "account-api.js": "javascript",
             "imap-settings.js": "javascript",
             "sorting-review.js": "javascript",
+            "folder-tree.js": "javascript",
             "message-review.js": "javascript",
             "picker.css": "text/css",
         }

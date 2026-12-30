@@ -787,7 +787,7 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
         current = request(client, "GET", first, token).json
         saved = request(client, "PATCH", first, token, {
             "revision": current["revision"], "password": "synthetic-password",
-            "source_folders": [{"name": "INBOX", "include_subfolders": True}],
+            "source_folders": [{"name": "INBOX", "include_subfolders": True}, "Unlisted source"],
             "destination_folders": ["Archive.2026", "Unlisted"],
         }).json
     mailbox.list_folders.return_value = [
@@ -820,16 +820,17 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             expect(year).to_have_value("folder")
             assert runner.call_args.args[-1] == {"revision": saved["revision"]}
             expect(page.get_by_label("Source for Inbox", exact=True)).to_have_value("recursive")
-            expect(page.locator("label").filter(has=page.get_by_label("Source for INBOX.New", exact=True))).to_contain_text(
-                "Inherited rule"
-            )
+            descendant = page.get_by_label("Source for INBOX.New", exact=True)
+            expect(descendant).to_have_accessible_description("Inherited rule")
+            expect(descendant.locator("option:checked")).to_have_text("No direct rule")
             expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_be_visible()
-            expect(page.locator("#imap-unlisted")).to_contain_text("1 unlisted")
+            expect(page.locator("#imap-unlisted")).to_contain_text("2 unlisted")
             for width in (390, 768, 1366):
                 page.set_viewport_size({"width": width, "height": 844})
                 expect(archive).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             archive.select_option("recursive")
+            page.get_by_label("Source for Inbox", exact=True).select_option("folder")
             page.get_by_label("Ignore for Labels.Review", exact=True).select_option("folder")
             expect(page.locator("#imap-targets")).to_be_empty()
             page.get_by_role("button", name="Save IMAP settings").click()
@@ -839,12 +840,14 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             assert persisted["destination_folders"] == ["Archive.2026", "Unlisted",
                                                           {"name": "Archive", "include_subfolders": True}]
             assert persisted["ignore_folders"] == ["Labels.Review"]
+            assert persisted["source_folders"] == ["INBOX", "Unlisted source"]
 
             page.get_by_role("button", name="Back to Preview").click()
             edit.click()
             assert entered.wait(5)
             expect(page.get_by_label("IMAP host")).to_be_enabled()
-            picker.select_option(second)
+            with page.expect_event("requestfailed", predicate=lambda request: f"/{first}/imap/folders" in request.url):
+                picker.select_option(second)
             edit.click()
             expect(year).to_have_value("")
             release.set()

@@ -29,10 +29,17 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const groups = Array.from(form.querySelectorAll("[data-folder-group]"));
   const tree = createFolderTree(document.querySelector("#imap-listed-folders"), (role, name, scope) => {
     const group = groups.find((field) => field.dataset.folderGroup === role);
-    for (const row of group.querySelectorAll(".folder-entry")) {
-      if (folderRuleKey(row.querySelector("input").value) === folderRuleKey(name)) row.remove();
+    const [existing, ...duplicates] = [...group.querySelectorAll(".folder-entry")].filter(
+      (row) => folderRuleKey(row.querySelector("input").value) === folderRuleKey(name),
+    );
+    if (!scope) {
+      existing?.remove();
+    } else if (existing) {
+      existing.querySelector('input[type="checkbox"]').checked = scope === "recursive";
+    } else {
+      addEntry(group, scope === "recursive" ? { name, include_subfolders: true } : name);
     }
-    if (scope) addEntry(group, scope === "recursive" ? { name, include_subfolders: true } : name);
+    for (const row of duplicates) row.remove();
     rulesEdited();
   });
   let account = null;
