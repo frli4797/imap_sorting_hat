@@ -251,11 +251,14 @@ def test_changed_inputs_during_fit_are_not_published(tmp_path, monkeypatch, caps
 
 def test_overlapping_uids_and_ish_move_are_isolated(tmp_path, monkeypatch, capsys):
     """Train in one mailbox while two other accounts index the same copy IDs."""
+    from ish import account_indexing
     from ish.account_training import AccountTraining
     from ish.account_configuration import ConfigurationError
     from ish.move_store import MoveStore
     from test_account_indexing import run_pass
 
+    clock = [1_000]
+    monkeypatch.setattr(account_indexing.time, "time", lambda: clock[0])
     registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
     for owner, username in (("owner", "second@example.test"), ("other", "mail@example.test")):
         _, other = register_index_account(tmp_path, monkeypatch, owner=owner, username=username)
@@ -275,6 +278,8 @@ def test_overlapping_uids_and_ish_move_are_isolated(tmp_path, monkeypatch, capsy
     config = original.config.resolve("owner", account)
     binding = mailbox_binding(config.values)
     store = MoveStore(registry)
+    # The independent filings were observed before the receipt could exist.
+    clock[0] += 30
     result = store.publish("owner", account, {
         "_mailbox_binding": binding, "_configuration_revision": config.revision,
         "_destination_generations": {DESTINATIONS[0]: 1}, "decisions": [

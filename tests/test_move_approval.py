@@ -733,7 +733,8 @@ def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture,
     ("flags", "destination_flags_changed"),
     ("keyword", "destination_flags_changed"),
     ("missing", "destination_flags_unavailable"),
-    ("generation", "destination_flags_unavailable"),
+    ("generation", "destination_generation_changed"),
+    ("read", "destination_verification_failed"),
 ])
 def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, damage, reason):
     fixture = approval_fixture
@@ -747,8 +748,10 @@ def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, 
             mailbox.folders[destination][3].flags.add(b"unexpected-keyword")
         elif damage == "missing":
             mailbox.folders[destination].pop(3)
-        else:
+        elif damage == "generation":
             mailbox.generations[destination] += 1
+        else:
+            client.fetch.side_effect = OSError("private mailbox failure")
 
     # Preserve the server's original COPYUID acknowledgment while the mailbox
     # changes before the client's verification read.
@@ -771,6 +774,31 @@ def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, 
         assert approve(api, fixture, result, [ids[1], ids[2]]).json == response.json
         assert approve(api, fixture, duplicate, [proposals(duplicate)[1]], "fresh-key").status_code == 409
     assert [uid for _, uid, _ in mailbox.native_moves] == [1]
+
+
+def test_matching_flags_at_wrong_receipt_uid_do_not_relink_move(approval_fixture):
+    fixture = approval_fixture
+    mailbox = fixture.mailboxes[0]
+    destination = "INBOX/Work/A"
+
+    def move_to_other_uid(uids, folder):
+        tagged = mailbox.move(uids, folder)
+        moved = mailbox.folders[folder][3]
+        mailbox.folders[folder][4] = moved
+        different = deepcopy(mailbox.folders[folder][2])
+        different.flags = moved.flags.copy()
+        mailbox.folders[folder][3] = different
+        return tagged
+
+    fixture.clients["alice.example.test"].move.side_effect = move_to_other_uid
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        ids = [proposals(result)[1]]
+        response = approve(client, fixture, result, ids)
+        assert response.json["items"][0]["status"] == "applied"
+        assert response.json["items"][0]["destination_uid"] == 3
+        assert approve(client, fixture, result, ids).json == response.json
+    assert mailbox.native_moves == [("INBOX", 1, destination)]
 
 
 def test_recent_flag_is_not_persistent(approval_fixture):
@@ -798,6 +826,7 @@ def test_crash_after_ack_preserves_destination_uid_without_resend(approval_fixtu
             approve(client, fixture, result, ids)
         recovered = operation(client, fixture).json
         assert recovered["items"][0]["status"] == "flags_unverified"
+        assert recovered["items"][0]["reason"] == "flag_verification_interrupted"
         assert recovered["items"][0]["destination_uid"] == 3
         assert approve(client, fixture, result, ids).json == recovered
     assert len(fixture.mailboxes[0].native_moves) == 1

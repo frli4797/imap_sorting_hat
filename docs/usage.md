@@ -239,7 +239,11 @@ ish index --registry /var/lib/ish/accounts/registry.sqlite --owner OWNER_ID --ac
 Confirmation checks both exact UIDs with a fresh read-only IMAP connection.
 If the previous UID exists or the replacement UID is absent, confirmation leaves both labels intact.
 A successful confirmation retires the previous label and keeps an audit record.
-The new label appears in `observations` as `manual_correction`. Exact ISH move receipts appear as `ish_move`.
+The new label appears in `observations` as `manual_correction`.
+A receipt's destination UID appears as `ish_move` when indexed.
+A possible ISH placement at another UID appears as `uncertain_placement` and supplies no training label.
+This can include a later filing of identical content in the same folder and UIDVALIDITY.
+Indexing reads new copies from IMAP and reuses a verified vector when the input matches.
 The index does not claim that a legacy observation without UIDVALIDITY identifies a live copy.
 
 ## Train a registry account offline

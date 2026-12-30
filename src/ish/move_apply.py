@@ -66,18 +66,21 @@ def _verify_destination_flags(imap, item, destination_uid, expected, deadline):
     try:
         time_remaining(deadline)
         selected = imap.select_folder(destination, readonly=True)
-        if (b"UIDNOTSTICKY" in selected
-                or uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable") != validity):
-            return "destination_flags_unavailable"
+        if b"UIDNOTSTICKY" in selected:
+            return "destination_verification_failed"
+        if uid_field(selected, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+            return "destination_generation_changed"
         time_remaining(deadline)
         flags = imap.fetch([destination_uid], ["FLAGS"]).get(destination_uid, {}).get(b"FLAGS")
         time_remaining(deadline)
         current = imap.folder_status(destination, ["UIDVALIDITY"])
-        if flags is None or uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+        if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
+            return "destination_generation_changed"
+        if flags is None:
             return "destination_flags_unavailable"
         return None if _persistent_flags(flags) == expected else "destination_flags_changed"
     except Exception:
-        return "destination_flags_unavailable"
+        return "destination_verification_failed"
 
 
 def _single_uid(value):
