@@ -1,7 +1,7 @@
 # Codex Playbook
 
 Choose the [agent role](architecture-decisions.md#architecture-review-roles) for the task.
-Use implementation prompts with developers. Ask the Enterprise Architect for a review and recommendations.
+Use implementation prompts with developers. Select reviewers by [tier](architecture-decisions.md#review-tiers) and [trial eligibility](#ten-pr-trial).
 
 ## Developer implementation contract
 
@@ -33,7 +33,8 @@ Keep all required checks and independent QA scenarios. Link existing reports so 
 1. Count distinct PRs in the [trial window](architecture-decisions.md#review-tiers) by merge time, regardless of PR number.
    Include work already in progress. Preserve reviews already required for that work. Exclude unmerged closures.
 2. Record the [review tier](architecture-decisions.md#review-tiers), reason and required reviewers in the brief or PR.
-   The developer proposes the tier. The Architect resolves uncertainty or disagreement. Use the higher tier until resolved.
+   The developer proposes the tier. An uncontested Small classification needs no separate Architect confirmation.
+   The Architect resolves uncertainty or disagreement. Use the higher tier until resolved.
 3. If scope or risk increases, pause affected work. Obtain any additional design approvals before continuing.
    Never lower the tier to expedite a merge.
 4. Immediately before merge, recheck the count and account for concurrent merges.
@@ -149,6 +150,7 @@ For PRs, use the following steps.
 | --- | --- | --- |
 | Architect | Define boundaries, failure cases and acceptance tests. | Check correctness, isolation, recovery and missing regressions. |
 | Enterprise Architect | Seek simpler alternatives. Challenge new state and expected costs. | Check actual costs, duplicate rules, fixture complexity and removable code. |
+| [QA](architecture-decisions.md#architecture-review-roles) | No separate proposal approval. | Exercise distinct behavioral risks when required. [Scheduled staging checks](architecture-decisions.md#share-the-image-and-isolate-staging) govern staging promotion only. |
 
 | Finding | Developer action |
 | --- | --- |
@@ -335,7 +337,7 @@ List findings first with file references. Do not edit code yet.
 
 ```text
 Add support for ...
-Keep all validation at the unit-test level with mocks.
+Use offline fixtures and mocks. Keep all required checks and applicable independent QA.
 Do not run commands that talk to a real IMAP server or OpenAI.
 ```
 
