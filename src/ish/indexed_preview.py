@@ -96,7 +96,11 @@ def _live_inputs(config, deadline, model, rows, *, include_review):
             time_remaining(deadline)
             replies, flags = {}, {}
             if matched and include_review:
-                replies = imap.fetch(matched, ["FLAGS", "INTERNALDATE"])
+                try:
+                    replies = imap.fetch(matched, ["FLAGS", "INTERNALDATE"])
+                except AttributeError:
+                    # IMAPClient tries to decode a non-string INTERNALDATE as bytes.
+                    raise PreviewError("mailbox_read_failed") from None
                 flags = {uid: parts[b"FLAGS"] for uid, parts in replies.items()
                          if isinstance(parts.get(b"FLAGS"), tuple)}
             elif matched:

@@ -169,6 +169,25 @@ def test_indexed_review_uses_flags_when_optional_date_is_invalid(indexed_review_
     assert rows[3]["review"]["received_at"] == "2026-12-19T10:30:00-05:30"
 
 
+def test_indexed_review_rejects_unparseable_metadata_reply(indexed_review_fixture):
+    """Report a sanitized read failure when IMAPClient cannot parse the reply."""
+    from imapclient.response_parser import parse_fetch_response
+
+    fixture = indexed_review_fixture
+    fetch = fixture.clients["alice.example.test"].fetch
+    fetch.side_effect = lambda *args: parse_fetch_response(
+        [b'1 (UID 1 FLAGS () INTERNALDATE 123)'], normalise_times=False,
+    )
+    with fixture.app.test_client() as client:
+        response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0], include_review=True)
+    assert response.status_code == 502 and response.json["code"] == "mailbox_read_failed"
+    fetch.assert_called_once_with([3, 2, 1], ["FLAGS", "INTERNALDATE"])
+    with fixture.registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM sorting_proposals").fetchone() == (0,)
+    assert not fixture.mailboxes[0].native_moves
+
+
 def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixture, monkeypatch):
     """Use the same scored input to verify both indexed Preview overrides."""
     import numpy as np
