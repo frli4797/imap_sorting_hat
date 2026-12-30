@@ -83,8 +83,24 @@ def _vectors(registry, owner, account, model, sources, deadline):
     return vectors, issues
 
 
-def score_sources(registry, owner, account, model, sources, allowed, thresholds, deadline):
-    """Produce proposals with no fitting, provider calls, or mailbox writes."""
+def _advisory_suggestions(ranks, source, allowed):
+    """Keep up to two distinct eligible folders with their original scores."""
+    suggestions = []
+    seen = set()
+    for score, label in ranks:
+        folder = str(label)
+        key = mailbox_name_key(folder)
+        if key in seen or destination_rejection(source, folder, allowed):
+            continue
+        suggestions.append(dict(folder=folder, confidence=float(score)))
+        seen.add(key)
+        if len(suggestions) == 2:
+            break
+    return suggestions
+
+
+def score_sources(registry, owner, account, model, sources, allowed, thresholds, deadline, *, advisory_destinations=()):
+    """Score each source once, optionally keeping advisory choices for Preview skips."""
     probability = float(thresholds["classification_probability_threshold"])
     gap = float(thresholds["classification_runner_up_gap_threshold"])
 
@@ -94,6 +110,7 @@ def score_sources(registry, owner, account, model, sources, allowed, thresholds,
     decisions = []
     for folder, validity, uid, message in sources:
         destination = confidence = None
+        suggestions = []
         reason = "index_pending" if message is None else issues.get((folder, validity, uid), "vector_unavailable")
         if (folder, validity, uid) in scores:
             ranks = rank_predictions(scores[folder, validity, uid], model.classifier.classes_)
@@ -103,8 +120,13 @@ def score_sources(registry, owner, account, model, sources, allowed, thresholds,
                 reason = destination_rejection(folder, candidate, allowed) or reason
                 if reason == "confident":
                     destination = candidate
-        decisions.append(dict(source_folder=folder, uidvalidity=validity, uid=uid,
-                              destination=destination, confidence=confidence, reason=reason))
+            elif advisory_destinations and reason in ("low_confidence", "ambiguous"):
+                suggestions = _advisory_suggestions(ranks, folder, advisory_destinations)
+        decision = dict(source_folder=folder, uidvalidity=validity, uid=uid,
+                        destination=destination, confidence=confidence, reason=reason)
+        if suggestions:
+            decision["advisory_suggestions"] = suggestions
+        decisions.append(decision)
 
     return decisions
 

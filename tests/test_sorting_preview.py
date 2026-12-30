@@ -251,11 +251,12 @@ def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixtu
 
     fixture = indexed_review_fixture
     account, token = fixture.accounts[0].id, fixture.tokens[0]
+    scores = [0.9, 0.1]
 
     def predict_proba(model, vectors):
         """Keep the scores stable while the API resolves effective thresholds."""
         assert model.classes_.tolist() == ["INBOX/Work/A", "INBOX/Work/B"]
-        return np.tile([0.9, 0.1], (len(vectors), 1))
+        return np.tile(scores, (len(vectors), 1))
 
     monkeypatch.setattr(RandomForestClassifier, "predict_proba", predict_proba)
 
@@ -263,13 +264,15 @@ def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixtu
         """Return the same indexed Invoice in each request."""
         response = request_preview(client, account, token)
         assert response.status_code == 200 and response.json["model_status"] == "ready"
-        return next(row for row in response.json["decisions"] if row["uid"] == 1)
+        rows = {row["uid"]: row for row in response.json["decisions"]}
+        assert rows[2]["confidence"] is None and "advisory_suggestions" not in rows[2]
+        return rows[1]
 
     with fixture.app.test_client() as client:
         default = invoice(client)
         assert default["confidence"] == 0.9
         assert default["reason"] == "confident" and default["destination"] == "INBOX/Work/A"
-        assert default["proposal_id"]
+        assert default["proposal_id"] and "advisory_suggestions" not in default
         for setting, reason in (
             ("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "low_confidence"),
             ("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "ambiguous"),
@@ -279,7 +282,37 @@ def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixtu
                 skipped = invoice(client)
             assert skipped["confidence"] == default["confidence"]
             assert skipped["reason"] == reason and skipped["destination"] is None
-            assert "proposal_id" not in skipped
+            assert "proposal_id" not in skipped and skipped["row_ref"]
+            assert skipped["advisory_suggestions"] == [
+                {"folder": "INBOX/Work/A", "confidence": 0.9},
+                {"folder": "INBOX/Work/B", "confidence": 0.1},
+            ]
+
+        scores[:] = [0.5, 0.5]
+        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.4")
+        tied = invoice(client)
+        assert tied["reason"] == "ambiguous"
+        assert tied["advisory_suggestions"] == [
+            {"folder": "INBOX/Work/B", "confidence": 0.5},
+            {"folder": "INBOX/Work/A", "confidence": 0.5},
+        ]
+
+        from ish import indexed_preview
+
+        page = indexed_preview._page
+        stale = set()
+
+        def generations_changed(*args):
+            """Model destination discovery and the Preview page can see different generations."""
+            rows, folders = page(*args)
+            return rows, [(folder, generation + 1, *rest) if folder in stale else (folder, generation, *rest)
+                          for folder, generation, *rest in folders]
+
+        monkeypatch.setattr(indexed_preview, "_page", generations_changed)
+        stale.add("INBOX/Work/B")
+        assert invoice(client)["advisory_suggestions"] == [{"folder": "INBOX/Work/A", "confidence": 0.5}]
+        stale.add("INBOX/Work/A")
+        assert "advisory_suggestions" not in invoice(client)
 
 
 def test_preview_uses_indexed_generation_and_approval_rechecks_live_generation(indexed_review_fixture):

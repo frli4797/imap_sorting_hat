@@ -1,6 +1,7 @@
 """Verify the shared index input boundary with synthetic IMAP responses."""
 
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -160,3 +161,28 @@ def test_tagged_fetch_failure_splits_to_a_single_unreadable_uid():
     assert (first, last, uids, list(messages), oversized) == (1, 3, [1, 2, 3], [1, 3], [])
     assert unreadable == {2}
     assert [2] in attempts
+
+
+def test_preview_advisories_filter_ranked_choices_without_changing_shared_decision(monkeypatch):
+    """Keep distinct allowed folder scores after rejecting current and unavailable choices."""
+    from ish.automatic_prediction import score_sources
+
+    source = ("inbox", 5, 1)
+    model = SimpleNamespace(
+        classifier=SimpleNamespace(classes_=["INBOX", "Unavailable", "A", "A", "B", "C"]),
+        predict=Mock(return_value=[[0.30, 0.25, 0.15, 0.13, 0.10, 0.07]]),
+    )
+    monkeypatch.setattr("ish.automatic_prediction._vectors", lambda *_: ({source: [1.0]}, {}))
+    args = (None, "owner", "account", model, [(*source, object())], {"INBOX", "A", "B", "C"},
+            {"classification_probability_threshold": 0.55, "classification_runner_up_gap_threshold": 0.15},
+            monotonic() + 10)
+    automatic, = score_sources(*args)
+    assert automatic["reason"] == "low_confidence" and automatic["confidence"] == 0.30
+    assert automatic["destination"] is None and "advisory_suggestions" not in automatic
+    model.predict.reset_mock()
+    review, = score_sources(*args, advisory_destinations={"INBOX", "A", "B", "C"})
+    model.predict.assert_called_once_with([[1.0]])
+    assert review.pop("advisory_suggestions") == [
+        {"folder": "A", "confidence": 0.15}, {"folder": "B", "confidence": 0.10},
+    ]
+    assert review == automatic

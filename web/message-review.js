@@ -70,6 +70,17 @@ function confidenceText(item) {
   return Number.isFinite(item.confidence) ? `${Math.round(item.confidence * 100)}%` : "Not scored";
 }
 
+/** Show each advisory folder with its own model confidence. */
+function appendAdvisorySuggestions(target, suggestions) {
+  const list = document.createElement("ul");
+  list.className = "advisory-suggestions";
+  list.setAttribute("aria-label", "Advisory suggestions");
+  for (const suggestion of suggestions) {
+    list.append(messageLine("li", `${suggestion.folder} · ${confidenceText(suggestion)}`));
+  }
+  target.append(messageLine("p", "Advisory suggestions"), list);
+}
+
 /** Render one preview decision using text from the API. */
 export function messageRow(item, index, onSelectionChange) {
   const row = document.createElement("li");
@@ -77,6 +88,7 @@ export function messageRow(item, index, onSelectionChange) {
   line.className = "inbox-line";
   row.className = item.proposal_id ? "inbox-row" : "inbox-row skipped";
   row.dataset.result = item.proposal_id ? "proposed" : "skipped";
+  const suggestions = item.advisory_suggestions || [];
   const review = item.review || {};
   const subject = review.subject || "(No subject)";
   const sender = review.sender || "Sender unavailable";
@@ -135,12 +147,13 @@ export function messageRow(item, index, onSelectionChange) {
   destination.className = "row-destination";
   destination.append(messageLine("strong", item.destination || "Skip"));
   if (!item.destination) destination.append(messageLine("p", reasons[item.reason] || item.reason, "skip-reason"));
+  if (suggestions.length) appendAdvisorySuggestions(destination, suggestions);
   destination.append(messageLine("p", `From ${item.source_folder}`, "truncate"));
 
   const confidence = document.createElement("div");
   confidence.className = "row-score";
-  confidence.append(messageLine("strong", confidenceText(item)));
-  if (Number.isFinite(item.confidence)) {
+  if (!suggestions.length) confidence.append(messageLine("strong", confidenceText(item)));
+  if (!suggestions.length && Number.isFinite(item.confidence)) {
     confidence.append(messageLine("span", " confidence", "confidence-label"));
     const meter = document.createElement("meter");
     meter.min = 0;
@@ -158,7 +171,8 @@ export function messageRow(item, index, onSelectionChange) {
   extra.id = `message-details-${index}`;
   extra.hidden = true;
   extra.append(messageLine("p", `Source: ${item.source_folder}`));
-  extra.append(messageLine("p", `Confidence: ${confidenceText(item)}`));
+  if (suggestions.length) appendAdvisorySuggestions(extra, suggestions);
+  else extra.append(messageLine("p", `Confidence: ${confidenceText(item)}`));
   if (item.destination) extra.append(messageLine("p", `Move to ${item.destination}`));
   extra.append(
     messageExcerpt(item),
@@ -186,11 +200,15 @@ export function confirmationItem(item, filingDestination) {
     messageContext(item, firstSeenDate(item)),
     messageLine("p", destination ? `${item.source_folder} → ${destination}` : item.source_folder, "confirm-destination"),
   );
-  if (filing) {
-    row.append(messageLine("p", item.destination ? `Suggested folder: ${item.destination}` : "No suggested folder"));
+  if (filing && item.advisory_suggestions?.length) {
+    appendAdvisorySuggestions(row, item.advisory_suggestions);
+  } else {
+    if (filing) {
+      row.append(messageLine("p", item.destination ? `Suggested folder: ${item.destination}` : "No suggested folder"));
+    }
+    const confidenceLabel = filing ? "Suggestion confidence" : "Confidence";
+    row.append(messageLine("p", `${confidenceLabel}: ${confidenceText(item)}`));
   }
-  const confidenceLabel = filing ? "Suggestion confidence" : "Confidence";
-  row.append(messageLine("p", `${confidenceLabel}: ${confidenceText(item)}`));
   if (item.reason && (filing || item.reason !== "confident")) {
     const reason = reasons[item.reason] || item.reason;
     row.append(messageLine("p", filing ? `Suggestion reason: ${reason}` : reason));
