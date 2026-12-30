@@ -344,6 +344,12 @@ class EffectiveConfiguration:
         }
 
 
+def revision_environment():
+    """Return the process settings that affect an indexed account revision."""
+    return ("ISH_DRY_RUN" in os.environ, os.environ.get("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD"),
+            os.environ.get("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD"))
+
+
 class AccountConfigurationService:
     """Apply owner scope, revisioning, and credential policy at all API entry points."""
 
@@ -371,7 +377,8 @@ class AccountConfigurationService:
 
     def _resolve(self, db, owner, account, *, require_imported=False):
         path, version, settings, sealed, sorter_settings, embedding = self._registered(db, owner, account)
-        scope = [account, version, "ISH_DRY_RUN" in os.environ]
+        dry_run, *thresholds = revision_environment()
+        scope = [account, version, dry_run]
         if sorter_settings is None:
             if require_imported:
                 raise ConfigurationError(422, "import_required", "Import this account before running the worker.")
@@ -383,9 +390,7 @@ class AccountConfigurationService:
             if settings is None or sealed is None:
                 raise _invalid("Imported account settings are incomplete.")
             base, raw = json.loads(sorter_settings), b""
-            scope.extend(os.environ.get(key) for key in (
-                "ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD",
-            ))
+            scope.extend(thresholds)
         secret = db.execute("SELECT secret FROM imap_revision_key WHERE id = 1").fetchone()[0]
         revision = hmac.new(secret, json.dumps(scope).encode() + b"\0" + raw, hashlib.sha256).hexdigest()
         values = _settings(json.loads(settings) if settings is not None else _legacy_values(base))

@@ -192,8 +192,19 @@ prevents simultaneous edits and approvals.
 use a supplied password. These checks and approvals share the
 [IMAP host policy and TLS checks](../src/ish/account_mailbox.py).
 
-[Preview](../src/ish/indexed_preview.py) runs in a
-[separate process with a time limit](../src/ish/preview_runner.py).
+[Preview](../src/ish/indexed_preview.py) runs in a separate process. Each Gunicorn
+worker lazily starts one [Preview subprocess](../src/ish/reusable_preview.py) and
+sends it one request at a time over a private socket. It replaces that subprocess
+when the registry, owner, account, or Preview environment overrides change.
+Each request reloads the published model and checks the current settings and
+index. Other servers use the
+[one-shot worker](../src/ish/preview_runner.py).
+The Preview runner has one 20-second deadline for queueing, registry identity
+checks, child launch and the reply. Its caller stops waiting at that deadline
+when the OS schedules it. If an OS operation stalls, the lifecycle thread keeps
+the sole slot until it can finish and reap the child. API authorization and
+proposal persistence sit outside the worker deadline. A failed exchange ends
+the subprocess. The caller can start a new Preview.
 Each [page](api.md#preview-limits) contains up to 40 rows across the listed folders.
 Rows represent observations or recorded fetch gaps in the current UID generation.
 Preview skips each gap with reason `index_message_too_large` or `index_message_unreadable`.

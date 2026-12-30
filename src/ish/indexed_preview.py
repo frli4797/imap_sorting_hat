@@ -117,9 +117,10 @@ def _coverage(row):
     }
 
 
-def preview_account(registry, owner, account, *, include_review=False, after=(0, 0, 0)):
+def preview_account(registry, owner, account, *, include_review=False, after=(0, 0, 0), deadline=None):
     """Read one indexed page without opening credentials or contacting the mailbox."""
-    deadline = monotonic() + DEADLINE_SECONDS
+    if deadline is None:
+        deadline = monotonic() + DEADLINE_SECONDS
     try:
         with registry._connect(read_only=True) as db:
             db.execute("BEGIN")
