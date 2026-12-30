@@ -6,12 +6,13 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### Qualify the first registry release candidate
+### Qualify the registry release candidate
 
-Track release preparation in [PR #79](https://github.com/frli4797/imap_sorting_hat/pull/79).
-Follow the [release procedure](development.md#prepare-a-release-candidate). Review the [v0.3.0-rc.1 release notes](release-notes.md) before tagging.
+Follow the [release procedure](development.md#prepare-a-release-candidate). Review the [v0.3.0-rc.2 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
+Verify [the indexing fix](https://github.com/frli4797/imap_sorting_hat/pull/80) on the pinned image with a known gap and no other backlog.
+Check for normal polling intervals and partial coverage.
 Keep `latest` on the stable release.
 
 ### Prepare for the production maintenance window
@@ -44,7 +45,7 @@ Migration and rollback take priority over reducing sorting delays for new mail.
 
 | Roadmap step | Scope and acceptance criteria |
 | --- | --- |
-| Release candidate | [Qualify the candidate](#qualify-the-first-registry-release-candidate) before the maintenance window. |
+| Release candidate | [Qualify the candidate](#qualify-the-registry-release-candidate) before the maintenance window. |
 | Monitoring verification | Verify [VictoriaMetrics and VictoriaLogs collection](registry-monitoring.md) on the pinned image. Exclude private recovery evidence. Test alerts for stalled work and uncertain outcomes. |
 | [Production cutover](#production-cutover) | Wait for the approved window. Verify recovery and [observe sorting](#observe-sorting-after-cutover) before retiring the converter. |
 | 10. Retire migration tooling | After verified cutover, confirm that no account depends on the script. Remove the script and dedicated tests. Preserve the private backup. |
