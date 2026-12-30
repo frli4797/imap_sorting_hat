@@ -530,6 +530,15 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
         expect(dialog).to_contain_text("Suggestion reason: Confident")
         confirm = dialog.get_by_role("button", name="Confirm and file")
         expect(confirm).to_be_in_viewport(ratio=1)
+        page.set_viewport_size({"width": 720, "height": 320})
+        review_list = dialog.locator("#confirm-list")
+        review_list.scroll_into_view_if_needed()
+        assert review_list.evaluate(
+            "list => list.clientHeight >= 5 * parseFloat(getComputedStyle(document.documentElement).fontSize)"
+        )
+        expect(review_list.get_by_role("heading", name="Invoice")).to_be_in_viewport()
+        confirm.scroll_into_view_if_needed()
+        expect(confirm).to_be_in_viewport(ratio=1)
         confirm.click()
         expect(page.locator("#move-results")).to_contain_text("Moved")
         first_move = ("INBOX", 1, target)
