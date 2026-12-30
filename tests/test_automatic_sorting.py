@@ -124,7 +124,7 @@ def test_second_mailbox_for_same_owner_has_its_own_schedule_and_state(automatic_
         "B": {1: message("Invoice"), 2: message("Invoice")},
     }, fixture.mailboxes[0].generation))
     fixture.other_mailbox = mailbox
-    fixture.clients["other.example.test"] = Mock(wraps=mailbox)
+    fixture.clients["other.example.test"] = Mock(wraps=mailbox, _imap=mailbox._imap)
     monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", "alice.example.test,bob.example.test,other.example.test")
     assert import_account(fixture.registry.path, path) == 0
     other = next(account for account in fixture.registry.list_accounts("alice") if account.id != fixture.accounts[0].id)
@@ -371,10 +371,11 @@ def test_v5_upgrade_keeps_history_and_leaves_automation_off(automatic_fixture, m
     assert applied["items"][0]["status"] == "applied"
 
     with fixture.registry._connect() as db:
+        before = db.execute("SELECT * FROM sorting_dispatches").fetchall()
         db.execute("DROP TABLE automatic_previews")
         db.execute("DROP TABLE account_automation")
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
         db.execute("PRAGMA user_version = 5")
-        before = db.execute("SELECT * FROM sorting_dispatches").fetchall()
 
     read_yaml = Mock(side_effect=AssertionError("imported account tried to open YAML"))
     monkeypatch.setattr("ish.account_configuration.read_legacy", read_yaml)
@@ -620,6 +621,7 @@ def test_v6_upgrade_preserves_interval_and_revokes_ambiguous_live_claims(automat
         db.execute("DROP INDEX account_automation_live_binding")
         db.execute("ALTER TABLE account_automation DROP COLUMN live_binding")
         db.execute("UPDATE account_automation SET live_moves = 1")
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
         db.execute("PRAGMA user_version = 6")
     fixture.app = create_app(fixture.registry.path, secure_cookie=False)
     fixture.registry.check_schema()
@@ -1018,6 +1020,7 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
 
     from ish import automatic_sorting
     from ish.account_registry import AccountRegistry
+    from ish.move_message_id import message_id_fingerprint
     from ish.move_store import MoveStore
     from ish.preview_runner import PreviewError
     from ish.registry_monitoring import Monitor, registry_snapshot
@@ -1027,11 +1030,15 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     account = fixture.accounts[0].id
     mailbox = fixture.mailboxes[0]
     client = fixture.clients["alice.example.test"]
-    mailbox.folders["INBOX"] = {1: message("Invoice")}
+    mailbox.folders["INBOX"] = {7: message("Invoice")}
+    mailbox.message_id_section = b"Message-ID: <retained-after-loss@sample.test>\r\n\r\n"
     mailbox.generations["INBOX"] += 1
     index_sources(fixture, 0)
 
     def crash(uids, destination):
+        with fixture.registry._connect(read_only=True) as db:
+            binding, evidence = db.execute("SELECT binding, message_id_fingerprint FROM sorting_dispatches").fetchone()
+            assert evidence is not None and evidence == message_id_fingerprint(db, binding, mailbox.message_id_section)
         mailbox.native_moves.append(("INBOX", uids[0], destination))
         raise SystemExit("fixture stopped after send")
 
@@ -1069,6 +1076,8 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
         key, status = db.execute("SELECT request_key, status FROM sorting_operations").fetchone()
         assert status == "running"
         assert db.execute("SELECT status FROM sorting_items").fetchone() == ("sending",)
+        evidence, = db.execute("SELECT message_id_fingerprint FROM sorting_dispatches").fetchone()
+        assert len(evidence) == 32
         db.execute("UPDATE sorting_operations SET lease_until=0")
     assert key in streams.err and key not in streams.out and account not in streams.out
     before = fixture.registry.path.read_bytes()
@@ -1076,9 +1085,9 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
     assert fixture.registry.path.read_bytes() == before and len(mailbox.native_moves) == 1
     record = MoveStore(fixture.registry).get_operation("alice", account, key)
     assert record["items"][0]["status"] == "outcome_unknown"
-    assert 1 in mailbox.folders["INBOX"]
+    assert 7 in mailbox.folders["INBOX"]
 
-    mailbox.folders["INBOX"][2] = message("Memo")
+    mailbox.folders["INBOX"][8] = message("Memo")
     index_sources(fixture, 0)
     with caplog.at_level(logging.INFO, logger="ish.automatic_sorting"):
         serve_at(1030)
@@ -1089,7 +1098,8 @@ def test_expired_automatic_lease_recovers_claim_without_resending(automatic_fixt
 
     publication = AccountTraining(fixture.registry, "alice", account).report()["publication"]
     assert publication in caplog.text and publication not in recovery.out
-    assert mailbox.native_moves == [("INBOX", 1, "INBOX/Work/A"), ("INBOX", 2, "INBOX/Work/B")]
+    assert mailbox.native_moves == [("INBOX", 7, "INBOX/Work/A"), ("INBOX", 8, "INBOX/Work/B")]
+    assert "retained-after-loss" not in streams.out + streams.err + recovery.out + recovery.err + caplog.text
 
 
 @pytest.mark.parametrize("dispatch_name", ["Inbox", "iNbOx"])

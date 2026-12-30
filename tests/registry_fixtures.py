@@ -14,6 +14,7 @@ from ish import account_cli
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
 from ish.imap import BODY_KEY, HEADER_KEY
+from ish.move_message_id import MESSAGE_ID_FETCH, MESSAGE_ID_SECTION
 
 
 class PreviewMailbox(FakeImapClient):
@@ -167,12 +168,40 @@ class ApprovalMailbox(PreviewMailbox):
         self.native_moves = []
         self.after_move = lambda uid: None
         self.ack = None
-        self._imap = SimpleNamespace(response=self._response)
+        self.message_id_section = None
+        self.buffered_fetch = []
+        self._imap = SimpleNamespace(
+            state="SELECTED", response=self._response, _command=self._command,
+            _check_bye=lambda: None, _get_tagged_response=lambda tag: ("OK", [b"FETCH complete"]),
+        )
 
     def _response(self, code):
+        if code == "FETCH":
+            response, self.buffered_fetch = self.buffered_fetch, []
+            return code, response or [None]
         assert code == "COPYUID"
         response, self.ack = self.ack, None
         return code, [response]
+
+    def _command(self, command, subcommand, uid, selectors):
+        """Queue wire-format FETCH fragments for the selected source."""
+        assert (command, subcommand) == ("UID", "FETCH") and not self.readonly
+        assert selectors in ("(UID FLAGS)", f"(UID FLAGS {MESSAGE_ID_FETCH})")
+        requested = ["FLAGS", MESSAGE_ID_FETCH] if MESSAGE_ID_FETCH in selectors else ["FLAGS"]
+        self.buffered_fetch.extend(self.fetch_wire(int(uid), requested))
+        return b"fixture-fetch"
+
+    def fetch_wire(self, uid, selectors):
+        """Encode one fake source row in imaplib's unmerged response format."""
+        row = self.fetch([uid], selectors).get(uid)
+        if row is None:
+            return []
+        line = b"%d (UID %d FLAGS (%s)" % (row[b"SEQ"], uid, b" ".join(row[b"FLAGS"]))
+        section = row.get(MESSAGE_ID_SECTION)
+        if section is None:
+            return [line + b")"]
+        literal = line + b" " + MESSAGE_ID_SECTION + b" {%d}" % len(section)
+        return [(literal, section), b")"]
 
     def capabilities(self):
         return [b"IMAP4rev1", b"MOVE", b"UIDPLUS"] if self.move_capable else [b"IMAP4rev1"]
@@ -198,10 +227,13 @@ class ApprovalMailbox(PreviewMailbox):
                 return {uid: {b"RFC822.SIZE": len(raw[BODY_KEY])}
                         for uid, raw in parts.items()}
             return parts
-        if data == ["FLAGS"]:
+        if data in (["FLAGS"], ["FLAGS", MESSAGE_ID_FETCH]):
+            assert data == ["FLAGS"] or not self.readonly
             self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
+            sequence = {uid: seq for seq, uid in enumerate(sorted(self.folders[self.selected_folder]), 1)}
             return {
-                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}
+                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags), b"SEQ": sequence[uid]}
+                | ({MESSAGE_ID_SECTION: self.message_id_section} if MESSAGE_ID_FETCH in data else {})
                 for uid in uids if uid in self.folders[self.selected_folder]
             }
         return super().fetch(uids, data)
@@ -231,7 +263,7 @@ def move_fixture(registry_fixture, monkeypatch):
     for host, mailbox in zip(fixture.clients, fixture.mailboxes):
         mailbox.folders["INBOX"][1].flags = {b"\\Flagged"}
         mailbox.folders["INBOX"][2] = message("Memo", [b"\\Answered"])
-        fixture.clients[host] = Mock(wraps=mailbox)
+        fixture.clients[host] = Mock(wraps=mailbox, _imap=mailbox._imap)
     fixture.apply = Mock(wraps=apply_operation)
     fixture.app = create_app(
         fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner, apply_runner=fixture.apply,

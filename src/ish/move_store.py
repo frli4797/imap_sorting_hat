@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .account_mailbox import mailbox_binding
 from .folders import mailbox_name_key
+from .move_message_id import message_id_fingerprint
 
 PREVIEW_SECONDS = 10 * 60
 EXPIRED_PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
@@ -36,7 +37,7 @@ class MoveRequestError(Exception):
 def migrate_move_registry(db):
     """Upgrade an account registry in its existing write transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+    if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
         return
     if version != 0:
         raise ValueError("This account registry uses an unsupported schema version.")
@@ -430,8 +431,8 @@ class MoveStore:
             for row in rows
         ]
 
-    def claim(self, operation, item, *, check_revision=None):
-        """Durably mark one UID as dispatched before issuing the native command."""
+    def claim(self, operation, item, *, check_revision=None, message_id_section=None):
+        """Claim one UID and save its optional private fingerprint before MOVE."""
         with self.registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -448,10 +449,14 @@ class MoveStore:
             account, binding = row[:2]
             if self._dispatched(db, account, binding, item["source_folder"], item["uidvalidity"], item["uid"]):
                 return False
+            fingerprint = message_id_fingerprint(db, binding, message_id_section)
             try:
                 db.execute(
-                    "INSERT INTO sorting_dispatches VALUES (?, ?, ?, ?, ?)",
-                    (binding, mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation),
+                    """INSERT INTO sorting_dispatches
+                       (binding, source_key, uidvalidity, uid, operation_id, message_id_fingerprint)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (binding, mailbox_name_key(item["source_folder"]), item["uidvalidity"], item["uid"], operation,
+                     fingerprint),
                 )
             except sqlite3.IntegrityError:
                 return False

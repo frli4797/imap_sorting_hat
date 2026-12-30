@@ -88,6 +88,9 @@ def test_worker_simulates_nine_destinations_without_proposals(import_fixture, mo
     from ish.account_registry import AccountRegistry
 
     worker_registry = AccountRegistry(fixture.registry.path)
+    with worker_registry._connect() as db:
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
+        db.execute("PRAGMA user_version=9")
     result = account_worker.simulate_account(worker_registry, account.id)
     assert result["dry_run"] is True and result["counts"]["training"] == 36
     assert any(decision["destination"] == leaves[-1] for decision in result["decisions"])
@@ -100,6 +103,7 @@ def test_worker_simulates_nine_destinations_without_proposals(import_fixture, mo
     assert writes.isdisjoint(call[0] for call in fixture.clients["alice.example.test"].mock_calls)
     assert [mailbox.folders, other.folders] == snapshot
     with worker_registry._connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0] == 0
     unreadable.assert_not_called()
@@ -199,13 +203,14 @@ def test_v4_startup_upgrades_without_importing_or_opening_yaml(import_fixture, m
         db.execute("DROP TABLE automatic_previews")
         db.execute("DROP TABLE account_automation")
         db.execute("DROP TABLE account_yaml_imports")
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
         db.execute("PRAGMA user_version=4")
     read_yaml = Mock(side_effect=AssertionError("upgrade opened YAML"))
     monkeypatch.setattr("ish.account_configuration.read_legacy", read_yaml)
     create_app(registry.path)
     create_app(registry.path)
     with registry._connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert db.execute("SELECT id, owner_id FROM accounts ORDER BY id").fetchall() == prior
         assert db.execute("SELECT COUNT(*) FROM account_yaml_imports").fetchone()[0] == 0
     read_yaml.assert_not_called()
@@ -337,6 +342,7 @@ def test_unverified_v1_binding_requires_explicit_recovery(import_fixture, move_f
         db.execute("DROP TABLE sorting_binding_checks")
         db.execute("DROP TABLE sorting_binding_aliases")
         db.execute("DROP INDEX sorting_dispatches_by_operation")
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
         db.execute("PRAGMA user_version=1")
     app = create_app(fixture.registry.path, preview_runner=fixture.runner)
     path.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())

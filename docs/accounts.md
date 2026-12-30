@@ -242,6 +242,24 @@ failure stops the batch.
 For `outcome_unknown` or `flags_unverified`, check both folders and the message flags.
 **Never submit an uncertain move under a new ID.**
 
+### Compare MOVE evidence
+
+With separate authorization, an operator can compare a candidate's Message-ID with a private dispatch claim.
+The usual operation response omits this evidence. Treat a null value as unknown.
+
+1. Open the private registry read-only. Find the claim for the authorized operation and source UID.
+2. Verify the candidate folder and UIDVALIDITY. Read its Message-ID section with BODY.PEEK.
+3. Use [the same fingerprint helper](../src/ish/move_message_id.py) with the claim's stored binding and the complete filtered section.
+4. Compare the computed and stored fingerprints locally. Keep raw headers and fingerprints out of logs and reports.
+
+A match identifies the same Message-ID value. It cannot establish which copy moved.
+Check mailbox evidence independently. UID proximity supplies no match.
+
+Startup upgrades the registry to schema version 10. Version 9 binaries reject this schema at startup.
+Their dispatch INSERT also expects the old column count.
+Keep the application and registry versions together during rollback. Stop writers and account for claims made after any backup.
+Restoring an earlier backup can discard those claims. Follow the [rollback procedure](migration.md#6-cut-over-or-roll-back) before resuming moves.
+
 ## Operator setup
 
 For Docker, follow the [migration guide](migration.md). The API requires a

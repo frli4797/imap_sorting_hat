@@ -21,7 +21,7 @@ from .embedding_upgrade import migrate_discovery, migrate_embeddings
 from .move_store import migrate_move_registry
 
 REGISTRY_APPLICATION_ID = 0x49534841  # ISHA
-REGISTRY_SCHEMA_VERSION = 9
+REGISTRY_SCHEMA_VERSION = 10
 SESSION_SECONDS = 8 * 60 * 60
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -145,6 +145,9 @@ class AccountRegistry:
             db.execute("PRAGMA user_version = 8")
         if db.execute("PRAGMA user_version").fetchone()[0] == 8:
             migrate_discovery(db)
+            db.execute("PRAGMA user_version = 9")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 9:
+            db.execute("ALTER TABLE sorting_dispatches ADD COLUMN message_id_fingerprint BLOB")
             db.execute(f"PRAGMA user_version = {REGISTRY_SCHEMA_VERSION}")
 
     def _validate_legacy_config(self, config: Path) -> tuple[Path, os.stat_result, tuple[str, str] | None]:

@@ -939,6 +939,27 @@ Explicit corrections and retirement retain precedence. External refiling can cre
 Content equality alone does not retract a human label. Revising a disputed choice requires explicit evidence
 or a future label editor. The existing pair confirmation requires both indexed copies and current verification of the replacement.
 
+### Record private Message-ID evidence at dispatch
+
+The final writable source FLAGS fetch for manual and automatic registry moves requests a bounded Message-ID section.
+It uses BODY.PEEK in the same UID FETCH. Initial checks, Preview, indexing and dry runs keep their existing reads.
+A complete filtered header with one well-formed ID can contribute evidence. Ambiguous, unsupported or truncated responses leave it unknown.
+The accepted syntax covers the modern ASCII ID forms without comments. It preserves the ID's case.
+[Message-ID syntax](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.4) · [IMAP FETCH semantics](https://www.rfc-editor.org/rfc/rfc9051#section-6.4.5)
+
+The worker inspects FETCH fragments with IMAPClient's parser before merging.
+The requested UID must appear in the fragment that supplies FLAGS or the header.
+If the server returns a tagged rejection on a usable session, the worker repeats writable selection and both generation checks.
+It then tries one UID-bound FLAGS-only fetch. That path records no fingerprint.
+After a timeout, disconnect or invalid flag response, the worker stops before dispatch.
+A matching fingerprint identifies an ID value. Several copies or different messages can carry that value.
+Dispatch, receipt handling, flag verification and training use their existing rules.
+
+The dispatch claim stores a keyed 32-byte fingerprint using the registry's private key and the claim's mailbox binding.
+It writes the fingerprint before MOVE, in the same transaction as the claim.
+Schema version 10 adds one nullable column. It keeps existing claims and leaves their fingerprints empty.
+See the [comparison and rollback notes](accounts.md#compare-move-evidence).
+
 ## Make the configuration cutover explicit
 
 Schema upgrades preserve account IDs and move history. Bootstrap registers a YAML path.
