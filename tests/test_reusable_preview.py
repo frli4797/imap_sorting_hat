@@ -7,6 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -381,3 +382,62 @@ def test_stalled_reap_does_not_extend_deadline_or_open_second_slot(
         assert child.run(*target)["model_status"] == "ready"
     assert len(processes) == 2 and child._process is processes[1]
     assert processes[0].returncode is not None
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_stalled_registry_lookup_keeps_slot_without_extending_deadline(indexed_review_fixture, worker, monkeypatch, warm):
+    """Time out cold and warm file identity checks without overlapping another one."""
+    child, requests = worker
+    fixture = indexed_review_fixture
+    path = fixture.registry.path
+    entered, release, stall = Event(), Event(), Event()
+    lookups = []
+
+    class RegistryPath:
+        """Block selected stat calls without touching the actual fixture registry."""
+
+        def __str__(self):
+            return str(path)
+
+        def stat(self):
+            if stall.is_set():
+                lookups.append(True)
+                entered.set()
+                assert release.wait(5)
+            return path.stat()
+
+    target = (SimpleNamespace(path=RegistryPath()), "alice", fixture.accounts[0].id)
+    if warm:
+        assert child.run(*target)["model_status"] == "ready"
+    previous = child._process
+    stall.set()
+    with monkeypatch.context() as budget:
+        budget.setattr(preview_runner, "DEADLINE_SECONDS", 0.1)
+        try:
+            first = requests.submit(child.run, *target)
+            assert entered.wait(3)
+            with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                first.result(timeout=2)
+            with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                child.run(*target)
+            assert len(lookups) == 1
+        finally:
+            release.set()
+    assert child.run(*target)["model_status"] == "ready"
+    if previous is not None:
+        assert previous.returncode is not None and child._process is not previous
+
+
+def test_replacing_registry_at_same_path_retires_worker(indexed_review_fixture, worker, tmp_path):
+    """Replace the registry file in place and use a new child for the same owner and account."""
+    child, _ = worker
+    fixture = indexed_review_fixture
+    path = fixture.registry.path
+    target = (fixture.registry, "alice", fixture.accounts[0].id)
+    original = child.run(*target)
+    process = child._process
+    replacement = Path(shutil.copy2(path, tmp_path / "replacement.sqlite"))
+    assert replacement.stat().st_ino != path.stat().st_ino
+    replacement.replace(path)
+    assert child.run(*target) == original
+    assert process.returncode is not None and child._process is not process

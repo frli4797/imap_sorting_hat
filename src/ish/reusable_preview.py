@@ -136,27 +136,34 @@ def _stop(sock, process):
         process.wait()
 
 
+def _registry_identity(path):
+    """Distinguish a replacement registry at the same path."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
 class _Lifecycle:
     """Own launch and cleanup while the request thread borrows the connection."""
 
-    def __init__(self, deadline):
+    def __init__(self, path, deadline):
         """Start one daemon lifecycle thread whose completion releases the slot."""
         self.done = Event()
-        self._retire = Event()
         self._state = Condition()
-        self._ready = False
-        self._accepted = None
-        self._connection = None
-        thread = Thread(target=self._run, args=(deadline,), daemon=True)
+        self._ready = self._retiring = self._checking = False
+        self._accepted = self._connection = self._matches = None
+        thread = Thread(target=self._run, args=(path, deadline), daemon=True)
         try:
             thread.start()
         except RuntimeError:
             raise OSError from None
 
-    def _run(self, deadline):
-        """Offer the connection, then kill and reap the child on retirement."""
+    def _run(self, path, deadline):
+        """Check the registry, offer a connection, and own the child through retirement."""
+        connection = None
         try:
             try:
+                _remaining(deadline)
+                identity = _registry_identity(path)
                 _remaining(deadline)
                 connection = _spawn()
             except (OSError, ValueError):
@@ -171,11 +178,13 @@ class _Lifecycle:
                 accepted = self._accepted is True
                 self._connection = None
             if accepted:
-                self._retire.wait()
-            if connection is not None:
-                _stop(*connection)
+                self._check_until_retired(path, identity)
         finally:
-            self.done.set()
+            try:
+                if connection is not None:
+                    _stop(*connection)
+            finally:
+                self.done.set()
 
     def take(self, deadline):
         """Atomically accept a ready connection, or leave cleanup to the launcher."""
@@ -185,7 +194,7 @@ class _Lifecycle:
                 if not self._state.wait_for(lambda: self._ready, timeout=_remaining(deadline)):
                     raise TimeoutError
                 _remaining(deadline)
-                if self._connection is None or self._retire.is_set():
+                if self._connection is None or self._retiring:
                     raise OSError
                 accepted = True
                 return self._connection
@@ -193,9 +202,40 @@ class _Lifecycle:
                 self._accepted = accepted
                 self._state.notify()
 
+    def _check_until_retired(self, path, identity):
+        """Run requested filesystem checks off-thread without holding the handoff lock."""
+        while True:
+            with self._state:
+                self._state.wait_for(lambda: self._checking or self._retiring)
+                if self._retiring:
+                    return
+            try:
+                matches = _registry_identity(path) == identity
+            except (OSError, ValueError):
+                matches = None
+            with self._state:
+                self._matches = matches
+                self._checking = False
+                self._state.notify_all()
+
+    def registry_unchanged(self, deadline):
+        """Wait within this caller's budget for a warm registry identity check."""
+        with self._state:
+            _remaining(deadline)
+            self._checking = True
+            self._state.notify_all()
+            if not self._state.wait_for(lambda: not self._checking or self._retiring, timeout=_remaining(deadline)):
+                raise TimeoutError
+            _remaining(deadline)
+            if self._retiring or self._matches is None:
+                raise OSError
+            return self._matches
+
     def retire(self):
-        """Signal cleanup without waiting for native process operations."""
-        self._retire.set()
+        """Signal cleanup without waiting for native filesystem or process operations."""
+        with self._state:
+            self._retiring = True
+            self._state.notify_all()
 
 
 class PreviewWorker:
@@ -206,13 +246,13 @@ class PreviewWorker:
         self._lock = Lock()
         self._process = self._socket = self._scope = self._lifecycle = None
 
-    def _start(self, scope, deadline):
+    def _start(self, path, scope, deadline):
         """Wait for any previous child to be reaped before starting another."""
         if self._lifecycle is not None and not self._lifecycle.done.wait(_remaining(deadline)):
             raise TimeoutError
         _remaining(deadline)
         self._lifecycle = None
-        self._lifecycle = lifecycle = _Lifecycle(deadline)
+        self._lifecycle = lifecycle = _Lifecycle(path, deadline)
         self._socket, self._process = lifecycle.take(deadline)
         self._scope = scope
 
@@ -243,13 +283,12 @@ class PreviewWorker:
             raise preview_runner.PreviewError("deadline_exceeded")
         try:
             _remaining(deadline)
-            stat = registry.path.stat()
             identity = [str(registry.path), owner, account]
-            scope = (*identity, stat.st_dev, stat.st_ino, *revision_environment())
-            if self._scope != scope:
+            scope = (*identity, *revision_environment())
+            if self._scope != scope or not self._lifecycle.registry_unchanged(deadline):
                 self._discard()
                 _remaining(deadline)
-                self._start(scope, deadline)
+                self._start(registry.path, scope, deadline)
             request_id = [uuid4().hex, *identity]
             _send(self._socket, [request_id, include_review, after, deadline], REQUEST_BYTES, deadline)
             reply = _receive(self._socket, RESPONSE_BYTES, deadline)

@@ -199,8 +199,12 @@ when the registry, owner, account, or Preview environment overrides change.
 Each request reloads the published model and checks the current settings and
 index. Other servers use the
 [one-shot worker](../src/ish/preview_runner.py).
-One 20-second deadline covers waiting for the worker, startup and the reply.
-A failed exchange ends the subprocess. The caller can start a new Preview.
+The Preview runner has one 20-second deadline for queueing, registry identity
+checks, child launch and the reply. Its caller stops waiting at that deadline
+when the OS schedules it. If an OS operation stalls, the lifecycle thread keeps
+the sole slot until it can finish and reap the child. API authorization and
+proposal persistence sit outside the worker deadline. A failed exchange ends
+the subprocess. The caller can start a new Preview.
 Each [page](api.md#preview-limits) contains up to 40 rows across the listed folders.
 Rows represent observations or recorded fetch gaps in the current UID generation.
 Preview skips each gap with reason `index_message_too_large` or `index_message_unreadable`.

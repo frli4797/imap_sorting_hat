@@ -163,7 +163,7 @@ contain only move metadata.
 | --- | --- |
 | Folder discovery | 1,000 listed folders |
 | Page size | 40 indexed observations and recorded fetch gaps |
-| Worker deadline | 20 seconds including wait time, startup and the reply |
+| Worker deadline | 20 seconds for queueing, registry identity, startup and the reply |
 | Proposal lifetime | 10 minutes |
 
 Each recorded fetch gap in a current folder generation counts as one skipped row.
