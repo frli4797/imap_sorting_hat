@@ -210,8 +210,8 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
 
     with fixture.registry._connect(read_only=True) as db:
         assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
-    assert len(processes) == 1 and processes[0].returncode is not None
-    assert child._process is None
+    assert len(processes) == 1 and child._process is None
+    assert child._lifecycle.done.wait(3) and processes[0].returncode is not None
     assert child.run(*target)["model_status"] == "ready"
 
 
@@ -295,7 +295,89 @@ def test_process_ready_at_deadline_receives_no_request(indexed_review_fixture, w
     monkeypatch.setattr(preview_runner, "DEADLINE_SECONDS", 0.125)
     with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
         child.run(fixture.registry, "alice", fixture.accounts[0].id)
-    assert child._launch.done.wait(3)
+    assert child._lifecycle.done.wait(3)
     assert len(processes) == 1 and processes[0].returncode is not None
     assert child._process is None
     send.assert_not_called()
+
+
+def test_launcher_thread_refusal_returns_error_and_leaves_slot_free(indexed_review_fixture, worker, monkeypatch):
+    """Report a refused launcher as a safe API error and recover on a new request."""
+    child, _ = worker
+    fixture = indexed_review_fixture
+    app = create_app(fixture.registry.path, secure_cookie=False)
+    app.testing = True
+    path = f"/v1/accounts/{fixture.accounts[0].id}/sorting-preview"
+    options = dict(headers={"Authorization": f"Bearer {fixture.tokens[0]}"}, json={},
+                   environ_overrides={"SERVER_SOFTWARE": "gunicorn/27.0.1"})
+    refused = Mock(side_effect=RuntimeError("synthetic OS thread refusal"))
+
+    with app.test_client() as client:
+        with monkeypatch.context() as refusal:
+            refusal.setattr(reusable_preview.Thread, "start", refused)
+            response = client.post(path, **options)
+        assert response.status_code == 502
+        assert response.json == {"error": "The sorting preview could not be completed.", "code": "preview_failed"}
+        refused.assert_called_once()
+        assert child._lifecycle is None and child._process is None
+        with fixture.registry._connect(read_only=True) as db:
+            assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
+        assert client.post(path, **options).status_code == 200
+        assert child._process.poll() is None
+
+
+@pytest.mark.parametrize("retirement", ["reply_timeout", "shutdown"])
+def test_stalled_reap_does_not_extend_deadline_or_open_second_slot(
+    indexed_review_fixture, worker, monkeypatch, retirement,
+):
+    """Bound caller waits and keep the slot until retirement completes."""
+    child, requests = worker
+    fixture = indexed_review_fixture
+    target = (fixture.registry, "alice", fixture.accounts[0].id)
+    entered, release = Event(), Event()
+    spawn = subprocess.Popen
+    processes = []
+
+    def start(command, **options):
+        if not processes and retirement == "reply_timeout":
+            command = [sys.executable, "-c", "from time import sleep; sleep(30)"]
+        process = spawn(command, **options)
+        if not processes:
+            wait = process.wait
+
+            def stalled_wait(*args, **kwargs):
+                entered.set()
+                assert release.wait(5)
+                return wait(*args, **kwargs)
+
+            process.wait = stalled_wait
+        processes.append(process)
+        return process
+
+    with monkeypatch.context() as budget:
+        budget.setattr(reusable_preview.subprocess, "Popen", start)
+        if retirement == "shutdown":
+            assert child.run(*target)["model_status"] == "ready"
+        budget.setattr(preview_runner, "DEADLINE_SECONDS", 0.1)
+        try:
+            first = (requests.submit(child.close) if retirement == "shutdown"
+                     else requests.submit(child.run, *target))
+            assert entered.wait(3)
+            if retirement == "shutdown":
+                first.result(timeout=2)
+            else:
+                with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                    first.result(timeout=2)
+            queued = [requests.submit(child.run, *target) for _ in range(2)]
+            for job in queued:
+                with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                    job.result(timeout=2)
+            assert len(processes) == 1
+            requests.submit(child.close).result(timeout=2)
+            assert not release.is_set()
+        finally:
+            release.set()
+        budget.setattr(preview_runner, "DEADLINE_SECONDS", 20)
+        assert child.run(*target)["model_status"] == "ready"
+    assert len(processes) == 2 and child._process is processes[1]
+    assert processes[0].returncode is not None

@@ -136,20 +136,25 @@ def _stop(sock, process):
         process.wait()
 
 
-class _Launch:
-    """Hold ownership of a cold child until a caller accepts it before its deadline."""
+class _Lifecycle:
+    """Own launch and cleanup while the request thread borrows the connection."""
 
     def __init__(self, deadline):
-        """Start one daemon launcher whose eventual completion releases the slot."""
+        """Start one daemon lifecycle thread whose completion releases the slot."""
         self.done = Event()
+        self._retire = Event()
         self._state = Condition()
         self._ready = False
         self._accepted = None
         self._connection = None
-        Thread(target=self._run, args=(deadline,), daemon=True).start()
+        thread = Thread(target=self._run, args=(deadline,), daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            raise OSError from None
 
     def _run(self, deadline):
-        """Offer the connection or reap it if its caller no longer accepts it."""
+        """Offer the connection, then kill and reap the child on retirement."""
         try:
             try:
                 _remaining(deadline)
@@ -165,7 +170,9 @@ class _Launch:
                 )
                 accepted = self._accepted is True
                 self._connection = None
-            if connection is not None and not accepted:
+            if accepted:
+                self._retire.wait()
+            if connection is not None:
                 _stop(*connection)
         finally:
             self.done.set()
@@ -178,13 +185,17 @@ class _Launch:
                 if not self._state.wait_for(lambda: self._ready, timeout=_remaining(deadline)):
                     raise TimeoutError
                 _remaining(deadline)
-                if self._connection is None:
+                if self._connection is None or self._retire.is_set():
                     raise OSError
                 accepted = True
                 return self._connection
             finally:
                 self._accepted = accepted
                 self._state.notify()
+
+    def retire(self):
+        """Signal cleanup without waiting for native process operations."""
+        self._retire.set()
 
 
 class PreviewWorker:
@@ -193,27 +204,37 @@ class PreviewWorker:
     def __init__(self):
         """Keep subprocess creation lazy so a preloaded app never starts a worker."""
         self._lock = Lock()
-        self._process = self._socket = self._scope = self._launch = None
+        self._process = self._socket = self._scope = self._lifecycle = None
 
     def _start(self, scope, deadline):
-        """Wait for any abandoned launch to be reaped before starting another."""
-        if self._launch is not None and not self._launch.done.wait(_remaining(deadline)):
+        """Wait for any previous child to be reaped before starting another."""
+        if self._lifecycle is not None and not self._lifecycle.done.wait(_remaining(deadline)):
             raise TimeoutError
         _remaining(deadline)
-        self._launch = launch = _Launch(deadline)
-        self._socket, self._process = launch.take(deadline)
-        self._launch = None
+        self._lifecycle = None
+        self._lifecycle = lifecycle = _Lifecycle(deadline)
+        self._socket, self._process = lifecycle.take(deadline)
         self._scope = scope
 
-    def _discard(self):
-        """Close the channel, kill and reap the child before releasing its slot."""
-        _stop(self._socket, self._process)
+    def _discard(self, deadline=None):
+        """Retire the child, waiting only if the caller still has a budget."""
         self._socket = self._process = self._scope = None
+        if self._lifecycle is not None:
+            self._lifecycle.retire()
+            if deadline is not None:
+                self._lifecycle.done.wait(max(0, deadline - monotonic()))
 
     def close(self):
-        """Reap the active child without joining an abandoned launcher."""
-        with self._lock:
-            self._discard()
+        """End the active child without a blocking join on a stalled lifecycle."""
+        deadline = monotonic() + preview_runner.DEADLINE_SECONDS
+        if not self._lock.acquire(timeout=preview_runner.DEADLINE_SECONDS):
+            if (lifecycle := self._lifecycle) is not None:
+                lifecycle.retire()
+            return
+        try:
+            self._discard(deadline if self._scope is not None else None)
+        finally:
+            self._lock.release()
 
     def run(self, registry, owner, account, *, include_review=False, after=(0, 0, 0)):
         """Return one verified reply without replaying failed requests."""
@@ -225,7 +246,7 @@ class PreviewWorker:
             stat = registry.path.stat()
             identity = [str(registry.path), owner, account]
             scope = (*identity, stat.st_dev, stat.st_ino, *revision_environment())
-            if self._scope != scope or self._process.poll() is not None:
+            if self._scope != scope:
                 self._discard()
                 _remaining(deadline)
                 self._start(scope, deadline)
@@ -249,7 +270,7 @@ class PreviewWorker:
             raise preview_runner.PreviewError("deadline_exceeded") from None
         except (EOFError, OSError, ValueError, RecursionError):
             code = "deadline_exceeded" if monotonic() >= deadline else "preview_failed"
-            self._discard()
+            self._discard(deadline)
             raise preview_runner.PreviewError(code) from None
         finally:
             self._lock.release()
