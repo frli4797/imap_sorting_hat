@@ -33,12 +33,38 @@ export function createSortingReview({ onSessionExpired }) {
   let confirmation = null;
   let selection = null;
   let pendingPreview = null;
+  let settingsOpen = false;
+  let previewFocus = null;
+  let previewScroll = 0;
   const selectedProposals = new Set();
 
+  preview.addEventListener("focusin", (event) => {
+    previewFocus = event.target;
+  });
+
+  /** Show or hide the current Preview and restore its reading position on return. */
+  function setSettingsOpen(open) {
+    if (open) previewScroll = window.scrollY;
+    settingsOpen = open;
+    preview.hidden = open || !selection;
+    if (preview.hidden) return;
+    const target = previewFocus?.getClientRects().length && !previewFocus.disabled
+      ? previewFocus
+      : document.querySelector("#edit-imap");
+    target.focus({ preventScroll: true });
+    window.scrollTo(0, previewScroll);
+    const bounds = target.getBoundingClientRect();
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  /** Discard Preview results and navigation state when they are invalidated. */
   function clearPreview() {
     pendingPreview?.abort();
     pendingPreview = null;
-    preview.hidden = true;
+    previewFocus = null;
+    previewScroll = 0;
     previewButton.disabled = false;
     previewButton.textContent = "Preview sorting";
     previewStatus.classList.remove("sr-only");
@@ -50,11 +76,12 @@ export function createSortingReview({ onSessionExpired }) {
     moveResults.replaceChildren();
   }
 
+  /** Start with an empty Preview for the newly selected account. */
   function select(account) {
     selection = account;
     clearPreview();
+    preview.hidden = settingsOpen || !account;
     if (!account) return;
-    preview.hidden = false;
     recoverMoves.hidden = !sessionStorage.getItem(operationStorageKey(account.id));
   }
 
@@ -332,5 +359,5 @@ export function createSortingReview({ onSessionExpired }) {
     }
   });
 
-  return { select, settingsChanged };
+  return { select, settingsChanged, setSettingsOpen };
 }

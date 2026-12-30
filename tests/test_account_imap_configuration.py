@@ -704,10 +704,15 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             assert fake_imap.login.call_args.args == ("legacy-0", "legacy-secret-0")
 
             page.get_by_role("button", name="Cancel IMAP edits").click()
+            page.get_by_role("dialog", name="Discard unsaved IMAP edits?").get_by_role(
+                "button", name="Discard edits",
+            ).click()
             expect(password).to_be_hidden()
             edit.click()
             expect(host).to_have_value("source.example.test")
             expect(password).to_have_value("")
+            expect(page.locator('[data-folder-group="destination_folders"]')
+                   .get_by_label("Include subfolders")).not_to_be_checked()
 
             username.fill("slow-attempt")
             password.fill("discard-on-switch")

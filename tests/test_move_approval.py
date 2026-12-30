@@ -618,12 +618,20 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         page.get_by_role("button", name="Account details").click()
         expect(page.get_by_label("IMAP host")).to_be_focused()
         page.get_by_label("New IMAP password").fill("synthetic-browser-password")
+        save_requests = []
+        page.route("**/imap", lambda route: save_requests.append(route))
         page.get_by_role("button", name="Save IMAP settings").click()
+        expect(page.get_by_role("button", name="Back to Preview")).to_be_disabled()
+        expect(page.get_by_role("button", name="Account details")).to_be_disabled()
+        expect(page.get_by_role("button", name="Cancel IMAP edits")).to_be_disabled()
+        assert len(save_requests) == 1
+        save_requests[0].continue_()
+        page.unroute("**/imap")
         expect(page.locator("#preview-status")).to_have_text("Settings changed. Run a new preview.")
         expect(rows).to_have_count(0)
         expect(count).to_have_text("0 selected")
         fixture.apply.assert_not_called()
-        page.get_by_role("button", name="Cancel IMAP edits").click()
+        page.get_by_role("button", name="Back to Preview").click()
         page.get_by_role("button", name="Preview sorting").click()
         invoice_box = invoice.get_by_role("checkbox")
         memo_box = memo.get_by_role("checkbox")
@@ -640,6 +648,107 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         assert page.evaluate("sessionStorage.length") == 0
         fixture.apply.assert_not_called()
         assert mailbox.folders == snapshot
+        browser.close()
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_returns_to_current_preview_from_account_details(approval_fixture, approval_url):
+    """Keep long Preview pages and discard private edits through the shared navigation."""
+    from playwright.sync_api import expect, sync_playwright
+
+    fixture = approval_fixture
+    source = fixture.mailboxes[0].folders["INBOX"]
+    for uid in range(10, 78):
+        source[uid] = message(f"Invoice number {uid}")
+    prepare_model(fixture, 0, include_ambiguous=False, source_only=True)
+    settings(fixture, 0, dry_run=True)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+        page = browser.new_page(viewport={"width": 390, "height": 730})
+        requests = []
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(approval_url)
+        page.get_by_label("Account credential").fill(fixture.tokens[0])
+        page.get_by_role("button", name="Sign in").click()
+        page.get_by_label("Select an account").select_option(fixture.accounts[0].id)
+        page.get_by_role("button", name="Preview sorting").click()
+        previous = page.get_by_role("button", name="Previous page")
+        page.get_by_role("button", name="Next page").click()
+        expect(previous).to_be_enabled()
+
+        proposed = page.get_by_role("button", name="Proposed", exact=False)
+        proposed.click()
+        rows = page.locator("#preview-results > li:visible")
+        expect(rows.nth(19)).to_be_visible()
+        box = rows.nth(17).get_by_role("checkbox")
+        box.check()
+        edit = page.get_by_role("button", name="Account details")
+        back = page.get_by_role("button", name="Back to Preview")
+        host = page.get_by_label("IMAP host")
+        password = page.get_by_label("New IMAP password")
+        dialog = page.get_by_role("dialog", name="Discard unsaved IMAP edits?")
+        start = len(requests)
+
+        for width, exit_button in (
+            (390, back),
+            (768, edit),
+            (1440, page.get_by_role("button", name="Cancel IMAP edits")),
+        ):
+            page.set_viewport_size({"width": width, "height": 730})
+            box.scroll_into_view_if_needed()
+            box.focus()
+            scroll = page.evaluate("window.scrollY")
+            assert scroll > 0
+            # Activate the toggle without the test driver scrolling it into view first.
+            edit.evaluate("(button) => button.click()")
+            expect(edit).to_have_attribute("aria-expanded", "true")
+            expect(back).to_be_in_viewport()
+            expect(host).to_be_focused()
+            expect(rows).to_have_count(0)
+            dry_run = page.get_by_label("Dry-run mode")
+            if width == 768:
+                dry_run.uncheck()
+            else:
+                password.fill("synthetic-draft")
+            exit_button.click()
+            expect(dialog).to_be_visible()
+            cancel = dialog.get_by_role("button", name="Cancel")
+            expect(cancel).to_be_focused()
+            cancel.click()
+            if width == 768:
+                expect(dry_run).not_to_be_checked()
+            else:
+                expect(password).to_have_value("synthetic-draft")
+            exit_button.click()
+            dialog.get_by_role("button", name="Discard edits").click()
+
+            expect(password).to_have_value("")
+            expect(edit).to_have_attribute("aria-expanded", "false")
+            expect(previous).to_be_enabled()
+            expect(proposed).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#selected-count")).to_have_text("1 selected")
+            expect(box).to_be_checked()
+            expect(box).to_be_focused()
+            expect(box).to_be_in_viewport()
+            assert page.evaluate("window.scrollY") == scroll
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+        page.evaluate("window.scrollTo(0, 0)")
+        edit.click()
+        expect(host).to_be_focused()
+        back.click()
+        expect(dialog).to_be_hidden()
+        expect(box).to_be_focused()
+        expect(box).to_be_in_viewport()
+        assert len([url for url in requests[start:] if url.endswith("/imap")]) == 4
+        assert not any("/sorting-preview" in url for url in requests[start:])
+
+        page.get_by_role("button", name="Review selected moves").click()
+        confirmation = page.get_by_role("dialog", name="Confirm selected moves")
+        expect(confirmation.get_by_role("button", name="Confirm and move")).to_be_disabled()
+        confirmation.get_by_role("button", name="Cancel").click()
+        fixture.apply.assert_not_called()
         browser.close()
 
 

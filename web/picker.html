@@ -23,7 +23,7 @@
       <div id="accounts" hidden>
         <label class="sr-only" for="account">Select an account</label>
         <select id="account"></select>
-        <button id="edit-imap" class="link-button" type="button" aria-controls="imap-settings" hidden>Account details</button>
+        <button id="edit-imap" class="link-button" type="button" aria-controls="imap-settings" aria-expanded="false" hidden>Account details</button>
         <button id="sign-out" class="link-button" type="button">Sign out</button>
       </div>
     </div>
@@ -37,6 +37,7 @@
       <button type="submit">Sign in</button>
     </form>
     <section id="imap-settings" hidden aria-labelledby="imap-title">
+      <button type="button" id="back-to-preview">Back to Preview</button>
       <h2 id="imap-title">IMAP settings</h2>
       <dl id="details" hidden>
         <dt>Display name</dt><dd id="display-name"></dd>
@@ -96,6 +97,11 @@
       </form>
       <button type="button" id="cancel-imap">Cancel IMAP edits</button>
       <p id="imap-status" role="status"></p>
+      <dialog id="discard-imap" aria-labelledby="discard-imap-title">
+        <h2 id="discard-imap-title">Discard unsaved IMAP edits?</h2>
+        <button type="button" id="keep-imap-edits" autofocus>Cancel</button>
+        <button type="button" id="discard-imap-edits">Discard edits</button>
+      </dialog>
     </section>
     <section id="preview" aria-labelledby="preview-title" hidden>
       <div class="preview-intro">

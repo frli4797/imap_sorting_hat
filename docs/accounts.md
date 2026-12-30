@@ -49,9 +49,15 @@ or call OpenAI.
 5. Check the folders that the server returns.
 6. Choose **Save IMAP settings** to apply your changes.
 
-If you cancel or switch accounts, the interface removes unsaved changes and the
-password. A host or username change clears the password, test result and folder list.
-This also applies if you restore the original value.
+Choose **Back to Preview**, **Account details**, or **Cancel IMAP edits** to close
+the editor. If you have unsaved edits, choose **Discard edits** to close or
+**Cancel** to keep editing. Discarding clears the password. If you leave without
+saving, Preview keeps its current page, filter and selection. After saving, run a
+new Preview.
+
+Switching accounts clears the editor and Preview. A host or username change clears
+the password, test result and folder list. This also applies if you restore the
+original value.
 
 The folder search shows selectable folders and the destination
 [leaves](configuration.md#folder-selection).

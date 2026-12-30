@@ -100,6 +100,7 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
 #sign-in label, #imap-form > label { display: block; }
 #sign-in input, #imap-form input:not([type="checkbox"]), .folder-entry input:not([type="checkbox"]) { width: 100%; margin-top: 0.375rem; }
 #sign-in button, #imap-settings button { margin-top: 0.625rem; }
+#imap-settings #back-to-preview { margin: 0 0 0.75rem; }
 #status, #imap-settings p, #imap-settings dl { margin-block: 0.75rem; }
 #status:empty, #preview-status:empty, #move-status:empty, #move-results:empty, #imap-status:empty { display: none; }
 #imap-settings dt { font-weight: 650; }

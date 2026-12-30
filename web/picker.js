@@ -19,12 +19,16 @@ function onSessionExpired() {
 }
 
 const sortingReview = createSortingReview({ onSessionExpired });
-const imapSettings = createImapSettings({ onSessionExpired, onSave: sortingReview.settingsChanged });
+const imapSettings = createImapSettings({
+  onSessionExpired,
+  onSave: sortingReview.settingsChanged,
+  onVisibilityChanged: sortingReview.setSettingsOpen,
+});
 
 function showSignIn(message = "") {
-  imapSettings.select(null);
   selection = null;
   sortingReview.select(null);
+  imapSettings.select(null);
   account.replaceChildren();
   accountSection.hidden = true;
   details.hidden = true;
@@ -86,8 +90,8 @@ account.addEventListener("change", async () => {
   const selected = account.value;
   const requested = { id: selected };
   selection = requested;
-  imapSettings.select(null);
   sortingReview.select(null);
+  imapSettings.select(null);
   details.hidden = true;
   statusLine.textContent = "";
   if (!selected) return;
