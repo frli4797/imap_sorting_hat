@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -21,6 +22,13 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
     """Review overlapping UIDs while keeping proposals free of stored message text."""
     fixture = indexed_review_fixture
     alice, bob = fixture.accounts
+    with fixture.registry._connect() as db:
+        db.executemany(
+            """UPDATE index_observations SET first_seen=CASE uid WHEN 1 THEN ? ELSE 'unavailable' END
+               WHERE scope IN (SELECT id FROM index_scopes WHERE owner=?)
+                 AND folder='INBOX' AND uid IN (1, 2)""",
+            ((0, "alice"), (3600, "bob")),
+        )
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
     disk = {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()}
     with fixture.app.test_client() as client:
@@ -39,9 +47,10 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert rows[1]["review"]["sender"] == "private@example.test"
             assert rows[1]["review"]["subject"] == "Invoice"
             assert "private mail body" in rows[1]["review"]["excerpt"]
-            assert rows[1]["review"]["received_at"] == f"2026-12-19T10:30:00+0{index + 1}:00"
-            assert rows[2]["review"]["received_at"] is None
-            assert rows[3]["review"]["received_at"] is None
+            assert rows[1]["review"]["received_at"] is None
+            assert rows[1]["review"]["first_seen"] == f"1970-01-01T0{index}:00:00+00:00"
+            assert rows[2]["review"]["first_seen"] is None
+            assert rows[3]["review"]["first_seen"].endswith("+00:00")
             assert rows[2]["reason"] == "vector_unavailable" and not rows[2].get("proposal_id")
             assert rows[3]["reason"] == "message_read"
             for row, without_review in zip(response.json["decisions"], default.json["decisions"], strict=True):
@@ -61,10 +70,7 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert "private@example.test" not in default.text + history.text + caplog.text
     for mailbox in fixture.mailboxes:
         assert all(readonly for _, readonly in mailbox.selections)
-        assert mailbox.fetches == [
-            ("INBOX", (3, 2, 1), ("FLAGS",)),
-            ("INBOX", (3, 2, 1), ("FLAGS", "INTERNALDATE")),
-        ]
+        assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))] * 2
         assert not mailbox.native_moves
     fixture.embeddings.assert_not_called()
     assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots
@@ -119,20 +125,26 @@ def test_indexed_review_hides_only_the_confirmed_absent_copy(indexed_review_fixt
     with fixture.app.test_client() as client:
         before = review(client)
         source = before["decisions"][-1]
-        assert source["uid"] == 1 and source["confidence"] == 0.93 and source["review"]["received_at"]
+        assert source["uid"] == 1 and source["confidence"] == 0.93
+        assert source["review"]["received_at"] is None
+        source_first_seen = source["review"]["first_seen"]
+        assert source_first_seen.endswith("+00:00")
         moved = approve(client, fixture, before, [source["proposal_id"]])
         assert moved.status_code == 200 and moved.json["items"][0]["status"] == "applied"
         destination_uid = moved.json["items"][0]["destination_uid"]
 
         after = review(client)
-        for absent in (0, 1):
+        destination_times = []
+        for _ in range(2):
             stale = next(row for row in after["decisions"] if (row["source_folder"], row["uid"]) == ("INBOX", 1))
             assert stale["reason"] == "message_unavailable" and stale["confidence"] is None
-            assert stale["review"]["received_at"] is None and "proposal_id" not in stale
+            assert stale["review"]["first_seen"] == source_first_seen and "proposal_id" not in stale
             assert run_pass(fixture.registry, account, fixture.mailboxes[0], owner="alice")["status"] == "complete"
             previous, after = after, review(client)
-            assert any(row["source_folder"] == source["destination"] and row["uid"] == destination_uid
-                       for row in after["decisions"])
+            destination = next(row for row in after["decisions"]
+                               if (row["source_folder"], row["uid"]) == (source["destination"], destination_uid))
+            destination_times.append(destination["review"]["first_seen"])
+        assert destination_times[0] == destination_times[1] and destination_times[0] > source_first_seen
         assert all((row["source_folder"], row["uid"]) != ("INBOX", 1) for row in after["decisions"])
         assert after["counts"]["examined"] == previous["counts"]["examined"] - 1
         assert after["counts"]["skipped"] == previous["counts"]["skipped"] - 1
@@ -141,51 +153,6 @@ def test_indexed_review_hides_only_the_confirmed_absent_copy(indexed_review_fixt
                 """SELECT o.absent FROM index_observations o JOIN index_scopes s ON s.id=o.scope
                    WHERE s.owner='alice' AND o.folder='INBOX' AND o.uid=1""",
             ).fetchone() == (2,)
-
-
-def test_indexed_review_uses_flags_when_optional_date_is_invalid(indexed_review_fixture, monkeypatch):
-    """Separate an omitted FLAGS field from a valid empty flag list."""
-    from imapclient.response_parser import parse_fetch_response
-
-    fixture = indexed_review_fixture
-
-    def fetch(uids, fields):
-        assert uids == [3, 2, 1] and fields == ["FLAGS", "INTERNALDATE"]
-        assert fixture.clients["alice.example.test"].normalise_times is False
-        return parse_fetch_response([
-            b'1 (UID 1 FLAGS () INTERNALDATE "invalid")',
-            b'2 (UID 2 INTERNALDATE "19-Dec-2026 10:30:00 +0100")',
-            b'3 (UID 3 FLAGS (\\Seen) INTERNALDATE "19-Dec-2026 10:30:00 -0530")',
-        ], normalise_times=False)
-
-    monkeypatch.setattr(fixture.clients["alice.example.test"], "fetch", fetch)
-    with fixture.app.test_client() as client:
-        response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0], include_review=True)
-    assert response.status_code == 200
-    rows = {row["uid"]: row for row in response.json["decisions"]}
-    assert rows[1]["proposal_id"] and rows[1]["review"]["received_at"] is None
-    assert rows[2]["reason"] == "message_unavailable" and rows[2]["review"]["received_at"] is None
-    assert rows[3]["reason"] == "message_read"
-    assert rows[3]["review"]["received_at"] == "2026-12-19T10:30:00-05:30"
-
-
-def test_indexed_review_rejects_unparseable_metadata_reply(indexed_review_fixture):
-    """Report a sanitized read failure when IMAPClient cannot parse the reply."""
-    from imapclient.response_parser import parse_fetch_response
-
-    fixture = indexed_review_fixture
-    fetch = fixture.clients["alice.example.test"].fetch
-    fetch.side_effect = lambda *args: parse_fetch_response(
-        [b'1 (UID 1 FLAGS () INTERNALDATE 123)'], normalise_times=False,
-    )
-    with fixture.app.test_client() as client:
-        response = request_preview(client, fixture.accounts[0].id, fixture.tokens[0], include_review=True)
-    assert response.status_code == 502 and response.json["code"] == "mailbox_read_failed"
-    fetch.assert_called_once_with([3, 2, 1], ["FLAGS", "INTERNALDATE"])
-    with fixture.registry._connect(read_only=True) as db:
-        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
-        assert db.execute("SELECT COUNT(*) FROM sorting_proposals").fetchone() == (0,)
-    assert not fixture.mailboxes[0].native_moves
 
 
 def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixture, monkeypatch):
@@ -232,14 +199,14 @@ def test_indexed_preview_rejects_uidvalidity_change_during_flag_read(indexed_rev
     mailbox = fixture.mailboxes[0]
     account, token = fixture.accounts[0].id, fixture.tokens[0]
     snapshot = deepcopy(mailbox.folders)
-    fetch = mailbox.fetch
+    get_flags = mailbox.get_flags
 
-    def change_generation(uids, fields):
-        """Return metadata from the original generation before changing UIDVALIDITY."""
-        reply = fetch(uids, fields)
+    def change_generation(uids):
+        """Return flags from the original generation before changing UIDVALIDITY."""
+        flags = get_flags(uids)
         if mailbox.selected_folder == "INBOX":
             mailbox.generations["INBOX"] += 1
-        return reply
+        return flags
 
     def record_counts():
         """Count durable Preview and proposal rows before and after the failed request."""
@@ -255,11 +222,11 @@ def test_indexed_preview_rejects_uidvalidity_change_during_flag_read(indexed_rev
         assert baseline.json["counts"]["proposed"] == 1
         before = record_counts()
         mailbox.fetches.clear()
-        monkeypatch.setattr(fixture.clients["alice.example.test"], "fetch", change_generation)
-        rejected = request_preview(client, account, token, include_review=True)
+        monkeypatch.setattr(fixture.clients["alice.example.test"], "get_flags", change_generation)
+        rejected = request_preview(client, account, token)
     assert rejected.status_code == 502 and rejected.json["code"] == "uidvalidity_unavailable"
     assert record_counts() == before
-    assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS", "INTERNALDATE"))]
+    assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))]
     assert mailbox.selections and all(readonly for _, readonly in mailbox.selections)
     assert mailbox.folders == snapshot and not mailbox.native_moves
     fixture.embeddings.assert_not_called()
@@ -427,7 +394,14 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
                 page.set_viewport_size({"width": width, "height": 844})
                 expect(skipped.locator(".row-score")).to_have_text("Not scored")
                 expect(skipped.locator(".row-details")).to_contain_text("Confidence: Not scored")
-                expect(proposed.locator("time")).to_have_attribute("datetime", "2026-12-19T10:30:00+02:00")
+                expect(proposed.locator("time")).to_have_attribute("datetime", re.compile(r"T.*\+00:00$"))
+                expect(proposed.locator("time")).to_have_attribute("aria-label", re.compile("^First seen "))
+                expect(skipped.locator(".row-details")).to_contain_text("First seen")
+                if width <= 1020:
+                    expect(proposed.locator(".row-time-label")).to_have_text("First seen")
+                    expect(proposed.locator(".row-time-label")).to_be_visible()
+                else:
+                    expect(page.locator(".inbox-head").get_by_text("First seen")).to_be_visible()
                 expect(proposed.locator(".row-score meter")).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             assert page.evaluate("""async () => {

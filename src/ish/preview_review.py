@@ -61,12 +61,11 @@ def _excerpt(raw_message: bytes) -> str | None:
     return None
 
 
-def _received_at(internal_date, *, preserve_offset=False) -> str | None:
-    """Serialize a server-supplied received time when its offset is known."""
+def _received_at(internal_date) -> str | None:
+    """Express a server-supplied received time in UTC if its offset is known."""
     try:
         if isinstance(internal_date, datetime) and internal_date.utcoffset() is not None:
-            value = internal_date if preserve_offset else internal_date.astimezone(timezone.utc)
-            return value.isoformat(timespec="seconds")
+            return internal_date.astimezone(timezone.utc).isoformat(timespec="seconds")
     except (OverflowError, ValueError):
         pass
     return None

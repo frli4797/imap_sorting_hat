@@ -156,7 +156,7 @@ Page changes, refreshes and account changes clear the selection.
 Check the coverage status before interpreting an empty page.
 A partial or stale index can omit messages.
 Preview removes a copy from the list after two verified checks find it absent.
-The received time comes from the mail server and can be unavailable.
+**First seen** shows when ISH first indexed the copy in its current folder.
 
 ### Update an existing account
 

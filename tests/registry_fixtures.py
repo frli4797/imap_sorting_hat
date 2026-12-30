@@ -162,7 +162,6 @@ class ApprovalMailbox(PreviewMailbox):
         super().__init__(source.folders, source.generation)
         self.generations = {folder: source.generation for folder in self.folders}
         self.high_water = {}
-        self.received_times = {}
         self.use_uid = True
         self.move_capable = True
         self.native_moves = []
@@ -199,14 +198,10 @@ class ApprovalMailbox(PreviewMailbox):
                 return {uid: {b"RFC822.SIZE": len(raw[BODY_KEY])}
                         for uid, raw in parts.items()}
             return parts
-        if data in (["FLAGS"], ["FLAGS", "INTERNALDATE"]):
+        if data == ["FLAGS"]:
             self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
-            dates = self.received_times.get(self.selected_folder, {})
             return {
-                uid: {
-                    b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags),
-                    **({b"INTERNALDATE": dates[uid]} if "INTERNALDATE" in data and uid in dates else {}),
-                }
+                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}
                 for uid in uids if uid in self.folders[self.selected_folder]
             }
         return super().fetch(uids, data)
@@ -464,10 +459,6 @@ def indexed_review_fixture(imported_moves):
     fixture = imported_moves
     for index, mailbox in enumerate(fixture.mailboxes):
         mailbox.folders["INBOX"][2] = message("Ambiguous", [b"\\Flagged"])
-        mailbox.received_times["INBOX"] = {
-            1: datetime(2026, 12, 19, 10, 30, tzinfo=timezone(timedelta(hours=1 + index))),
-            2: datetime(2026, 12, 19, 10, 30),
-        }
         prepare_model(fixture, index, include_ambiguous=False, source_only=True)
     return fixture
 

@@ -21,7 +21,7 @@ const reasons = {
   training_destinations_changed: "Training destinations changed",
   training_generation_changed: "Training folder identity changed",
 };
-const receivedTime = new Intl.DateTimeFormat(undefined, {
+const firstSeenTime = new Intl.DateTimeFormat(undefined, {
   year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
 });
 const shortTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -49,7 +49,7 @@ function messageContext(item, date) {
   sender.dir = "auto";
   context.append(
     sender,
-    messageLine("p", `Received: ${date ? receivedTime.format(date) : "time unavailable"}`),
+    messageLine("p", `First seen: ${date ? firstSeenTime.format(date) : "unavailable"}`),
   );
   return context;
 }
@@ -60,8 +60,8 @@ function messageExcerpt(item) {
   return excerpt;
 }
 
-function messageDate(item) {
-  const date = new Date(item.review?.received_at || "");
+function firstSeenDate(item) {
+  const date = new Date(item.review?.first_seen || "");
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
@@ -80,7 +80,7 @@ export function messageRow(item, index, onSelectionChange) {
   const subject = review.subject || "(No subject)";
   const sender = review.sender || "Sender unavailable";
   const address = sender.match(/^(.+?)\s*<([^<>]+)>$/);
-  const date = messageDate(item);
+  const date = firstSeenDate(item);
 
   const selectionCell = document.createElement("div");
   selectionCell.className = "row-select";
@@ -113,16 +113,19 @@ export function messageRow(item, index, onSelectionChange) {
   snippet.dir = "auto";
   subjectCell.append(title, snippet);
 
-  const received = document.createElement("div");
-  received.className = "row-time";
+  const firstSeen = document.createElement("div");
+  firstSeen.className = "row-time";
+  const timeLabel = messageLine("span", "First seen", "row-time-label");
+  timeLabel.setAttribute("aria-hidden", "true");
+  firstSeen.append(timeLabel);
   if (date) {
     const time = document.createElement("time");
-    time.dateTime = review.received_at;
-    time.setAttribute("aria-label", `Received ${receivedTime.format(date)}`);
-    time.append(messageLine("strong", shortTime.format(date)), messageLine("span", shortDate.format(date), "received-date"));
-    received.append(time);
+    time.dateTime = review.first_seen;
+    time.setAttribute("aria-label", `First seen ${firstSeenTime.format(date)}`);
+    time.append(messageLine("strong", shortTime.format(date)), messageLine("span", shortDate.format(date), "first-seen-date"));
+    firstSeen.append(time);
   } else {
-    received.append("Time unavailable");
+    firstSeen.append(messageLine("span", "First seen ", "sr-only"), "Unavailable");
   }
 
   const destination = document.createElement("div");
@@ -165,7 +168,7 @@ export function messageRow(item, index, onSelectionChange) {
     toggle.setAttribute("aria-expanded", String(!extra.hidden));
   });
 
-  line.append(selectionCell, from, subjectCell, received, destination, confidence, toggle);
+  line.append(selectionCell, from, subjectCell, firstSeen, destination, confidence, toggle);
   row.append(line, extra);
   return row;
 }
@@ -175,7 +178,7 @@ export function confirmationItem(item) {
   const row = document.createElement("li");
   row.append(
     messageLine("h3", item.review?.subject || "(No subject)"),
-    messageContext(item, messageDate(item)),
+    messageContext(item, firstSeenDate(item)),
     messageLine("p", `${item.source_folder} → ${item.destination}`, "confirm-destination"),
     messageLine("p", `Confidence: ${confidenceText(item)}`),
   );

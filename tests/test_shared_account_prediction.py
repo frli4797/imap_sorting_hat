@@ -160,7 +160,7 @@ def test_preview_pages_unreadable_gaps_and_keeps_legacy_index_readable(tmp_path,
         parts = fetch(uids, fields)
         if fields == ["RFC822.SIZE"] and 1 in uids:
             parts[1][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
-        if fields not in (["RFC822.SIZE"], ["FLAGS", "INTERNALDATE"]):
+        if fields != ["RFC822.SIZE"]:
             parts.pop(2, None)
         return parts
 
