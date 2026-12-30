@@ -20,13 +20,12 @@ The [roadmap](roadmap.md) owns priorities and remaining work.
 
 The deployed version can differ from `main`. Use [Operator evidence](codex-playbook.md#operator-evidence) to test assumptions about real workloads and failures.
 The Operator agent cannot exercise the human operator's authority over deployments, recovery or spending.
-The Architect assesses coupling and maintainability. The Enterprise Architect weighs complexity trends against business value.
 Historical measurements supplement the developer's exact PR comparison. They add no review gate.
 
 Use the [developer implementation contract](codex-playbook.md#developer-implementation-contract) for proposals and PR reviews.
 Separate correctness and complexity reviews help catch different failures before they become expensive to fix.
-The Architect checks behavior and recovery. The Enterprise Architect challenges unnecessary responsibilities, state and test complexity.
-Each assigned reviewer assesses the same revision independently. Run reviews in parallel when practical.
+The Architect checks behavior, recovery, coupling and maintainability.
+The Enterprise Architect weighs complexity against business value and challenges unnecessary responsibilities, state and test complexity.
 
 Reviewers should identify the affected decision, show evidence of the gap and recommend the smallest change that resolves it.
 Routine implementation choices within the agreed design remain with the Architect and developers.
@@ -34,7 +33,7 @@ Routine implementation choices within the agreed design remain with the Architec
 ### Review tiers
 
 **Maintainer-approved trial, 2026-12-30.** Apply these tiers to the first ten PRs merged into `main` after [#89](https://github.com/frli4797/imap_sorting_hat/pull/89).
-The trial temporarily replaces the requirement for two architecture approvals on every PR.
+Only eligible Small and Standard PRs can use fewer than two architecture reviewers.
 Independent reviews caught training label loss and misleading confirmation details in [#88](https://github.com/frli4797/imap_sorting_hat/pull/88).
 Routine edits can require the same coordination with fewer distinct risks.
 Use risk and affected responsibilities to select reviewers. Line counts alone cannot establish safety.
@@ -42,7 +41,7 @@ Use risk and affected responsibilities to select reviewers. Line counts alone ca
 | Tier | Scope | Before implementation | Independent approval of the final revision |
 | --- | --- | --- | --- |
 | Small | Documentation corrections, routine version updates, isolated test improvements or mechanical cleanup without behavior changes | Record scope and verification plan. | One qualified reviewer, usually the Architect. |
-| Standard | Local fixes, contained UI changes or refactoring within established boundaries | Ask the Architect to review design choices when needed. | Architect and independent QA for applicable behavioral risks. Involve the Enterprise Architect for design or complexity concerns. |
+| Standard | Local fixes, contained UI changes or refactoring within established boundaries | Ask the Architect to review design choices when needed. | Architect and independent QA for applicable behavioral risks. Add the Enterprise Architect for design or complexity concerns. |
 | Significant | Any trigger below | Both the Architect and Enterprise Architect must approve the same brief independently. | Both architecture reviewers and all applicable independent QA. |
 
 Use Significant for changes to any of the following areas.
