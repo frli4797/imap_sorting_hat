@@ -28,6 +28,8 @@ def test_public_pass_rebuilds_an_allowlisted_result():
     assert result["decisions"] == {"low_confidence": 2, "other": 1}
     assert result["moves"] == {"applied": 1, "outcome_unknown": 1}
     assert "private" not in json.dumps(result)
+    issues = public_pass("index", {"status": "partial", "issues": ["index_message_too_large", "private"]}, 1)
+    assert issues["issues"] == ["index_message_too_large", "other"]
 
 
 def test_lost_result_has_no_fabricated_work_and_idle_logs_are_bounded(monkeypatch, capsys):
