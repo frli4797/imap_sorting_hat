@@ -835,7 +835,7 @@ See [offline validation](development.md#check-the-picker-assets).
 Since [#58](https://github.com/frli4797/imap_sorting_hat/pull/58), Preview and automatic sorting share the mailbox index and published account model.
 The earlier Preview trained on a small sample and could give a different answer for the same message.
 
-Both paths use the same prediction service, latest compatible publication, thresholds and destination checks.
+Both paths use the same prediction service, latest compatible publication and thresholds.
 They require a verified vector for the exact input and active profile within the same owner, account and mailbox.
 For the same eligible message and account state, both return the same destination, confidence and decision reason.
 Preview never trains a temporary model or requests embeddings. The authorized indexer fills missing vectors.
@@ -853,7 +853,11 @@ Let users [correct training labels](#change-historical-labels-without-moving-mai
 
 ## Separate prediction from permission to move
 
-Preview uses read-only IMAP for metadata and stores expiring proposals.
+Preview stores expiring proposals based on the index. It does not open credentials or connect to IMAP.
+This keeps loading, refreshing and paging independent of mailbox latency.
+Stored folder discovery does not establish current availability, unread state or permission.
+Ordinary index discovery records the source policy separately from the training destination policy.
+Older source discovery records need one successful discovery under the new rule.
 [#30](https://github.com/frli4797/imap_sorting_hat/pull/30) · [#36](https://github.com/frli4797/imap_sorting_hat/pull/36)
 
 Manual approval covers only the selected proposals. Automatic dispatch requires the [account and daemon permissions](#make-the-configuration-cutover-explicit).

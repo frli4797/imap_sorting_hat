@@ -87,7 +87,7 @@ fields. If you send a password, include the current `revision` from GET. A missi
 malformed revision with a password returns 400. A stale revision returns 409 before
 login.
 
-Both checks use the same host restrictions as preview and approval. Each has a 12-second
+Both checks use the same host restrictions as approval. Each has a 12-second
 limit. Neither fetches messages or calls OpenAI.
 
 [YAML import](migration.md#import-settings-into-the-account-registry),
@@ -99,7 +99,8 @@ Embedding key rotation advances the revision and invalidates earlier proposals.
 
 Send `POST /v1/accounts/{id}/sorting-preview` with `{}` for an imported account.
 Preview reads the account index and uses the latest compatible published model.
-With a model ready, it checks folder identity, message presence and flags through read-only IMAP.
+Preview makes no IMAP or provider requests and opens no credentials.
+Current availability and flags are unknown. A suggestion carries no permission to move.
 
 | Response field | Contents |
 | --- | --- |
@@ -108,7 +109,8 @@ With a model ready, it checks folder identity, message presence and flags throug
 | `decisions` | Source folder, UIDVALIDITY, UID, destination, confidence and reason |
 | `model_status`, `model_publication` | Prediction availability and the publication ID when ready |
 | `training` | Published training counts, fit and evaluation counts by folder, and publication time |
-| `coverage` | Folder status, last recorded complete scan and whether this page checked its live UID namespace |
+| `coverage` | Folder status and last recorded complete scan. `live_checked` is false. |
+| `manual_effective_dry_run` | Whether account or server dry-run settings block manual moves at preview time |
 | `next_after` | Cursor for the next page, or null at the end |
 | `limit_reached` | Reserved compatibility field. Use the cursor and coverage to interpret this page. |
 | `preview_id`, `expires_at` | Preview ID and expiry time in Unix seconds |
@@ -119,6 +121,7 @@ Each request reads the current index.
 Refresh after indexing or mailbox changes to start from the first page.
 
 A skipped item has a null destination.
+One verified absence yields `index_presence_uncertain`. Two verified absences omit the row.
 
 | Vector reason | Meaning |
 | --- | --- |
@@ -130,6 +133,7 @@ Check coverage before treating the index as complete.
 Coverage stays partial while either scan cursor trails the verified mailbox range.
 The last complete scan time stays unchanged until both cursors reach that range with no gaps.
 Preview pages cover listed folders in their indexed UID generation.
+Source suggestions require a successful discovery for the current source, destination and ignore selections.
 Use the training tools to inspect retained examples from earlier generations.
 
 Each proposed move has a `proposal_id`. Keep the preview and proposal IDs for approval.

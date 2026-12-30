@@ -15,10 +15,10 @@ from uuid import uuid4
 import pytest
 from werkzeug.serving import make_server
 
-from registry_fixtures import approve, import_account, prepare_model, request_preview
+from registry_fixtures import approve, import_account, index_sources, prepare_model, request_preview, settings
 
 
-def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, caplog):
+def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, caplog, monkeypatch):
     """Review overlapping UIDs while keeping proposals free of stored message text."""
     fixture = indexed_review_fixture
     alice, bob = fixture.accounts
@@ -29,6 +29,11 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
                  AND folder='INBOX' AND uid IN (1, 2)""",
             ((0, "alice"), (3600, "bob")),
         )
+    def unexpected_credentials(*args, **kwargs):
+        raise AssertionError("Indexed Preview must not open credentials")
+
+    monkeypatch.setattr("ish.account_configuration.CredentialProvider.open", unexpected_credentials)
+    fixture.imap_factory.reset_mock()
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
     disk = {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()}
     with fixture.app.test_client() as client:
@@ -39,6 +44,8 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             response = request_preview(client, account.id, token, include_review=True)
             assert response.status_code == default.status_code == 200
             assert response.headers["Cache-Control"] == "no-store"
+            assert response.json["manual_effective_dry_run"] is False
+            assert all(not folder["live_checked"] for folder in response.json["coverage"])
             assert response.json["counts"] == {"examined": 3, "proposed": 1, "skipped": 2}
             assert response.json["model_publication"] == default.json["model_publication"]
             rows = {row["uid"]: row for row in response.json["decisions"]}
@@ -52,7 +59,7 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert rows[2]["review"]["first_seen"] is None
             assert rows[3]["review"]["first_seen"].endswith("+00:00")
             assert rows[2]["reason"] == "vector_unavailable" and not rows[2].get("proposal_id")
-            assert rows[3]["reason"] == "message_read"
+            assert rows[3]["reason"] == "vector_unavailable"
             for row, without_review in zip(response.json["decisions"], default.json["decisions"], strict=True):
                 assert "review" not in without_review
                 assert (row["uid"], row["destination"], row["confidence"], row["reason"]) == (
@@ -70,11 +77,84 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert "private@example.test" not in default.text + history.text + caplog.text
     for mailbox in fixture.mailboxes:
         assert all(readonly for _, readonly in mailbox.selections)
-        assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))] * 2
+        assert not mailbox.fetches
         assert not mailbox.native_moves
+    fixture.imap_factory.assert_not_called()
     fixture.embeddings.assert_not_called()
     assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots
     assert {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()} == disk
+
+
+def test_source_discovery_survives_restart_and_operational_edits(indexed_review_fixture, monkeypatch):
+    """Require successful source discovery for legacy stamps and source edits."""
+    from ish.account_configuration import AccountConfigurationService
+    from ish.account_registry import AccountRegistry
+    from ish.index_library import destination_policy
+    from test_account_indexing import run_pass
+
+    fixture = indexed_review_fixture
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+
+    def review(client, *, proposed):
+        response = request_preview(client, account, token, include_review=True)
+        assert response.status_code == 200 and response.json["model_status"] == "ready"
+        assert response.json["counts"]["proposed"] == proposed
+        return response.json
+
+    with fixture.app.test_client() as client:
+        before = review(client, proposed=1)
+        snapshot = AccountConfigurationService(fixture.registry).resolve("alice", account)
+        with fixture.registry._connect() as db:
+            db.execute(
+                """UPDATE index_folders SET revision=? WHERE name='INBOX' AND
+                   scope IN (SELECT id FROM index_scopes WHERE owner='alice' AND account=?)""",
+                (destination_policy(snapshot.values), account),
+            )
+        legacy = review(client, proposed=0)
+        assert {row["reason"] for row in legacy["decisions"]} == {"index_stale"}
+        index_sources(fixture, 0)
+        review(client, proposed=1)
+
+        settings(fixture, 0, source_folders=[{"name": "INBOX", "include_subfolders": False}])
+        mailbox = fixture.mailboxes[0]
+        with monkeypatch.context() as failed:
+            failed.setattr(mailbox, "list_folders", lambda: [])
+            restarted = AccountRegistry(fixture.registry.path)
+            assert run_pass(restarted, account, mailbox, owner="alice")["status"] == "discovery_failed"
+        waiting = review(client, proposed=0)
+        assert waiting["coverage"][0]["status"] == "stale"
+        settings(fixture, 0, source_folders=[{"name": "INBOX", "include_subfolders": True}])
+        reverted = review(client, proposed=0)
+        assert reverted["coverage"][0]["status"] == "stale"
+        index_sources(fixture, 0)
+        settings(fixture, 0, dry_run=True, poll_interval_seconds=45)
+        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.5")
+        after = review(client, proposed=1)
+        assert after["model_publication"] == waiting["model_publication"] == before["model_publication"]
+        assert after["manual_effective_dry_run"]
+
+
+def test_preview_rejects_configuration_change_between_model_and_vector_reads(indexed_review_fixture, monkeypatch):
+    """A model loaded before a settings update cannot publish a stale suggestion."""
+    from ish import indexed_preview
+
+    fixture = indexed_review_fixture
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    load_model = indexed_preview.load_model
+
+    def change_settings(*args):
+        model = load_model(*args)
+        settings(fixture, 0, dry_run=True)
+        return model
+
+    monkeypatch.setattr(indexed_preview, "load_model", change_settings)
+    fixture.imap_factory.reset_mock()
+    with fixture.app.test_client() as client:
+        response = request_preview(client, account, token)
+    assert response.status_code == 409 and response.json["code"] == "configuration_changed"
+    with fixture.registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
+    fixture.imap_factory.assert_not_called()
 
 
 def test_indexed_review_truncates_display_text_without_changing_decisions(imported_moves):
@@ -134,16 +214,24 @@ def test_indexed_review_hides_only_the_confirmed_absent_copy(indexed_review_fixt
         destination_uid = moved.json["items"][0]["destination_uid"]
 
         after = review(client)
+        old_copy = next(row for row in after["decisions"] if (row["source_folder"], row["uid"]) == ("INBOX", 1))
+        assert old_copy["proposal_id"] and old_copy["review"]["first_seen"] == source_first_seen
+        duplicate = approve(client, fixture, after, [old_copy["proposal_id"]], "duplicate")
+        assert duplicate.status_code == 409 and duplicate.json["code"] == "already_dispatched"
+
         destination_times = []
-        for _ in range(2):
-            stale = next(row for row in after["decisions"] if (row["source_folder"], row["uid"]) == ("INBOX", 1))
-            assert stale["reason"] == "message_unavailable" and stale["confidence"] is None
-            assert stale["review"]["first_seen"] == source_first_seen and "proposal_id" not in stale
+        for pass_number in (1, 2):
             assert run_pass(fixture.registry, account, fixture.mailboxes[0], owner="alice")["status"] == "complete"
             previous, after = after, review(client)
             destination = next(row for row in after["decisions"]
                                if (row["source_folder"], row["uid"]) == (source["destination"], destination_uid))
+            assert destination["reason"] == "outside_sources" and "proposal_id" not in destination
             destination_times.append(destination["review"]["first_seen"])
+            if pass_number == 1:
+                uncertain = next(row for row in after["decisions"]
+                                 if (row["source_folder"], row["uid"]) == ("INBOX", 1))
+                assert uncertain["reason"] == "index_presence_uncertain" and uncertain["confidence"] is None
+                assert uncertain["review"]["first_seen"] == source_first_seen and "proposal_id" not in uncertain
         assert destination_times[0] == destination_times[1] and destination_times[0] > source_first_seen
         assert all((row["source_folder"], row["uid"]) != ("INBOX", 1) for row in after["decisions"])
         assert after["counts"]["examined"] == previous["counts"]["examined"] - 1
@@ -193,42 +281,25 @@ def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixtu
             assert "proposal_id" not in skipped
 
 
-def test_indexed_preview_rejects_uidvalidity_change_during_flag_read(indexed_review_fixture, monkeypatch):
-    """Discard the whole Preview if the source generation changes during metadata access."""
+def test_preview_uses_indexed_generation_and_approval_rechecks_live_generation(indexed_review_fixture):
+    """Show an indexed suggestion even when the mailbox generation changed after discovery."""
     fixture = indexed_review_fixture
     mailbox = fixture.mailboxes[0]
     account, token = fixture.accounts[0].id, fixture.tokens[0]
-    snapshot = deepcopy(mailbox.folders)
-    get_flags = mailbox.get_flags
-
-    def change_generation(uids):
-        """Return flags from the original generation before changing UIDVALIDITY."""
-        flags = get_flags(uids)
-        if mailbox.selected_folder == "INBOX":
-            mailbox.generations["INBOX"] += 1
-        return flags
-
-    def record_counts():
-        """Count durable Preview and proposal rows before and after the failed request."""
-        with fixture.registry._connect(read_only=True) as db:
-            return (
-                db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone()[0],
-                db.execute("SELECT COUNT(*) FROM sorting_proposals").fetchone()[0],
-            )
-
+    original_generation = mailbox.generations["INBOX"]
+    mailbox.generations["INBOX"] += 1
+    fixture.imap_factory.reset_mock()
     with fixture.app.test_client() as client:
-        baseline = request_preview(client, account, token)
-        assert baseline.status_code == 200
-        assert baseline.json["counts"]["proposed"] == 1
-        before = record_counts()
-        mailbox.fetches.clear()
-        monkeypatch.setattr(fixture.clients["alice.example.test"], "get_flags", change_generation)
-        rejected = request_preview(client, account, token)
-    assert rejected.status_code == 502 and rejected.json["code"] == "uidvalidity_unavailable"
-    assert record_counts() == before
-    assert mailbox.fetches == [("INBOX", (3, 2, 1), ("FLAGS",))]
-    assert mailbox.selections and all(readonly for _, readonly in mailbox.selections)
-    assert mailbox.folders == snapshot and not mailbox.native_moves
+        response = request_preview(client, account, token, include_review=True)
+        assert response.status_code == 200
+        proposal, = [row for row in response.json["decisions"] if row.get("proposal_id")]
+        assert proposal["uidvalidity"] == original_generation
+        fixture.imap_factory.assert_not_called()
+        result = approve(client, fixture, response.json, [proposal["proposal_id"]]).json
+        assert [(row["status"], row["reason"]) for row in result["items"]] == [
+            ("stale", "source_generation_changed"),
+        ]
+    assert not mailbox.native_moves
     fixture.embeddings.assert_not_called()
 
 
@@ -360,6 +431,7 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
         return preview_account(registry, owner, account, **kwargs)
 
     fixture.runner.side_effect = slow_preview
+    fixture.imap_factory.reset_mock()
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
     try:
         with sync_playwright() as playwright:
@@ -374,7 +446,7 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
             preview = page.locator("#preview-button")
             status = page.locator("#preview-status")
             picker.select_option(first.id)
-            expect(page.get_by_text("Preview shows indexed mail", exact=False)).to_be_visible()
+            expect(page.get_by_text("Preview shows indexed suggestions", exact=False)).to_be_visible()
             preview.click()
             assert waiting.wait(timeout=5)
             expect(status).to_have_text("Running read-only preview…")
@@ -434,8 +506,8 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
                 for uid in (1, 2):
                     inbox[uid].flags.add(b"\\Seen")
                 preview.click()
-                expect(status).to_contain_text("3 examined · 0 proposed · 3 skipped.")
-                expect(page.get_by_role("checkbox")).to_have_count(0)
+                expect(status).to_contain_text("3 examined · 1 proposed · 2 skipped.")
+                expect(page.get_by_role("checkbox")).to_have_count(1)
             finally:
                 for uid in (1, 2):
                     inbox[uid].flags.discard(b"\\Seen")
@@ -447,4 +519,5 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
             browser.close()
     finally:
         release.set()
+    fixture.imap_factory.assert_not_called()
     assert [mailbox.folders for mailbox in fixture.mailboxes] == snapshots

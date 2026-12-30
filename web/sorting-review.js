@@ -25,6 +25,7 @@ export function createSortingReview({ onSessionExpired }) {
   const moveResults = document.querySelector("#move-results");
   const confirmMoves = document.querySelector("#confirm-moves");
   const confirmCount = document.querySelector("#confirm-count");
+  const confirmDryRun = document.querySelector("#confirm-dry-run");
   const confirmList = document.querySelector("#confirm-list");
   const cancelMoves = document.querySelector("#cancel-moves");
   const applyMoves = document.querySelector("#apply-moves");
@@ -100,7 +101,7 @@ export function createSortingReview({ onSessionExpired }) {
       const { examined, proposed, skipped } = result.counts;
       let summary = examined
         ? `${examined} examined · ${proposed} proposed · ${skipped} skipped.`
-        : result.coverage ? "No indexed messages on this page." : "No unread messages found in the preview.";
+        : "No indexed messages on this page.";
       if (result.coverage) {
         const stale = result.coverage.some((folder) => folder.status === "stale");
         const partial = !result.coverage.length || result.coverage.some((folder) => folder.status === "partial");
@@ -112,8 +113,7 @@ export function createSortingReview({ onSessionExpired }) {
           const scan = folder.last_success_at
             ? new Date(folder.last_success_at).toLocaleString()
             : "No complete scan recorded";
-          const verified = folder.live_checked ? "Live folder checked" : "From index";
-          row.textContent = `${folder.folder} · ${folder.status} · ${scan} · ${verified}`;
+          row.textContent = `${folder.folder} · ${folder.status} · ${scan} · From index`;
           return row;
         }));
         if (result.model_status !== "ready") {
@@ -212,7 +212,14 @@ export function createSortingReview({ onSessionExpired }) {
     const items = latestPreview.decisions.filter((item) => selectedProposals.has(item.proposal_id));
     if (!items.length) return;
     confirmation = { selection, previewId: latestPreview.preview_id, ids: items.map((item) => item.proposal_id) };
-    confirmCount.textContent = `Move ${items.length} selected message(s) in ${selection.display_name}?`;
+    const dryRun = latestPreview.manual_effective_dry_run === true;
+    applyMoves.disabled = dryRun;
+    confirmDryRun.hidden = !dryRun;
+    if (dryRun) applyMoves.setAttribute("aria-describedby", confirmDryRun.id);
+    else applyMoves.removeAttribute("aria-describedby");
+    confirmCount.textContent = dryRun
+      ? `Review ${items.length} selected suggestion(s) in ${selection.display_name}.`
+      : `Move ${items.length} selected message(s) in ${selection.display_name}?`;
     confirmList.replaceChildren(...items.map(confirmationItem));
     confirmMoves.showModal();
   });
@@ -254,7 +261,7 @@ export function createSortingReview({ onSessionExpired }) {
 
   async function submitMoves() {
     const request = confirmation;
-    if (!request || request.selection !== selection) return;
+    if (!request || request.selection !== selection || latestPreview?.manual_effective_dry_run) return;
     dismissConfirmation();
     const id = request.selection.id;
     const storageKey = operationStorageKey(id);
