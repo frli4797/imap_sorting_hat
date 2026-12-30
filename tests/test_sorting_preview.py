@@ -177,8 +177,9 @@ def test_indexed_review_truncates_display_text_without_changing_decisions(import
     displayed = next(row for row in reviewed.json["decisions"] if row["uid"] == 1)
     assert plain["destination"] == "INBOX/Work/A" and plain["reason"] == "confident"
     assert "review" not in plain
-    assert {field: value for field, value in displayed.items() if field not in ("review", "proposal_id")} == {
-        field: value for field, value in plain.items() if field != "proposal_id"
+    opaque = {"proposal_id", "row_ref"}
+    assert {field: value for field, value in displayed.items() if field not in opaque | {"review"}} == {
+        field: value for field, value in plain.items() if field not in opaque
     }
     text = displayed["review"]
     assert text["sender"] == message.from_addr[:239] + "…"
@@ -507,7 +508,7 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
                     inbox[uid].flags.add(b"\\Seen")
                 preview.click()
                 expect(status).to_contain_text("3 examined · 1 proposed · 2 skipped.")
-                expect(page.get_by_role("checkbox")).to_have_count(1)
+                expect(page.locator("#preview-results").get_by_role("checkbox")).to_have_count(3)
             finally:
                 for uid in (1, 2):
                     inbox[uid].flags.discard(b"\\Seen")

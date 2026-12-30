@@ -781,7 +781,8 @@ Prioritize problems that need a decision, such as a failed login or an uncertain
 
 **Available today.** An operator registers each account. The [web picker](accounts.md) lets owners switch accounts, test logins and configure folders.
 Owners can schedule sorting for imported accounts.
-Preview shows proposed destinations, confidence when available and reasons for skips. Users can approve selected proposals.
+Preview shows proposed destinations, confidence when available and reasons for skips.
+Users can approve proposals or file indexed messages in one permitted folder.
 
 **Planned behavior.** Keep the selected account visible. Scope each action, result and statistic to that account.
 Use the [account API](#separate-frontend-source-and-keep-one-deployment) for authorization and execution.
@@ -860,8 +861,10 @@ Ordinary index discovery records the source policy separately from the training 
 Older source discovery records need one successful discovery under the new rule.
 [#30](https://github.com/frli4797/imap_sorting_hat/pull/30) · [#36](https://github.com/frli4797/imap_sorting_hat/pull/36)
 
-Manual approval covers only the selected proposals. Automatic dispatch requires the [account and daemon permissions](#make-the-configuration-cutover-explicit).
-Both paths recheck ownership, settings, dry-run restrictions and the current publication.
+Manual approval covers the selected suggestions or an explicit filing choice.
+Automatic dispatch requires the [account and daemon permissions](#make-the-configuration-cutover-explicit).
+All paths recheck ownership, settings and dry-run restrictions.
+The current publication is required for suggestion approvals and automatic dispatch.
 The worker verifies folder generations, message presence and flags before sending a move.
 If the automatic sorter has already moved the message, show the changed state and prevent a second move.
 
@@ -870,6 +873,33 @@ before native UID MOVE to prevent a second attempt. A matching COPYUID identifie
 destination UID for flag checks. For uncertain results, check
 [operation status](api.md#operation-results). Verify the mailbox manually.
 [#33](https://github.com/frli4797/imap_sorting_hat/pull/33)
+
+### Learn from confirmed manual moves
+
+**Decision.** A versioned suggestion approval or **File in…** records a human label on the original indexed source.
+Explicit filing supports a common permitted leaf, including a leaf outside the published model.
+Both actions preserve persistent flags for read and unread mail. Automatic dispatch remains unread-only.
+
+The expiring Preview binds the configuration, mailbox, source identities and destination generations.
+The operation selection records the action and selected references. Explicit filing also records the chosen folder.
+The stored item references and dispatch claims establish which source copies were sent.
+Only an applied item with a matching claim and completed flag verification can teach.
+In a partial batch, each successful item stands on its own. Legacy operations carry no teaching intent.
+
+The library verifies the stored content of the exact source observation in its owner, account and mailbox scope.
+It projects the chosen folder on that observation and uses its existing vector if eligible.
+Regular training applies the destination, minimum sample and split rules.
+Confirmation requests do not fit a model or request embeddings.
+
+[The receipt safeguards from #85](https://github.com/frli4797/imap_sorting_hat/pull/85) continue to guard destination observations.
+An alternate UID with matching content receives no label from the receipt.
+If a wrong receipt UID passes the flag check, the explicit choice still applies to the original source.
+If the receipt UID is missing and a different UID contains the message, an unverified outcome teaches nothing.
+A second registration of the same mailbox receives no positive feedback from the operation.
+
+Explicit corrections and retirement retain precedence. External refiling can create an independently eligible observation.
+Content equality alone does not retract a human label. Revising a disputed choice requires explicit evidence
+or a future label editor. The existing pair confirmation requires both indexed copies and current verification of the replacement.
 
 ## Make the configuration cutover explicit
 

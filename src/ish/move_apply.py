@@ -13,7 +13,8 @@ from .account_mailbox import (
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_registry import AccountRegistry
 from .folders import mailbox_name_key
-from .move_store import APPLY_SECONDS, MoveStore
+from .index_library import verify_source_evidence
+from .move_store import APPROVE_SUGGESTIONS, APPLY_SECONDS, CONFIRMATION_VERSION, FILE, MoveStore
 from .preview_runner import PreviewError
 from .sorting_decision import destination_rejection
 
@@ -25,12 +26,12 @@ class StaleMove(Exception):
     """Carry a non-sensitive reason for rejecting an item before sending."""
 
 
-def _validate_item(imap, folders, item, deadline, *, readonly):
+def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False):
     """Check current policy, both UID namespaces, and the message's current flags."""
     source = item["source_folder"]
     destination = item["destination"]
     rejection = destination_rejection(source, destination, folders.move_targets)
-    if rejection or source not in folders.scan_folders:
+    if rejection or mailbox_name_key(source) not in map(mailbox_name_key, folders.scan_folders):
         raise StaleMove(rejection or "source_unavailable")
 
     time_remaining(deadline)
@@ -49,7 +50,8 @@ def _validate_item(imap, folders, item, deadline, *, readonly):
         raise StaleMove("source_generation_changed")
     time_remaining(deadline)
     flags = imap.fetch([item["uid"]], ["FLAGS"]).get(item["uid"], {}).get(b"FLAGS")
-    if flags is None or any(flag.upper() in (b"\\SEEN", b"\\DELETED") for flag in flags):
+    unavailable = (b"\\DELETED",) if allow_read else (b"\\SEEN", b"\\DELETED")
+    if flags is None or any(flag.upper() in unavailable for flag in flags):
         raise StaleMove("message_no_longer_eligible")
     return _persistent_flags(flags)
 
@@ -135,9 +137,7 @@ def verify_training_folders(imap, folders, generations, deadline):
 
 
 def _imap_item(item, training_names):
-    """Use the verified server spelling for an automatic operation's destination."""
-    if training_names is None:
-        return item
+    """Use the current server spelling for the selected destination."""
     destination = training_names.get(item["destination"])
     if destination is None:
         raise StaleMove("disallowed_destination")
@@ -150,8 +150,10 @@ def apply_operation(registry, operation, *, allow_automatic=False):
     work = store.load_for_execution(operation)
     if work is None:
         return
-    owner, account, binding, expiry, revision, training, items = work
+    owner, account, binding, expiry, revision, training, selection, items = work
     automatic = False
+    filing = False
+    evidence = {}
     generations = publication = None
     deadline = time.monotonic() + APPLY_SECONDS
     current = items[0]
@@ -168,28 +170,73 @@ def apply_operation(registry, operation, *, allow_automatic=False):
             raise StaleMove("dry_run_enabled")
         if latest.revision != revision:
             raise StaleMove("configuration_changed")
+        if mailbox_binding(latest.values) != binding:
+            raise StaleMove("mailbox_binding_changed")
+        if filing:
+            return
         from .automatic_model import verify_publication
 
         scope = verify_publication(db, registry, owner, account, revision, publication)
         if scope.binding != binding or scope.generations != generations:
             raise StaleMove("model_changed")
 
-    def verify_current():
-        """Check settings and publication in one short read snapshot."""
+    def verify_item(db, item):
+        """Check that the versioned confirmation still names the same indexed copy."""
+        if evidence and not verify_source_evidence(db, owner, account, binding, item, evidence[item["proposal_id"]]):
+            raise StaleMove("source_evidence_changed")
+
+    def verify_current(*selected):
+        """Check settings, publication and selected evidence in one read snapshot."""
+        nonlocal current
         with registry._connect(read_only=True) as db:
             db.execute("BEGIN")
             verify_revision(db)
+            for current in selected:
+                verify_item(db, current)
+
+    def verify_claim(db):
+        """Recheck the current item and revision in the claim transaction."""
+        verify_revision(db)
+        verify_item(db, current)
+
+    def destination_names(folders, imap):
+        """Resolve current filing leaves or revalidate all publication generations."""
+        if filing:
+            return {mailbox_name_key(folder): folder for folder in folders.move_targets}
+        return verify_training_folders(imap, folders, generations, deadline)
 
     try:
         metadata = json.loads(training) if training is not None else None
-        if not isinstance(metadata, dict) or not isinstance(metadata.get("publication"), str):
+        confirmed = json.loads(selection)
+        if not isinstance(metadata, dict):
             raise StaleMove("model_incompatible")
         automatic = metadata.get("automatic", True)
-        generations, publication = metadata["generations"], metadata["publication"]
+        if isinstance(confirmed, dict):
+            action = confirmed.get("action")
+            if automatic or confirmed.get("version") != CONFIRMATION_VERSION or action not in (FILE, APPROVE_SUGGESTIONS):
+                raise StaleMove("invalid_confirmation")
+            filing = action == FILE
+            for ref, item in zip(confirmed["ids"], items, strict=True):
+                source = metadata["sources"].get(ref)
+                if source is None or source[:3] != [item["source_folder"], item["uidvalidity"], item["uid"]]:
+                    raise StaleMove("source_evidence_changed")
+                if filing:
+                    destination = confirmed.get("destination")
+                    if (item["destination"] != destination
+                            or metadata["filing"].get(destination) != item["destination_uidvalidity"]):
+                        raise StaleMove("invalid_confirmation")
+                elif ref != item["proposal_id"]:
+                    raise StaleMove("invalid_confirmation")
+                evidence[item["proposal_id"]] = source[3:]
+        if not filing:
+            generations, publication = metadata["generations"], metadata["publication"]
+            if not isinstance(publication, str):
+                raise StaleMove("model_incompatible")
         if time.time() >= expiry:
             raise StaleMove("preview_unavailable")
         with service.write_lock(owner, account), service.operation_lock("mailbox", binding):
-            verify_current()
+            verify_current(*items)
+            current = items[0]
             config, _ = service.network_config(
                 owner, account, expected_revision=revision, require_writable=True,
             )
@@ -204,18 +251,18 @@ def apply_operation(registry, operation, *, allow_automatic=False):
                     return
 
                 folders = discover_folders(imap, config, deadline)
-                training_names = verify_training_folders(imap, folders, generations, deadline)
+                names = destination_names(folders, imap)
                 for current in items:
-                    _validate_item(imap, folders, _imap_item(current, training_names), deadline, readonly=True)
+                    _validate_item(imap, folders, _imap_item(current, names), deadline,
+                                   readonly=True, allow_read=bool(evidence))
 
                 for current in items:
                     verify_current()
                     folders = discover_folders(imap, config, deadline)
-                    training_names = verify_training_folders(imap, folders, generations, deadline)
-                    item = _imap_item(current, training_names)
-                    source_flags = _validate_item(imap, folders, item, deadline, readonly=False)
+                    item = _imap_item(current, destination_names(folders, imap))
+                    source_flags = _validate_item(imap, folders, item, deadline, readonly=False, allow_read=bool(evidence))
                     time_remaining(deadline)
-                    if not store.claim(operation, current, check_revision=verify_revision):
+                    if not store.claim(operation, current, check_revision=verify_claim):
                         raise StaleMove("dispatch_unavailable")
                     try:
                         destination_uid = _move_with_evidence(imap, item)

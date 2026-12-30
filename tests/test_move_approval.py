@@ -22,8 +22,133 @@ from registry_fixtures import (
 )
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
+from ish.index_library import indexed_examples
 
 AUTH = "Authorization"
+
+
+def confirm_action(client, fixture, result, *, filing=None, ids, key="manual-key", index=0, **extra):
+    """Submit one versioned manual confirmation to the selected account."""
+    url = f"/v1/accounts/{fixture.accounts[index].id}/previews/{result['preview_id']}/apply"
+    payload = (dict(action="file", row_refs=ids, destination=filing) if filing is not None
+               else dict(action="approve_suggestions", proposal_ids=ids))
+    payload.update(confirm=True, idempotency_key=key, version=1)
+    return client.post(url, json=payload | extra, headers={AUTH: f"Bearer {fixture.tokens[index]}"})
+
+
+def test_model_free_filing_credits_only_verified_items_and_replays(imported_moves):
+    """File read and unread copies without a model and keep partial feedback scoped."""
+    from test_account_indexing import run_pass
+
+    f = imported_moves
+    mailbox = f.mailboxes[0]
+    account = f.accounts[0].id
+    target = "INBOX/Work/A"
+    run_pass(f.registry, account, mailbox, owner="alice")
+    f.imap_factory.reset_mock()
+    mailbox.fetches.clear()
+
+    def invalidate_following_item(uid):
+        if uid == 3:
+            mailbox.folders["INBOX"][2].flags.add(b"\\Deleted")
+
+    mailbox.after_move = invalidate_following_item
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        assert result["model_status"] == "model_missing" and target in result["filing_destinations"]
+        refs = {item["uid"]: item["row_ref"] for item in result["decisions"] if "row_ref" in item}
+        assert set(refs) == {1, 2, 3}
+        f.imap_factory.assert_not_called()
+        selected = [refs[3], refs[2], refs[1]]
+        assert confirm_action(client, f, result, filing=target, ids=selected, confirm=False).status_code == 400
+        assert confirm_action(client, f, result, filing=target, ids=selected, uid=3).status_code == 400
+        assert confirm_action(client, f, result, filing=target, ids=selected, index=1).status_code == 404
+        assert confirm_action(client, f, result, filing="INBOX/Work", ids=selected).status_code == 422
+        assert confirm_action(client, f, result, filing=target, ids=[str(uuid4())]).status_code == 422
+        applied = confirm_action(client, f, result, filing=target, ids=selected)
+        assert [item["status"] for item in applied.json["items"]] == ["applied", "stale", "not_attempted"]
+        assert confirm_action(client, f, result, filing=target, ids=selected[::-1]).json == applied.json
+        assert confirm_action(client, f, result, ids=selected).status_code == 409
+        assert confirm_action(client, f, result, filing=target, ids=[refs[3]], key="new").status_code == 409
+        materialized = applied.json["items"][0]["proposal_id"]
+        assert approve(client, f, result, [materialized], "foreign-action").status_code == 422
+    assert mailbox.native_moves == [("INBOX", 3, target)]
+    assert mailbox.folders[target][3].flags == {b"\\Seen"}
+    assert all(fields == ("FLAGS",) for _, _, fields in mailbox.fetches)
+    assert not any("UIDNEXT" in args[1] for args, _ in f.clients["alice.example.test"].folder_status.call_args_list)
+    source = {row.uid: row.label for row in indexed_examples(f.registry, "alice", account) if row.folder == "INBOX"}
+    assert source == {1: None, 2: None, 3: target}
+    f.embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["new_approval", "same_choice", "legacy", "stale_model", "changed_source", "automatic_claim"],
+)
+def test_versioned_suggestion_feedback_and_competing_dispatch(approval_fixture, outcome):
+    """Require the original publication and evidence for a new approval."""
+    from ish.move_store import MoveStore
+    from ish.training_corpus import collect, resolve_scope
+
+    f = approval_fixture
+    account = f.accounts[0].id
+    mailbox = f.mailboxes[0]
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        uid = 1
+        ref = proposals(result)[uid]
+        target = next(item["destination"] for item in result["decisions"] if item["uid"] == uid)
+        if outcome != "legacy":
+            mailbox.folders["INBOX"][uid].flags.add(b"\\Seen")
+        if outcome == "stale_model":
+            with f.registry._connect() as db:
+                db.execute("DELETE FROM account_training_models WHERE account=?", (account,))
+        if outcome == "changed_source":
+            with f.registry._connect() as db:
+                db.execute("UPDATE index_content SET payload='[]' WHERE scope=(SELECT id FROM index_scopes WHERE account=?)",
+                           (account,))
+        if outcome == "automatic_claim":
+            # Use the same immutable proposal/claim path as the automatic sorter.
+            with f.registry._connect(read_only=True) as db:
+                binding, revision = db.execute(
+                    "SELECT binding, configuration_revision FROM sorting_previews WHERE id=?", (result["preview_id"],),
+                ).fetchone()
+            store = MoveStore(f.registry)
+            automatic = store.publish("alice", account, {
+                "_mailbox_binding": binding, "_configuration_revision": revision,
+                "_destination_generations": {target: mailbox.generations[target]},
+                "decisions": [dict(source_folder="INBOX", uidvalidity=mailbox.generations["INBOX"], uid=uid,
+                                   destination=target)],
+            }, automatic=True)
+            attempt, _ = store.start("alice", account, automatic["preview_id"], [proposals(automatic)[uid]],
+                                     "automatic-attempt", automatic=True)
+            item, = store.load_for_execution(attempt)[-1]
+            assert store.claim(attempt, item)
+            store.finish(attempt)
+        f.imap_factory.reset_mock()
+        if outcome == "legacy":
+            applied = approve(client, f, result, [ref])
+        elif outcome == "same_choice":
+            applied = confirm_action(client, f, result, filing=target, ids=[ref])
+        else:
+            applied = confirm_action(client, f, result, ids=[ref])
+        if outcome in ("stale_model", "changed_source"):
+            assert applied.json["items"][0]["status"] == "stale"
+            assert confirm_action(client, f, result, filing=target, ids=[ref]).status_code == 409
+        elif outcome == "automatic_claim":
+            assert applied.status_code == 409 and applied.json["code"] == "already_dispatched"
+            assert confirm_action(client, f, result, filing=target, ids=[ref]).status_code == 409
+        else:
+            assert applied.json["items"][0]["status"] == "applied"
+    if outcome in ("new_approval", "same_choice"):
+        assert b"\\Seen" in mailbox.folders[target][3].flags
+        with f.registry._connect(read_only=True) as db:
+            scope, index, config = resolve_scope(db, f.registry, "alice", account)
+            _, _, _, _, report, _ = collect(db, "alice", account, scope, index, config)
+        assert report["eligible_by_source"] == {"manual_filing": 1}
+    else:
+        assert not any(row.state == "manual_filing" for row in indexed_examples(f.registry, "alice", account))
+        if outcome != "legacy":
+            f.imap_factory.assert_not_called()
 
 
 def test_confirm_one_uid_once_and_preserve_every_other_message(approval_fixture):
@@ -347,6 +472,12 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
     assert cancelled.returncode == 1 and "Cancelled." in cancelled.stderr
     assert '"INBOX" UID 1 → "INBOX/Work/A"' in cancelled.stderr
     assert not fixture.mailboxes[0].native_moves
+    row_ref = next(item["row_ref"] for item in data["decisions"] if item["uid"] == 3)
+    file_args = ("file", account, data["preview_id"], "INBOX/Work/A", row_ref, "--idempotency-key", "cli-file")
+    cancelled_file = run(*file_args, answer="no\n")
+    assert cancelled_file.returncode == 1 and "future training" in cancelled_file.stderr
+    assert '"INBOX" UID 3 → "INBOX/Work/A"' in cancelled_file.stderr
+    assert not fixture.mailboxes[0].native_moves
 
     with dry_run_environment():
         blocked = run(*args[:-1], "dry-run-key", answer="yes\n")
@@ -362,6 +493,63 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
     recovered = run("operation", account, "cli-key")
     assert recovered.returncode == 0 and json.loads(recovered.stdout) == json.loads(applied.stdout)
     assert len(fixture.mailboxes[0].native_moves) == 1
+    filed = run(*file_args, answer="yes\n")
+    assert filed.returncode == 0 and json.loads(filed.stdout)["items"][0]["status"] == "applied"
+    assert fixture.mailboxes[0].native_moves[-1] == ("INBOX", 3, "INBOX/Work/A")
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_confirms_model_free_filing_across_widths(approval_fixture, approval_url):
+    """Keep manual filing explicit, scoped, and usable with no available predictions."""
+    from playwright.sync_api import expect, sync_playwright
+
+    f = approval_fixture
+    mailbox = f.mailboxes[0]
+    target = "INBOX/Work/B"
+    with f.registry._connect() as db:
+        db.execute("DELETE FROM account_training_models")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+        page = browser.new_page()
+        page.goto(approval_url)
+        page.get_by_label("Account credential").fill(f.tokens[0])
+        page.get_by_role("button", name="Sign in").click()
+        picker = page.get_by_label("Select an account")
+        picker.select_option(f.accounts[0].id)
+        page.get_by_role("button", name="Preview sorting").click()
+        expect(page.locator("#preview-status")).to_contain_text("Predictions unavailable")
+        row = page.locator("#preview-results > li").filter(has_text="Already read")
+        row.get_by_role("checkbox").check()
+        expect(row).to_contain_text("Not scored")
+        expect(page.get_by_role("button", name="Review selected moves")).to_be_disabled()
+        file_button = page.get_by_role("button", name="File in…")
+        for width in (320, 790, 1366):
+            page.set_viewport_size({"width": width, "height": 720})
+            expect(file_button).to_be_in_viewport()
+            file_button.click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog).to_contain_text("future training")
+            confirm = dialog.get_by_role("button", name="Confirm and file")
+            expect(confirm).to_be_disabled()
+            dialog.get_by_label("File selected messages in").select_option(target)
+            expect(dialog).to_contain_text(f"INBOX → {target}")
+            expect(confirm).to_be_enabled()
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
+            dialog.get_by_role("button", name="Cancel").click()
+            assert not mailbox.native_moves
+        picker.select_option("")
+        expect(file_button).to_be_hidden()
+        picker.select_option(f.accounts[0].id)
+        page.get_by_role("button", name="Preview sorting").click()
+        expect(file_button).to_be_disabled()
+        row.get_by_role("checkbox").check()
+        file_button.click()
+        page.get_by_label("File selected messages in").select_option(target)
+        page.get_by_role("button", name="Confirm and file").click()
+        expect(page.locator("#move-results")).to_contain_text("Moved")
+        assert mailbox.native_moves == [("INBOX", 3, target)]
+        browser.close()
 
 
 @pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
@@ -531,7 +719,7 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         count = page.locator("#selected-count")
         review = page.get_by_role("button", name="Review selected moves")
         expect(all_messages).to_have_attribute("aria-pressed", "true")
-        expect(skipped.get_by_role("checkbox")).to_have_count(0)
+        expect(skipped.get_by_role("checkbox")).to_be_enabled()
         expect(skipped.get_by_text("Waiting for a verified embedding")).to_be_visible()
         expect(invoice.locator("meter")).to_have_count(1)
         expect(review).to_be_disabled()
@@ -875,14 +1063,15 @@ def test_acknowledged_move_requires_verified_persistent_flags(approval_fixture, 
     with fixture.app.test_client() as api:
         result, duplicate = preview(api, fixture), preview(api, fixture)
         ids = proposals(result)
-        response = approve(api, fixture, result, [ids[1], ids[2]])
+        response = confirm_action(api, fixture, result, ids=[ids[1], ids[2]])
         item, remaining = response.json["items"]
         assert (item["status"], item["reason"], item["destination_uid"]) == ("flags_unverified", reason, 3)
         assert remaining["status"] == "not_attempted"
-        assert operation(api, fixture).json == response.json
-        assert approve(api, fixture, result, [ids[1], ids[2]]).json == response.json
-        assert approve(api, fixture, duplicate, [proposals(duplicate)[1]], "fresh-key").status_code == 409
+        assert operation(api, fixture, key="manual-key").json == response.json
+        assert confirm_action(api, fixture, result, ids=[ids[1], ids[2]]).json == response.json
+        assert confirm_action(api, fixture, duplicate, ids=[proposals(duplicate)[1]], key="fresh-key").status_code == 409
     assert [uid for _, uid, _ in mailbox.native_moves] == [1]
+    assert not any(row.state == "manual_filing" for row in indexed_examples(fixture.registry, "alice", fixture.accounts[0].id))
 
 
 def test_matching_flags_at_wrong_receipt_uid_do_not_relink_move(approval_fixture):
@@ -903,11 +1092,13 @@ def test_matching_flags_at_wrong_receipt_uid_do_not_relink_move(approval_fixture
     with fixture.app.test_client() as client:
         result = preview(client, fixture)
         ids = [proposals(result)[1]]
-        response = approve(client, fixture, result, ids)
+        response = confirm_action(client, fixture, result, ids=ids)
         assert response.json["items"][0]["status"] == "applied"
         assert response.json["items"][0]["destination_uid"] == 3
-        assert approve(client, fixture, result, ids).json == response.json
+        assert confirm_action(client, fixture, result, ids=ids).json == response.json
     assert mailbox.native_moves == [("INBOX", 1, destination)]
+    labels = [row for row in indexed_examples(fixture.registry, "alice", fixture.accounts[0].id) if row.label]
+    assert [(row.folder, row.uid, row.label) for row in labels] == [("INBOX", 1, destination)]
 
 
 def test_recent_flag_is_not_persistent(approval_fixture):

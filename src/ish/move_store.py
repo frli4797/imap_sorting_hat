@@ -16,6 +16,9 @@ PREVIEW_SECONDS = 10 * 60
 EXPIRED_PREVIEW_RETENTION_SECONDS = 24 * 60 * 60
 APPLY_SECONDS = 30
 MAX_SELECTION = 40
+CONFIRMATION_VERSION = 1
+APPROVE_SUGGESTIONS = "approve_suggestions"
+FILE = "file"
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 DISPATCH_MAILBOX_BINDINGS = """SELECT :binding UNION ALL
     SELECT historical_binding FROM sorting_binding_aliases WHERE canonical_binding=:binding"""
@@ -172,25 +175,32 @@ class MoveStore:
             learn_ipv6_dispatch_aliases(db, config)
 
     def publish(self, owner, account, result, *, automatic=False):
-        """Attach expiring preview and opaque proposal IDs to a read-only result."""
+        """Attach expiring proposal IDs and capture trusted indexed row evidence."""
         binding = result.pop("_mailbox_binding")
         revision = result.pop("_configuration_revision")
         generations = result.pop("_destination_generations")
         publication = result.pop("_model_publication", None)
+        filing = result.pop("_filing_generations", None)
+        evidence = result.pop("_source_evidence", None)
         preview_id = str(uuid4())
         now = int(time.time())
         expiry = now + PREVIEW_SECONDS
         rows = []
-        for decision in result["decisions"]:
+        sources = {}
+        for position, decision in enumerate(result["decisions"]):
             destination = decision["destination"]
-            if destination is None:
+            proof = evidence[position] if evidence is not None and not automatic else None
+            can_reference = proof is not None and (filing or destination is not None)
+            if destination is None and not can_reference:
                 continue
-            proposal_id = str(uuid4())
-            decision["proposal_id"] = proposal_id
-            rows.append((
-                proposal_id, preview_id, decision["source_folder"], decision["uidvalidity"],
-                decision["uid"], destination, generations[destination],
-            ))
+            reference = str(uuid4())
+            source = (decision["source_folder"], decision["uidvalidity"], decision["uid"])
+            if can_reference:
+                decision["row_ref"] = reference
+                sources[reference] = [*source, *proof]
+            if destination is not None:
+                decision["proposal_id"] = reference
+                rows.append((reference, preview_id, *source, destination, generations[destination]))
         with self.registry._connect() as db:
             db.execute(
                 """DELETE FROM sorting_previews WHERE expires_at <= ? AND NOT EXISTS (
@@ -204,16 +214,20 @@ class MoveStore:
                 (preview_id, account, owner, binding, expiry, revision),
             )
             db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-            if automatic or publication is not None:
+            if automatic or publication is not None or filing is not None:
                 metadata = {"generations": generations, "publication": publication, "automatic": automatic}
+                if filing is not None:
+                    metadata.update(sources=sources, filing=filing)
                 db.execute("INSERT INTO automatic_previews VALUES (?, ?)", (preview_id, json.dumps(metadata)))
+        if filing is not None:
+            result["filing_destinations"] = list(filing)
         return {**result, "preview_id": preview_id, "expires_at": expiry}
 
     @staticmethod
     def _preview(db, owner, account, preview_id, *, automatic=False):
         """Look up a currently approvable preview by both account and owner."""
         row = db.execute(
-            """SELECT p.binding, p.expires_at FROM sorting_previews p
+            """SELECT p.binding, p.expires_at, a.training_generations FROM sorting_previews p
                LEFT JOIN automatic_previews a ON a.preview_id = p.id
                WHERE p.id = ? AND p.account_id = ? AND p.owner_id = ? AND
                  COALESCE(json_extract(a.training_generations, '$.automatic'), a.preview_id IS NOT NULL) = ?""",
@@ -225,23 +239,46 @@ class MoveStore:
             raise MoveRequestError(410, "preview_expired", "This preview expired. Run a new preview.")
         return row
 
+    @staticmethod
+    def _suggestions(db, preview_id, *, has_filing):
+        """Return proposed suggestions, excluding items materialized for File in…."""
+        exclude_filing = """AND p.id NOT IN (
+            SELECT i.proposal_id FROM sorting_operations o JOIN sorting_items i ON i.operation_id=o.id
+            WHERE o.preview_id=:preview AND json_extract(o.selection, '$.action')='file'
+        )""" if has_filing else ""
+        return db.execute(
+            f"""SELECT p.id, p.source_folder, p.uidvalidity, p.uid, p.destination, p.destination_uidvalidity
+                FROM sorting_proposals p WHERE p.preview_id=:preview {exclude_filing}
+                ORDER BY p.source_folder, p.uid DESC""", {"preview": preview_id},
+        ).fetchall()
+
     def get_preview(self, owner, account, preview_id):
         """Return approval metadata for confirmation on either client."""
         with self.registry._connect() as db:
-            _, expiry = self._preview(db, owner, account, preview_id)
-            proposals = db.execute(
-                """SELECT id, source_folder, uidvalidity, uid, destination, destination_uidvalidity
-                   FROM sorting_proposals WHERE preview_id = ? ORDER BY source_folder, uid DESC""",
-                (preview_id,),
-            ).fetchall()
+            _, expiry, saved = self._preview(db, owner, account, preview_id)
+            metadata = json.loads(saved) if saved is not None else {}
+            proposals = self._suggestions(db, preview_id, has_filing="filing" in metadata)
+        filing = {}
+        if "filing" in metadata:
+            filing = {
+                "filing_destinations": list(metadata["filing"]),
+                "sources": [
+                    dict(row_ref=ref, source_folder=source[0], uidvalidity=source[1], uid=source[2])
+                    for ref, source in metadata["sources"].items()
+                ],
+            }
         return {
             "preview_id": preview_id, "account_id": account, "expires_at": expiry,
-            "proposals": [_proposal(row) for row in proposals],
+            "proposals": [_proposal(row) for row in proposals], **filing,
         }
 
-    def start(self, owner, account, preview_id, selection, key, *, automatic=False):
+    def start(self, owner, account, preview_id, selection, key, *, automatic=False, action=None, destination=None):
         """Validate all IDs and reserve a new operation, or return an existing one."""
-        canonical = json.dumps(sorted(selection), separators=(",", ":"))
+        confirmed = sorted(selection)
+        if action is not None:
+            confirmed = dict(version=CONFIRMATION_VERSION, action=action, ids=list(selection))
+            if action == FILE:
+                confirmed["destination"] = destination
         now = int(time.time())
         with self.registry._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -253,19 +290,27 @@ class MoveStore:
                 (account, owner, key),
             ).fetchone()
             if existing:
-                if existing[1:] != (preview_id, canonical):
+                saved = json.loads(existing[2])
+                comparable = confirmed | {"ids": sorted(selection)} if action is not None else confirmed
+                if isinstance(saved, dict):
+                    saved["ids"].sort()
+                if existing[1] != preview_id or saved != comparable:
                     raise MoveRequestError(409, "key_conflict", "This key already refers to a different selection.")
                 return existing[0], False
 
-            binding, _ = self._preview(db, owner, account, preview_id, automatic=automatic)
-            selected = {
-                row[0]: row[1:] for row in db.execute(
-                    "SELECT id, source_folder, uidvalidity, uid FROM sorting_proposals WHERE preview_id = ?",
-                    (preview_id,),
-                )
-            }
-            if any(proposal_id not in selected for proposal_id in selection):
-                raise MoveRequestError(422, "invalid_selection", "Select proposals from this preview only.")
+            binding, _, saved = self._preview(db, owner, account, preview_id, automatic=automatic)
+            metadata = json.loads(saved) if saved is not None else {}
+            sources = metadata.get("sources", {})
+            if action == FILE:
+                generation = metadata.get("filing", {}).get(destination)
+                if generation is None:
+                    raise MoveRequestError(422, "invalid_destination", "Choose a filing destination from this preview.")
+                selected = {ref: evidence[:3] for ref, evidence in sources.items()}
+            else:
+                selected = {row[0]: row[1:4] for row in
+                            self._suggestions(db, preview_id, has_filing="filing" in metadata)}
+            if any(ref not in selected or (action is not None and ref not in sources) for ref in selection):
+                raise MoveRequestError(422, "invalid_selection", "Select eligible messages from this preview only.")
             identities = {
                 (mailbox_name_key(folder), validity, uid)
                 for folder, validity, uid in (selected[proposal_id] for proposal_id in selection)
@@ -290,9 +335,13 @@ class MoveStore:
                 return None, False
 
             operation = str(uuid4())
+            if action == FILE:
+                rows = [(str(uuid4()), preview_id, *selected[ref], destination, generation) for ref in eligible]
+                db.executemany("INSERT INTO sorting_proposals VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+                eligible = [row[0] for row in rows]
             db.execute(
                 "INSERT INTO sorting_operations VALUES (?, ?, ?, ?, ?, ?, ?, 'running')",
-                (operation, preview_id, account, binding, key, canonical, now + APPLY_SECONDS + 5),
+                (operation, preview_id, account, binding, key, json.dumps(confirmed), now + APPLY_SECONDS + 5),
             )
             db.executemany(
                 "INSERT INTO sorting_items VALUES (?, ?, ?, 'pending', NULL, NULL)",
@@ -356,7 +405,7 @@ class MoveStore:
         with self.registry._connect() as db:
             row = db.execute(
                 """SELECT p.owner_id, o.account_id, o.binding, p.expires_at, p.configuration_revision,
-                          a.training_generations
+                          a.training_generations, o.selection
                    FROM sorting_operations o JOIN sorting_previews p ON p.id = o.preview_id
                    LEFT JOIN automatic_previews a ON a.preview_id = p.id
                    WHERE o.id = ? AND o.status = 'running'""",

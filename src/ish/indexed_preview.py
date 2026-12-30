@@ -10,7 +10,9 @@ from .account_mailbox import mailbox_binding
 from .automatic_model import load_model
 from .automatic_prediction import score_sources
 from .folders import mailbox_name_key
-from .index_library import decode_stored_message, discovery_keys, scoped_id, source_policy
+from .index_library import (
+    decode_stored_message, decoded_content_key, discovery_keys, encode_index_content, scoped_id, source_policy,
+)
 from .move_store import MAX_SELECTION, MoveStore
 from .preview_review import EXCERPT_CHARACTERS, HEADER_CHARACTERS, _compact
 from .preview_runner import DEADLINE_SECONDS, PreviewError
@@ -37,21 +39,22 @@ def _page(db, scope, snapshot, after):
            )""" if has_unreadable else "f.verified"
     )
     folders = db.execute(
-        f"""SELECT f.name, f.validity, f.newest, {verified}, {discovered}, f.disappeared, {coverage_fields}
+        f"""SELECT f.name, f.validity, f.newest, {verified}, {discovered}, f.disappeared, {coverage_fields}, f.eligible
             FROM index_folders f {join} WHERE f.scope=:scope AND f.listed=1 ORDER BY f.name""",
         parameters,
     ).fetchall()
     unreadable_rows = (
-        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable', NULL
+        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable', NULL, NULL
            FROM index_unreadable WHERE scope=:scope""" if has_unreadable else ""
     )
     group, order, uid = after
     rows = db.execute(
         f"""WITH copies AS (
-            SELECT folder, validity, uid, first_seen, absent, NULL AS gap, hash
+            SELECT folder, validity, uid, first_seen, absent, NULL AS gap, hash, id AS observation
             FROM index_observations WHERE scope=:scope AND absent<2
             UNION ALL
-            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large', NULL FROM index_gaps WHERE scope=:scope
+            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large', NULL, NULL
+            FROM index_gaps WHERE scope=:scope
             {unreadable_rows}
         ), page AS MATERIALIZED (
             SELECT c.*, f.disappeared, f.rowid AS folder_order,
@@ -65,16 +68,17 @@ def _page(db, scope, snapshot, after):
             WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (:group, :order, :uid)
             ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT :limit
         )
-        SELECT p.folder, p.validity, p.uid, c.payload, p.first_seen, p.disappeared, p.folder_order, p.reason, p.hash
+        SELECT p.folder, p.validity, p.uid, c.payload, p.first_seen, p.disappeared, p.folder_order,
+               p.reason, p.hash, p.observation
         FROM page p LEFT JOIN index_content c ON c.scope=:scope AND c.hash=p.hash
         ORDER BY (p.folder<>'INBOX'), p.folder_order, p.uid DESC""",
         dict(parameters, group=group, order=order, uid=uid, limit=MAX_SELECTION + 1),
     ).fetchall()
     decoded = []
-    for folder, validity, uid, payload, first_seen, disappeared, order, reason, key in rows:
+    for folder, validity, uid, payload, first_seen, disappeared, order, reason, key, observation in rows:
         message = decode_stored_message(key, payload, uid) if payload is not None else None
         decoded.append((folder, validity, uid, message, first_seen, disappeared, order,
-                        reason or ("index_pending" if message is None else None)))
+                        observation, reason or ("index_pending" if message is None else None)))
     return decoded, folders
 
 
@@ -98,7 +102,7 @@ def _review(message, first_seen):
 
 def _coverage(row):
     """Report the last recorded sweep and the freshness of its discovery policy."""
-    name, validity, observed, verified, policy, disappeared, high_water, completed_high, completed = row
+    name, validity, observed, verified, policy, disappeared, high_water, completed_high, completed, _ = row
     if disappeared or not policy:
         status = "stale"
     elif not verified or completed is None or observed != high_water or completed_high != high_water:
@@ -137,8 +141,6 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
                 results = score_sources(registry, owner, account, model, sources, model.scope.generations,
                                         thresholds, deadline)
                 scored = {(mailbox_name_key(row["source_folder"]), row["uidvalidity"], row["uid"]): row for row in results}
-                if any(row["destination"] is not None for row in results):
-                    MoveStore(registry).learn_mailbox_binding(snapshot.values)
         except PreviewError as exc:
             if exc.code not in ("awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt"):
                 raise
@@ -146,16 +148,20 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
     except ConfigurationError as exc:
         raise PreviewError(exc.code) from None
 
-    decisions = []
-    for folder, validity, uid, payload, first_seen, disappeared, _, reason in page:
+    decisions, evidence = [], []
+    for folder, validity, uid, payload, first_seen, disappeared, _, observation, reason in page:
         identity = (folder, validity, uid)
         item = scored.get(identity, dict(source_folder=folder, uidvalidity=validity, uid=uid,
                                         destination=None, confidence=None, reason=reason or model_status))
         if include_review and payload is not None and not disappeared:
             item["review"] = _review(payload, first_seen)
+        evidence.append([observation, decoded_content_key(encode_index_content(payload))] if reason is None else None)
         decisions.append(item)
     proposed = sum(item["destination"] is not None for item in decisions)
     coverage = [_coverage(row) for row in folders]
+    filing = {row[0]: row[1] for row in folders if row[-1] and row[4] and not row[5] and row[1]}
+    if any(item["destination"] is not None for item in decisions) or (filing and any(evidence)):
+        MoveStore(registry).learn_mailbox_binding(snapshot.values)
     return {
         "counts": dict(examined=len(page), proposed=proposed, skipped=len(page) - proposed),
         "decisions": decisions,
@@ -169,6 +175,8 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][6], -page[-1][2]], separators=(",", ":")) if len(rows) > MAX_SELECTION else None,
         "_mailbox_binding": mailbox_binding(snapshot.values),
         "_destination_generations": model.scope.generations if model_status == "ready" else {},
+        "_filing_generations": filing,
+        "_source_evidence": evidence,
         "_model_publication": model.publication if model_status == "ready" else None,
         "_configuration_revision": revision,
     }

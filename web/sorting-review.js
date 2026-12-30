@@ -20,6 +20,11 @@ export function createSortingReview({ onSessionExpired }) {
   const selectedCount = document.querySelector("#selected-count");
   const clearSelection = document.querySelector("#clear-selection");
   const reviewMoves = document.querySelector("#review-moves");
+  const fileMoves = document.querySelector("#file-moves");
+  const filingChoice = document.querySelector("#filing-choice");
+  const filingDestination = document.querySelector("#filing-destination");
+  const confirmTitle = document.querySelector("#confirm-title");
+  const confirmTraining = document.querySelector("#confirm-training");
   const recoverMoves = document.querySelector("#recover-moves");
   const moveStatus = document.querySelector("#move-status");
   const moveResults = document.querySelector("#move-results");
@@ -36,7 +41,7 @@ export function createSortingReview({ onSessionExpired }) {
   let settingsOpen = false;
   let previewFocus = null;
   let previewScroll = 0;
-  const selectedProposals = new Set();
+  const selectedRows = new Set();
 
   preview.addEventListener("focusin", (event) => {
     previewFocus = event.target;
@@ -90,9 +95,9 @@ export function createSortingReview({ onSessionExpired }) {
     previewStatus.textContent = "Settings changed. Run a new preview.";
   }
 
-  function selectProposal(id, checked) {
-    if (checked) selectedProposals.add(id);
-    else selectedProposals.delete(id);
+  function selectRow(id, checked) {
+    if (checked) selectedRows.add(id);
+    else selectedRows.delete(id);
     updateSelection();
   }
 
@@ -150,7 +155,7 @@ export function createSortingReview({ onSessionExpired }) {
       previewStatus.textContent = summary + (result.limit_reached ? " A preview limit was reached." : "");
       previewStatus.classList.toggle("sr-only", Boolean(examined && !result.limit_reached && !result.coverage));
       previewResults.replaceChildren(...result.decisions.map(
-        (item, index) => messageRow(item, index, selectProposal),
+        (item, index) => messageRow(item, index, selectRow),
       ));
       for (const button of filterButtons) {
         const label = { all: "All", proposed: "Proposed", skipped: "Skipped" }[button.dataset.filter];
@@ -158,6 +163,7 @@ export function createSortingReview({ onSessionExpired }) {
         button.textContent = `${label} (${count})`;
       }
       inbox.hidden = filterPanel.hidden = !result.decisions.length;
+      updateSelection();
     } catch {
       if (pendingPreview === controller) {
         resetInbox();
@@ -190,7 +196,7 @@ export function createSortingReview({ onSessionExpired }) {
   function resetInbox() {
     latestPreview = null;
     dismissConfirmation();
-    selectedProposals.clear();
+    selectedRows.clear();
     inbox.hidden = filterPanel.hidden = pagination.hidden = coverage.hidden = true;
     coverage.open = false;
     coverageFolders.replaceChildren();
@@ -200,8 +206,16 @@ export function createSortingReview({ onSessionExpired }) {
   }
 
   function updateSelection() {
-    selectedCount.textContent = `${selectedProposals.size} selected`;
-    reviewMoves.disabled = clearSelection.disabled = selectedProposals.size === 0;
+    selectedCount.textContent = `${selectedRows.size} selected`;
+    const items = selectedItems();
+    clearSelection.disabled = items.length === 0;
+    reviewMoves.disabled = !items.length || items.some((item) => !item.proposal_id);
+    fileMoves.hidden = !latestPreview?.filing_destinations?.length;
+    fileMoves.disabled = fileMoves.hidden || !items.length || items.some((item) => !item.row_ref);
+  }
+
+  function selectedItems() {
+    return latestPreview?.decisions.filter((item) => selectedRows.has(item.row_ref || item.proposal_id)) || [];
   }
 
   function showFilter(filter) {
@@ -221,7 +235,7 @@ export function createSortingReview({ onSessionExpired }) {
   }
 
   clearSelection.addEventListener("click", () => {
-    selectedProposals.clear();
+    selectedRows.clear();
     for (const box of previewResults.querySelectorAll("input:checked")) {
       box.checked = false;
       box.closest(".inbox-row").classList.remove("selected");
@@ -234,22 +248,52 @@ export function createSortingReview({ onSessionExpired }) {
     return `${item.source_folder} UID ${item.uid} → ${item.destination}`;
   }
 
-  reviewMoves.addEventListener("click", () => {
+  function reviewSelection(filing) {
     if (!latestPreview || !selection) return;
-    const items = latestPreview.decisions.filter((item) => selectedProposals.has(item.proposal_id));
+    const items = selectedItems();
     if (!items.length) return;
-    confirmation = { selection, previewId: latestPreview.preview_id, ids: items.map((item) => item.proposal_id) };
     const dryRun = latestPreview.manual_effective_dry_run === true;
-    applyMoves.disabled = dryRun;
+    const versioned = Array.isArray(latestPreview.filing_destinations);
+    confirmation = { selection, previewId: latestPreview.preview_id, items, filing, dryRun, versioned };
+    confirmTitle.textContent = filing ? "Confirm filing" : "Confirm selected moves";
     confirmDryRun.hidden = !dryRun;
+    confirmDryRun.textContent = filing
+      ? "Dry-run mode blocks moves. You can still review the selection."
+      : "Dry-run mode blocks moves. You can still review these suggestions.";
+    confirmTraining.hidden = !versioned;
     if (dryRun) applyMoves.setAttribute("aria-describedby", confirmDryRun.id);
     else applyMoves.removeAttribute("aria-describedby");
     confirmCount.textContent = dryRun
-      ? `Review ${items.length} selected suggestion(s) in ${selection.display_name}.`
-      : `Move ${items.length} selected message(s) in ${selection.display_name}?`;
-    confirmList.replaceChildren(...items.map(confirmationItem));
+      ? `Review ${items.length} selected ${filing ? "message(s)" : "suggestion(s)"} in ${selection.display_name}.`
+      : `${filing ? "File" : "Move"} ${items.length} selected message(s) in ${selection.display_name}?`;
+    filingChoice.hidden = !filing;
+    filingDestination.replaceChildren();
+    if (filing) {
+      const placeholder = new Option("Choose a folder", "", true, true);
+      placeholder.disabled = true;
+      filingDestination.add(placeholder);
+      for (const folder of latestPreview.filing_destinations) {
+        if (items.every((item) => item.source_folder !== folder)) {
+          filingDestination.add(new Option(folder, folder));
+        }
+      }
+    }
+    updateConfirmation();
     confirmMoves.showModal();
-  });
+  }
+
+  function updateConfirmation() {
+    if (!confirmation) return;
+    const { items, filing, dryRun } = confirmation;
+    const destination = filingDestination.value;
+    applyMoves.disabled = dryRun || (filing && !destination);
+    applyMoves.textContent = filing ? "Confirm and file" : "Confirm and move";
+    confirmList.replaceChildren(...items.map((item) => confirmationItem(filing ? { ...item, destination } : item)));
+  }
+
+  reviewMoves.addEventListener("click", () => reviewSelection(false));
+  fileMoves.addEventListener("click", () => reviewSelection(true));
+  filingDestination.addEventListener("change", updateConfirmation);
 
   cancelMoves.addEventListener("click", dismissConfirmation);
   confirmMoves.addEventListener("cancel", (event) => {
@@ -288,7 +332,11 @@ export function createSortingReview({ onSessionExpired }) {
 
   async function submitMoves() {
     const request = confirmation;
-    if (!request || request.selection !== selection || latestPreview?.manual_effective_dry_run) return;
+    if (!request || request.selection !== selection || applyMoves.disabled) return;
+    const payload = request.filing
+      ? { version: 1, action: "file", destination: filingDestination.value, row_refs: request.items.map((item) => item.row_ref) }
+      : { proposal_ids: request.items.map((item) => item.proposal_id) };
+    if (!request.filing && request.versioned) Object.assign(payload, { version: 1, action: "approve_suggestions" });
     dismissConfirmation();
     const id = request.selection.id;
     const storageKey = operationStorageKey(id);
@@ -303,7 +351,7 @@ export function createSortingReview({ onSessionExpired }) {
     moveStatus.focus();
     moveResults.replaceChildren();
     try {
-      const response = await accountApi.applyMoves(id, request.previewId, request.ids, key);
+      const response = await accountApi.applyMoves(id, request.previewId, payload, key);
       const result = await response.json();
       if (!response.ok && response.status < 500 && sessionStorage.getItem(storageKey) === key) {
         if (previous) sessionStorage.setItem(storageKey, previous);

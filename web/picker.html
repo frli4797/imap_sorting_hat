@@ -133,6 +133,7 @@
           <strong id="selected-count" aria-live="polite">0 selected</strong>
           <button id="clear-selection" class="link-button" type="button" disabled>Clear selection</button>
           <button id="review-moves" class="primary" type="button" disabled>Review selected moves</button>
+          <button id="file-moves" type="button" hidden disabled>File in…</button>
         </footer>
       </div>
       <nav id="preview-pages" aria-label="Preview pages" hidden>
@@ -145,6 +146,10 @@
       <dialog id="confirm-moves" aria-labelledby="confirm-title">
         <h2 id="confirm-title">Confirm selected moves</h2>
         <p id="confirm-count"></p>
+        <label id="filing-choice" hidden>File selected messages in
+          <select id="filing-destination"></select>
+        </label>
+        <p id="confirm-training" hidden>Verified moves label the selected source messages for future training. Existing training rules still apply.</p>
         <p id="confirm-dry-run" hidden>Dry-run mode blocks moves. You can still review these suggestions.</p>
         <ul id="confirm-list" class="message-list" role="list" aria-label="Selected messages" tabindex="0"></ul>
         <footer>
