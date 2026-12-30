@@ -228,13 +228,18 @@ def preserve_legacy_discovery(db, registry, owner, account, snapshot, *, scope=N
     """Preserve legacy stamps for unrelated edits and invalidate proof on folder edits."""
     policy, revision = discovery_keys(snapshot)
     if next_values is not None:
-        if destination_policy(next_values) != policy:
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_folders'").fetchone():
-                db.execute(
-                    """UPDATE index_folders SET revision=? WHERE revision<>?
-                       AND scope IN (SELECT id FROM index_scopes WHERE owner=? AND account=?)""",
-                    (AWAITING_DISCOVERY, AWAITING_DISCOVERY, owner, account),
-                )
+        destinations_changed = destination_policy(next_values) != policy
+        sources_changed = (next_values["source_folders"] != snapshot.values["source_folders"]
+                           and source_policy(next_values) != source_policy(snapshot.values))
+        if ((destinations_changed or sources_changed)
+                and db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_folders'").fetchone()):
+            db.execute(
+                """UPDATE index_folders SET revision=? WHERE revision<>?
+                   AND (? OR (eligible=0 AND listed=1))
+                   AND scope IN (SELECT id FROM index_scopes WHERE owner=? AND account=?)""",
+                (AWAITING_DISCOVERY, AWAITING_DISCOVERY, destinations_changed, owner, account),
+            )
+        if destinations_changed:
             return
         if mailbox_binding(next_values) != mailbox_binding(snapshot.values):
             return

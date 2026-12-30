@@ -123,6 +123,9 @@ def test_source_discovery_survives_restart_and_operational_edits(indexed_review_
             assert run_pass(restarted, account, mailbox, owner="alice")["status"] == "discovery_failed"
         waiting = review(client, proposed=0)
         assert waiting["coverage"][0]["status"] == "stale"
+        settings(fixture, 0, source_folders=[{"name": "INBOX", "include_subfolders": True}])
+        reverted = review(client, proposed=0)
+        assert reverted["coverage"][0]["status"] == "stale"
         index_sources(fixture, 0)
         settings(fixture, 0, dry_run=True, poll_interval_seconds=45)
         monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.5")
