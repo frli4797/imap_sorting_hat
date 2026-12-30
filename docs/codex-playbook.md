@@ -3,6 +3,8 @@
 Choose the [agent role](architecture-decisions.md#architecture-review-roles) for the task.
 Use implementation prompts with developers. Select reviewers by [tier](architecture-decisions.md#review-tiers) and [trial eligibility](#ten-pr-trial).
 
+[Review handoff](#review-handoff) · [Builds and tests](#coordinate-builds-and-tests) · [Operator evidence](#operator-evidence) · [Commands](#working-commands) · [Code map](#code-map) · [Prompt examples](#prompt-recipes)
+
 ## Developer implementation contract
 
 Keep one developer responsible for the change and its review evidence.
@@ -228,10 +230,12 @@ Avoid universal limits, target ratios and combined scores. Preserve readability 
   - `pytest tests/test_settings.py tests/test_metrics.py`
   - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
 - Get explicit authorization for the staging mailbox and OpenAI first. Set the approved image digest. Run one pass with `docker compose -f compose.simulation.yaml run --rm -T simulation-check`. See [staging setup](docker.md#simulation-with-docker-compose).
-- `ish` and `python -m ish` dispatch standalone, `accounts`, `worker` and `automatic` commands. `python -m ish.app` runs the standalone sorter.
-
 - GitHub Actions runs the full test suite on Python `3.13`.
 - There is no dedicated formatter config in the repo today. Match the existing style and keep diffs tight.
+
+See the [code map](#code-map) for CLI entry points.
+[Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request.
+Continue work while it runs. Report staging results separately.
 
 ## User-facing documentation
 
@@ -257,128 +261,40 @@ and identifiers from prose checks. Use offline checks for commands with side eff
 
 ## Code map
 
-- `src/ish/cli.py`: runtime selection
-- `src/ish/account_api.py` and `src/ish/account_cli.py`: HTTP API, account client and operator commands
-- `src/ish/account_registry.py` and `src/ish/yaml_import.py`: account ownership, registry upgrades and explicit settings import
-- `src/ish/account_worker.py`, `src/ish/sorting_preview.py` and `src/ish/move_apply.py`: simulation, preview and approved moves
-- `src/ish/app.py`: application lifecycle, CLI parsing, cache/client wiring, and delegation to service modules
-- `src/ish/classification_service.py`: classification workflow, interactive vs unattended behavior, and IMAP move orchestration
-- `src/ish/training_manager.py`: classifier training, evaluation, and model persistence
-- `src/ish/message_repository.py`: cached message lookup and IMAP-backed cache fill
-- `src/ish/embedding_store.py`: cached embedding lookup and OpenAI-backed embedding fill
-- `src/ish/imap.py`: IMAP connection management, folder search, message fetch, move/copy behavior, message parsing
-- `src/ish/db.py`: SQLite cache for message content, folder/uid mapping, and embeddings
-- `src/ish/settings.py`: YAML-backed configuration and data directory setup
-- `src/ish/metrics.py`: logging configuration and optional Prometheus metrics
-- `src/ish/message.py`: immutable message model and content hash
-- `tests/`: unit-style coverage built mostly around mocks
+Follow the [runtime overview](architecture.md#runtime-boundaries) to identify the affected services.
+Both `ish` and `python -m ish` use [the dispatcher](../src/ish/cli.py).
+Without a subcommand, they run the standalone sorter. `python -m ish.app` runs it directly.
+
+| Entry point | Start in `src/ish/` | Follow the work |
+| --- | --- | --- |
+| Standalone | `app.py`, `settings.py` | `training_manager.py`, `classification_service.py`, `imap.py`, `metrics.py` |
+| `accounts` | `account_cli.py`, `account_api.py` | `account_registry.py` for ownership and upgrades, `yaml_import.py` for explicit import |
+| `worker` | `account_worker.py` | `sorting_preview.py` for one imported account simulation |
+| `index` | `index_cli.py` | `account_indexing.py`, `observation_evidence.py`, `registry_embeddings.py` |
+| `train` | `training_cli.py` | `account_training.py`, `training_corpus.py`, `message_library.py` |
+| `automatic` | `automatic_sorting.py` | `automatic_prediction.py` for scoring shared with `indexed_preview.py` |
 
 ## Risk areas
 
-- `Message.hash()` is content-based and does not include UID. Cache mapping behavior depends on that design.
-- `SQLiteCache.store_message()` rewrites folder associations for a hash before inserting the current mapping.
-- `ISH.run()` can trigger both training and classification in one session.
-- `ClassificationService.move_messages()` is the last step before side effects on a mailbox. Changes there need careful tests.
-- Interactive vs unattended classification changes which IMAP search criteria are used and how moved messages are flagged.
+**Standalone.** `ISH.run()` can train and classify in one session.
+Interactive and unattended runs use different IMAP search criteria and flag handling.
 
-## Good Default Framing
+In `message.py`, `Message.hash()` excludes the UID.
+In `db.py`, `SQLiteCache.store_message()` replaces folder mappings for that hash.
+Check `message_repository.py` and `embedding_store.py` for cache hits and misses.
 
-When asking for work, include:
+**Registry.** Preview approvals use `move_runner.run_apply()`. Automatic sorting calls `move_apply.apply_operation()` directly.
+Both paths use the [shared move service](architecture-decisions.md#separate-prediction-from-permission-to-move) with different authorization rules.
+Check the durable claim in `move_store.py` before `UID MOVE`. Check destination flag verification in `move_apply.py` afterward.
+Never retry an uncertain move automatically.
 
-- the target files or area
-- whether behavior may change
-- whether tests should be added or updated
-- whether live IMAP/OpenAI calls are allowed
-- any design questions you want the agent to investigate
-- the intended branch or PR type if you want GitHub naming to follow a repo convention
+## Prompt recipes
 
-## Prompt Recipes
+State the task, affected area, allowed behavior changes and verification scope.
+The [repository rules](../AGENTS.md) apply even when a prompt omits them.
 
-### Request an Enterprise Architect review
-
-```text
-Compare the proposed change with the accepted decisions and roadmap.
-Identify unnecessary code, duplicate tests and risks to supported behavior.
-Discuss departures with the maintainer. Recommend a PR sequence to the Architect.
-Leave code and tests unchanged.
-```
-
-### Explore before editing
-
-```text
-Inspect the classifier and cache flow in this repo before changing anything.
-Summarize the relevant files, identify risks, and do not edit yet.
-```
-
-### Fix a bug with tests first
-
-```text
-Reproduce and fix the bug in `src/ish/app.py` where ...
-Add or update the smallest relevant pytest coverage first, then implement the fix.
-Avoid live IMAP or OpenAI calls.
-```
-
-### Safe refactor
-
-```text
-Refactor `src/ish/imap.py` for readability without changing behavior.
-Keep the diff tight and preserve current tests. Verify the relevant pytest file using the build and test rules.
-```
-
-### Review a risky area
-
-```text
-Review the move and cache logic for regressions.
-Focus on message movement, folder-to-hash mapping, migration behavior, and threshold handling.
-List findings first with file references. Do not edit code yet.
-```
-
-### Add a feature without touching live services
-
-```text
-Add support for ...
-Use offline fixtures and mocks. Keep all required checks and applicable independent QA.
-Do not run commands that talk to a real IMAP server or OpenAI.
-```
-
-### Ask for implementation plus architectural feedback
-
-```text
-Make the requested change, pair it with practical unit or regression tests, and
-also call out any architectural or design observations that the change reveals.
-Keep the feedback short and action-oriented.
-```
-
-### Docs sync
-
-```text
-Update the repo docs to match the current code paths and CLI behavior.
-If the README is outdated, fix it in the same change.
-```
-
-### Ask for a clean GitHub-ready change
-
-```text
-Make this change as a clearly scoped `<type>` change, use the repo branch naming
-convention, and propose a PR title that cleanly communicates whether this is a
-feature, fix, refactor, docs, test, or chore change.
-```
-
-## Repo-Specific Reminders
-
-- Use `ish` or `python -m ish.app` for standalone sorting, `ish accounts` for account commands and `ish worker` for one imported account simulation.
-- Use offline fixtures by default. A dry run can still contact IMAP and OpenAI.
-- [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
-- Follow the [validation rules](../AGENTS.md#safe-validation) and [reuse matching results](#coordinate-builds-and-tests).
-- The [repository rules](../AGENTS.md) apply even when the prompt omits them.
-- All agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
-- Ask explicitly for a branch and PR type if you want Codex to keep GitHub hygiene tight.
-
-## Example High-Quality Request
-
-```text
-Inspect `src/ish/app.py` and `src/ish/db.py`, explain how cached embeddings are reused,
-then patch the bug causing stale folder mappings. Add the smallest regression test that
-covers the change and verify the relevant pytest target. Also note any architectural
-issues the change reveals. Do not use live IMAP or OpenAI.
-```
+| Task | Example |
+| --- | --- |
+| Explore | Trace a standalone cache miss from message lookup to embedding generation. Identify risks without editing files. |
+| Fix | Reproduce the stale folder mapping with an offline regression test. Fix the cause. Report the affected checks. |
+| Review | Inspect both registry dispatch paths for duplicate sends after a timeout. Cite the claim and recovery code. |
