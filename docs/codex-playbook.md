@@ -13,17 +13,48 @@ Use the task description or PR body for the brief. Link existing decisions and [
 1. Prefer one fresh developer chat per PR. Keep the same owner through verification and merge coordination.
 2. Keep long-term design discussions in the Architect and Enterprise Architect chats.
    Record agreed decisions in the [decision record](architecture-decisions.md) and priorities in the [roadmap](roadmap.md).
-3. Read the relevant sections and changed files first. Expand the scope when dependencies or risks require it.
-4. Filter command output, CI logs, metrics and inventories before sharing them.
-   Include failures, totals, gaps and links to the evidence. Keep Operator investigations separate and share only sanitized summaries.
-5. For a handoff, summarize scope, base and head commits, decisions, verification results, pending checks, open findings and the next action.
-   Link the brief and evidence. Avoid copying chat history.
+3. Check existing evidence before repeating a read. Reuse it only while its inputs, scope and assumptions remain valid.
+   If a handoff lacks evidence, request the missing result or read the specific message.
+4. Select fields, paths and ranges before returning tool output to the chat.
+   Expand the view when risks, dependencies or missing evidence require it.
+
+| Source | Start with | Expand when needed |
+| --- | --- | --- |
+| Code and documentation | Changed paths, diff summary and relevant sections | Inspect affected functions, callers, tests and decisions. |
+| Tests and CI | Original exit status or job conclusion, totals, failures, skips and coverage gaps | Inspect failing cases, tracebacks and relevant log excerpts. |
+| Operator checks | Health, time window, aggregate counts and gaps | Investigate anomalies or material changes. Share only [sanitized findings](#operator-evidence). |
+
+Preserve the original command's exit status when filtering output.
+A successful filter cannot establish that the check passed.
+Keep all required checks and independent QA scenarios. Link existing reports so reviewers can inspect the details.
+
+### Ten-PR trial
+
+1. Count distinct PRs merged into `main` after [#89](https://github.com/frli4797/imap_sorting_hat/pull/89) in merge order.
+   Include work already in progress. Preserve reviews already required for that work. Exclude unmerged closures.
+2. Record the [review tier](architecture-decisions.md#review-tiers), reason and required reviewers in the brief or PR.
+   The developer proposes the tier. The Architect resolves uncertainty or disagreement. Use the higher tier until resolved.
+3. If scope or risk increases, pause affected work. Obtain any additional design approvals before continuing.
+   Never lower the tier to expedite a merge.
+4. Immediately before merge, recheck the count and account for concurrent merges.
+   If eligibility is uncertain or ten PRs have merged, require both architecture reviews for every PR.
+   After the trial, keep both reviews until the maintainer decides otherwise. Retain all Significant requirements throughout.
+
+Use the existing **Independent reviews** section to record the actual review path, including any earlier process retained.
+Mark roles outside the tier as inapplicable. Never mark a missing required verdict as inapplicable.
+
+After ten merges, compare the trial with PRs #85 through #89 by risk and workload.
+For each PR, report reviewers, rounds and time from opening to merge.
+Include unique blockers by reviewer, duplicate findings, redundant verification, context growth and escaped defects.
+Separate overlapping work and missing evidence from measured results. Identify any missed safeguards.
+Recommend whether to adopt, adjust or stop the trial. Leave that decision to the maintainer.
 
 ### Before coding
 
-Treat changes to shared rules, persistent state, mailbox safety, provider costs or recovery as significant.
-Also include changes with material effects on complexity or runtime.
-For routine changes, state the scope and verification plan. Skip only the proposal review.
+Apply the [review tiers](architecture-decisions.md#review-tiers) and [trial limits](#ten-pr-trial).
+For Small and Standard changes, state the scope and verification plan.
+For Standard, document the affected behavior and relevant complexity evidence.
+Ask the Enterprise Architect to review design or complexity concerns. Escalate any Significant trigger.
 
 If a production assumption could change the design, scope or acceptance criteria, check [Operator evidence](#operator-evidence) before deciding.
 Reuse applicable findings. Ask the Operator directly for missing evidence while independent work continues.
@@ -78,26 +109,43 @@ A source checkout test cannot verify the installed wheel or Docker image.
 5. After simplification, [verify affected checks on the new revision](#coordinate-builds-and-tests). Report what you removed or why further cuts would lose coverage or behavior.
 6. For significant changes, compare actual costs with the brief. Include the [complexity evidence](architecture-decisions.md#review-complexity-against-business-value) once in the PR.
 
+### Review handoff
+
+Use the existing brief or PR body for one shared handoff. Link evidence where it already exists.
+For proposals, describe planned checks and expected risks. For PRs, use the following steps.
+
+1. State the scope, constraints, decisions and changed responsibilities. For a PR, include the exact base and head commits.
+2. Identify critical paths and failure cases. Point to the relevant files, functions and regression tests.
+3. Summarize verification results, pending checks, coverage gaps and open findings. State the next action and who owns it.
+4. On revision, identify what changed since the last review. Flag any evidence that no longer applies.
+
+Each PR reviewer independently inspects the revision and its critical paths.
+The Architect traces behavior, recovery and regression coverage.
+For significant changes, the Enterprise Architect starts with the PR's Architecture and Measurements sections.
+Verify the claims against the implementation and tests. Inspect the full diff whenever necessary.
+
 ### Independent reviews
 
-1. Assign an Architect and an Enterprise Architect separate from each other and the developer.
+1. Assign the reviewers required by the tier and trial limits. Keep them independent of each other and the developer.
    Prefer a fresh agent for each reviewer and task. Reviewers must not delegate.
-2. Give both the same proposal or revision, constraints and evidence. For routine work, supply the scope and verification plan.
-3. Start both reviews in parallel when practical. If capacity requires sequential reviews, collect both assessments before sharing findings.
+2. Give each reviewer the same proposal or revision and [review handoff](#review-handoff).
+3. Start reviews in parallel when practical. Collect all independent assessments before sharing findings between reviewers.
 4. Ask each reviewer for one verdict and one consolidated list. Include evidence, impact and the smallest correction for each finding.
    Each reviewer sends the verdict to the owner once per revision. The owner waits for findings without polling other chats.
-5. Combine overlapping findings once. Record both verdicts and missing evidence with the task.
+5. Combine overlapping findings once. Record each verdict and missing evidence with the task.
 
-For proposals, obtain both verdicts before coding. Keep the reviewed brief with the task until the PR exists.
+Obtain all required proposal approvals before coding. Keep the reviewed brief with the task until the PR exists.
 
 For PRs, use the following steps.
 
-1. Identify the exact base and head commits for both reviewers.
+1. Confirm that each assigned reviewer assessed the exact base and head commits in the handoff.
 2. Record the review results in the PR. Include proposal verdicts when applicable.
 3. Resolve blockers in one pass where practical.
-4. If the revision changes, have both reviewers check the changes and possible regressions.
+4. If the revision changes, have each assigned reviewer inspect the delta and possible regressions.
+   For a rebase, check the conflict resolution and interactions with the new base.
+   Reuse valid evidence. Obtain fresh verdicts on the final revision.
 5. If assumptions change, reopen the affected design review.
-6. Require both reviewers to clear the final revision before merge. Mark unavailable reviews as pending.
+6. Require every assigned reviewer to clear the final revision before merge. Mark unavailable reviews as pending.
 
 | Reviewer | Proposal | Implementation |
 | --- | --- | --- |
@@ -131,7 +179,7 @@ Live mailbox access and embedding requests require explicit [live verification i
 4. Check aggregate trends in VictoriaMetrics. Use VictoriaLogs to investigate failures and recovery.
 5. Record the time window, workload, units and sanitized source references. Mark gaps as unknown.
 6. Separate observations from interpretation. Recommend the smallest response and identify what could change the conclusion.
-7. Give the developer and both reviewers the same summary. Supply synthetic reproduction steps when practical.
+7. Give the developer and all assigned reviewers the same summary. Supply synthetic reproduction steps when practical.
 
 For example, ask how many idle polls made provider requests during a specific release.
 Report the number of observable polls and any coverage gaps. Missing events cannot establish safety.
