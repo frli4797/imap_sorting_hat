@@ -7,16 +7,17 @@ Use the [architecture overview](docs/architecture.md) for current behavior and t
 - Follow the [developer implementation contract](docs/codex-playbook.md#developer-implementation-contract).
   Keep one developer responsible for the change, reviews and CI through merge coordination.
   Prefer a fresh developer chat per PR.
-- Before significant implementation, obtain independent Architect and Enterprise Architect reviews of the same proposal.
-  Require both reviewers to clear the exact final revision of every PR before merge.
-  Launch separate reviewers in parallel when practical. Give both the same evidence.
-  Return one consolidated verdict per reviewer to the owner. Reviewers must not delegate.
+- Select reviewers by [risk tier](docs/architecture-decisions.md#review-tiers). Check [trial eligibility](docs/codex-playbook.md#ten-pr-trial) before merge.
+  Outside the trial or when eligibility is uncertain, require both architecture reviewers on every PR.
+  Significant changes always require independent Architect and Enterprise Architect approval before implementation and again before merge.
+  Preserve required QA and checks. Obtain every required verdict on the exact final revision.
+  Run independent reviews in parallel when practical. Reviewers must not delegate.
 - Follow the [architecture review roles](docs/architecture-decisions.md#architecture-review-roles).
   The Enterprise Architect reviews decisions with the maintainer and sends recommendations to the Architect.
   In this role, edit only documentation and agent guidance.
 - If production behavior could change a decision, use [Operator evidence](docs/codex-playbook.md#operator-evidence).
   The Operator monitors deployments, code size, complexity and operating costs across releases.
-  Keep investigations read-only. Share sanitized findings with the developer and both reviewers.
+  Keep investigations read-only. Share sanitized findings with the developer and all assigned reviewers.
   The Operator has no approval authority.
 - Follow the [architecture decisions](docs/architecture-decisions.md#discuss-departures-with-the-human-maintainer).
   Discuss departures from agreed principles or priorities with the human maintainer before implementation.
@@ -28,10 +29,11 @@ Use the [architecture overview](docs/architecture.md) for current behavior and t
 
 ## Context management
 
-Follow the [context and handoff guidance](docs/codex-playbook.md#manage-context).
-Read relevant sections first. Filter large outputs. Link evidence and decisions.
-Wait for review findings without polling other chats.
-For handoffs, summarize scope, revision, decisions, verification, open findings and the next action.
+Follow the [context guidance](docs/codex-playbook.md#manage-context).
+Filter large results before they enter the chat. Preserve exit status, failures and coverage gaps.
+Reuse evidence while its inputs and scope remain valid. Read only missing or changed sections first.
+Use one [review handoff](docs/codex-playbook.md#review-handoff) for all assigned reviewers.
+Wait for verdicts without polling other chats. Keep each review independent.
 
 ## Safe Validation
 

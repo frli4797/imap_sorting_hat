@@ -2,7 +2,7 @@
 
 [Runtime overview](architecture.md) · [Migration and recovery](migration.md) · [HTTP API](api.md)
 
-First recorded 2026-12-14. Updated 2026-12-29.
+First recorded 2026-12-14. Updated 2026-12-30.
 
 Use this record to decide how ISH should behave. The [runtime overview](architecture.md) describes the merged implementation.
 The [roadmap](roadmap.md) owns priorities and remaining work.
@@ -13,22 +13,48 @@ The [roadmap](roadmap.md) owns priorities and remaining work.
 | --- | --- |
 | Human maintainer | Decide whether to change architectural principles or priorities and whether to grant exceptions. |
 | Enterprise Architect | Review proposals and implementation against these decisions. Discuss gaps and trade-offs with the maintainer. Record agreed principles and send recommendations to the Architect. Leave code and tests unchanged. |
-| Architect | Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Check failure scenarios, preserved behavior and regression coverage. |
+| Architect | Own risk classification. Translate agreed decisions into scoped PRs. Identify dependencies, acceptance criteria and obsolete behavior. Check failure scenarios, preserved behavior and regression coverage. |
 | Developer | Own the proposal, implementation, tests, guides and fixes. Simplify the change before review. Raise conflicts before changing behavior. |
+| QA | Independently exercise distinct behavioral risks. Report failures and coverage gaps to the developer. |
 | Operator agent | Investigate production behavior. Maintain historical measurements and report operational risks. Advise the team without approving changes. |
 
 The deployed version can differ from `main`. Use [Operator evidence](codex-playbook.md#operator-evidence) to test assumptions about real workloads and failures.
 The Operator agent cannot exercise the human operator's authority over deployments, recovery or spending.
-The Architect assesses coupling and maintainability. The Enterprise Architect weighs complexity trends against business value.
 Historical measurements supplement the developer's exact PR comparison. They add no review gate.
 
 Use the [developer implementation contract](codex-playbook.md#developer-implementation-contract) for proposals and PR reviews.
 Separate correctness and complexity reviews help catch different failures before they become expensive to fix.
-The Architect checks behavior and recovery. The Enterprise Architect challenges unnecessary responsibilities, state and test complexity.
-Each reviewer assesses the same revision independently. Run both reviews in parallel when practical.
+The Architect checks behavior, recovery, coupling and maintainability.
+The Enterprise Architect weighs complexity against business value and challenges unnecessary responsibilities, state and test complexity.
 
 Reviewers should identify the affected decision, show evidence of the gap and recommend the smallest change that resolves it.
 Routine implementation choices within the agreed design remain with the Architect and developers.
+
+### Review tiers
+
+**Maintainer-approved trial, 2026-12-30.** Apply these tiers to the first ten PRs merged into `main` after [#89](https://github.com/frli4797/imap_sorting_hat/pull/89).
+Only eligible Small and Standard PRs can use fewer than two architecture reviewers.
+Independent reviews caught training label loss and misleading confirmation details in [#88](https://github.com/frli4797/imap_sorting_hat/pull/88).
+Routine edits can require the same coordination with fewer distinct risks.
+Use risk and affected responsibilities to select reviewers. Line counts alone cannot establish safety.
+
+| Tier | Scope | Before implementation | Independent approval of the final revision |
+| --- | --- | --- | --- |
+| Small | Documentation corrections, routine version updates, isolated test improvements or mechanical cleanup without behavior changes | Record scope and verification plan. | One qualified reviewer, usually the Architect. |
+| Standard | Local fixes, contained UI changes or refactoring within established boundaries | Ask the Architect to review design choices when needed. | Architect and independent QA for applicable behavioral risks. Add the Enterprise Architect for design or complexity concerns. |
+| Significant | Any trigger below | Both the Architect and Enterprise Architect must approve the same brief independently. | Both architecture reviewers and all applicable independent QA. |
+
+Use Significant for changes to any of the following areas.
+
+- Mailbox safety or movement, account or owner isolation, authentication or authorization.
+- Persistent state, migrations, recovery, training eligibility, classification semantics or provider costs.
+- Shared business rules, architectural boundaries, agreed principles, quality gates, CI or release mechanisms.
+- Material changes in complexity or runtime cost.
+
+Apply the highest relevant tier. Preserve every existing Significant safeguard, including [complexity evidence](#review-complexity-against-business-value).
+Every tier retains developer verification, required CI, applicable safety checks and separate maintainer authorizations.
+Follow the [trial procedure](codex-playbook.md#ten-pr-trial) for escalation and evaluation.
+After the tenth merge, require both architecture approvals on every PR unless the maintainer explicitly extends or adopts the trial.
 
 ## Discuss departures with the human maintainer
 
