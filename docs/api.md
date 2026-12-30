@@ -83,7 +83,9 @@ The [daemon startup controls](usage.md#run-registry-automatic-sorting) also appl
 | `POST /v1/accounts/{id}/imap/folders` | Selectable `folders` and `resolved` source and destination lists |
 
 Add `?hierarchy=true` to receive `hierarchy` with each listed mailbox's `name`, `delimiter`,
-and `selectable` status. A null delimiter means a flat mailbox name.
+`selectable` status and `effective` role. A null delimiter means a flat mailbox name.
+The resolver returns `source`, `destination`, `ignored`, or `unassigned` for the submitted rules.
+A destination role indicates folder eligibility for the discovery. It does not report training or predictions.
 The browser uses these fields to display both selectable mailboxes and hierarchy containers.
 
 Send `{}` to check the current settings. To test a change, send the proposed IMAP

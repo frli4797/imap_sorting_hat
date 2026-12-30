@@ -178,6 +178,7 @@ An unsuccessful fit leaves the previous publication available while its manifest
 The IMAP settings editor uses account-scoped discovery to build a folder tree from the server's hierarchy.
 It maps draft source, destination and ignore rules onto that tree. The account API resolves effective
 selections through the same rules as the CLI.
+The editor clears the effective results when the draft changes and updates them on explicit discovery.
 
 The [WSGI app](../src/ish/account_api.py) serves the [web picker](../web/).
 The picker and [account CLI](../src/ish/account_cli.py) use the same

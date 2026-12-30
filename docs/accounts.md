@@ -61,8 +61,10 @@ original value.
 Use **Include subfolders** to apply a rule to the entire branch.
 An **Inherited rule** comes from a selected ancestor. The server applies ignore rules and the
 [destination leaf requirement](configuration.md#folder-selection) when resolving the selections.
+**Effective behavior** shows how the server resolved the current rules for the discovered folders.
+An eligible destination leaf can still lack training or predictions.
+After editing or saving the rules, choose **Refresh folders** to update the effective behavior.
 Use **Edit folder paths manually** to edit rules for folders the discovery did not return.
-Choose **Discover folders** again to refresh the tree.
 
 Use these CLI commands to check the current settings.
 

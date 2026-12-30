@@ -1,4 +1,5 @@
 const roles = { source_folders: "Source", destination_folders: "Destination", ignore_folders: "Ignore" };
+const behavior = { source: "Scanned source", destination: "Eligible destination leaf", ignored: "Ignored" };
 
 /** Match IMAP's case-insensitive INBOX key and preserve other mailbox names. */
 export function folderRuleKey(name) {
@@ -7,7 +8,7 @@ export function folderRuleKey(name) {
 
 function hierarchy(folders) {
   const roots = new Map();
-  for (const { name, delimiter, selectable } of folders) {
+  for (const { name, delimiter, selectable, effective } of folders) {
     const parts = delimiter ? name.split(delimiter) : [name];
     let children = roots;
     for (const [index, label] of parts.entries()) {
@@ -17,7 +18,7 @@ function hierarchy(folders) {
         children.set(key, { name: path, label: label || path, delimiter, selectable: false, children: new Map() });
       }
       const node = children.get(key);
-      if (index === parts.length - 1) Object.assign(node, { name, delimiter, selectable });
+      if (index === parts.length - 1) Object.assign(node, { name, delimiter, selectable, effective });
       children = node.children;
     }
   }
@@ -37,13 +38,21 @@ function ancestorRule(folder, name) {
 export function createFolderTree(list, changeRule) {
   let controls = [];
   let nodes = new Set();
+  let nextEffectiveId = 0;
 
-  function branch(folders, depth) {
+  function branch(folders, depth, showEffective) {
     return Array.from(folders.values(), (folder) => {
       nodes.add(folderRuleKey(folder.name));
       const item = document.createElement("li");
       const row = document.createElement("div");
       row.className = "folder-tree-row";
+      const effective = document.createElement("span");
+      effective.id = `folder-effective-${nextEffectiveId++}`;
+      effective.className = "folder-effective";
+      if (showEffective) {
+        const label = behavior[folder.effective] || (!folder.selectable ? "Container" : folder.children.size ? "Parent folder" : "Unused");
+        effective.textContent = `Effective behavior: ${label}`;
+      }
       const name = document.createElement("strong");
       name.textContent = folder.label;
       name.title = folder.name;
@@ -59,7 +68,7 @@ export function createFolderTree(list, changeRule) {
         };
         toggle.addEventListener("click", () => { children.hidden = !children.hidden; updateToggle(); });
         updateToggle();
-        children.append(...branch(folder.children, depth + 1));
+        children.append(...branch(folder.children, depth + 1, showEffective));
         row.append(toggle);
         item.append(row, children);
       } else {
@@ -67,6 +76,7 @@ export function createFolderTree(list, changeRule) {
       }
       row.append(name);
       if (!folder.selectable) row.append(" (container)");
+      row.append(effective);
       const choices = document.createElement("div");
       choices.className = "folder-tree-roles";
       for (const [role, title] of Object.entries(roles)) {
@@ -79,7 +89,7 @@ export function createFolderTree(list, changeRule) {
         select.add(new Option("Include subfolders", "recursive"));
         const inherited = document.createElement("small");
         inherited.id = `folder-inheritance-${controls.length}`;
-        select.setAttribute("aria-describedby", inherited.id);
+        select.setAttribute("aria-describedby", `${inherited.id} ${effective.id}`);
         select.addEventListener("change", () => changeRule(role, folder.name, select.value));
         label.append(title, select, inherited);
         choices.append(label);
@@ -90,10 +100,19 @@ export function createFolderTree(list, changeRule) {
     });
   }
 
-  function render(folders) {
+  function render(folders, current = false) {
     controls = [];
     nodes = new Set();
-    list.replaceChildren(...branch(hierarchy(folders), 0));
+    nextEffectiveId = 0;
+    const showEffective = current && folders.every(({ effective }) =>
+      effective === "unassigned" || Object.hasOwn(behavior, effective),
+    );
+    list.replaceChildren(...branch(hierarchy(folders), 0, showEffective));
+    return showEffective;
+  }
+
+  function clearEffective() {
+    for (const label of list.querySelectorAll(".folder-effective")) label.textContent = "";
   }
 
   function update(settings) {
@@ -109,5 +128,5 @@ export function createFolderTree(list, changeRule) {
     return Object.values(entries).flat().filter(({ name }) => name && !nodes.has(folderRuleKey(name))).length;
   }
 
-  return { render, update };
+  return { render, update, clearEffective };
 }

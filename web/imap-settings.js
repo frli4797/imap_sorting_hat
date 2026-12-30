@@ -8,6 +8,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const form = document.querySelector("#imap-form");
   const status = document.querySelector("#imap-status");
   const edit = document.querySelector("#edit-imap");
+  const listNotice = document.querySelector("#imap-list-notice");
   const back = document.querySelector("#back-to-preview");
   const cancelEdits = document.querySelector("#cancel-imap");
   const discard = document.querySelector("#discard-imap");
@@ -25,7 +26,8 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const discoveryStatus = document.querySelector("#imap-discovery-status");
   const manualPaths = document.querySelector("#imap-folder-paths");
   const unlisted = document.querySelector("#imap-unlisted");
-  const targets = document.querySelector("#imap-targets");
+  const effectiveStatus = document.querySelector("#imap-effective-status");
+  const discoverButton = document.querySelector("#discover-imap");
   const groups = Array.from(form.querySelectorAll("[data-folder-group]"));
   const tree = createFolderTree(document.querySelector("#imap-listed-folders"), (role, name, scope) => {
     const group = groups.find((field) => field.dataset.folderGroup === role);
@@ -61,7 +63,8 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     discoveries.hidden = true;
     manualPaths.open = true;
     tree.render([]);
-    targets.textContent = "";
+    effectiveStatus.textContent = "";
+    discoverButton.textContent = "Discover folders";
     unlisted.textContent = "";
   }
 
@@ -72,8 +75,17 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   }
 
   function rulesEdited() {
-    targets.textContent = "";
     if (discoveries.hidden) return;
+    clearEffective();
+    updateRules();
+  }
+
+  function clearEffective() {
+    tree.clearEffective();
+    effectiveStatus.textContent = "Refresh folders to check effective behavior for these rules.";
+  }
+
+  function updateRules() {
     const count = tree.update(values());
     unlisted.textContent = count ? `${count} unlisted rule(s) in Edit folder paths manually.` : "";
   }
@@ -134,6 +146,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     if (panel.hidden === !open) return;
     if (open) onVisibilityChanged(true);
     panel.hidden = !open;
+    listNotice.hidden = open || !account;
     edit.setAttribute("aria-expanded", String(open));
     if (!open) onVisibilityChanged(false);
   }
@@ -144,6 +157,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     setOpen(false);
     account = id;
     edit.hidden = !id;
+    listNotice.hidden = !id;
   }
 
   function addEntry(group, entry = "") {
@@ -175,7 +189,10 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   }
 
   for (const group of groups) {
-    group.querySelector(".add-folder").addEventListener("click", () => addEntry(group).focus());
+    group.querySelector(".add-folder").addEventListener("click", () => {
+      addEntry(group).focus();
+      rulesEdited();
+    });
     group.addEventListener("input", rulesEdited);
   }
   manualPaths.addEventListener("invalid", () => { manualPaths.open = true; }, true);
@@ -325,26 +342,28 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     });
   });
   function discover(payload, background = false) {
-    const ruleSignature = () => {
-      const settings = values();
-      return JSON.stringify(groups.map((group) => settings[group.dataset.folderGroup]));
-    };
-    const requested = ruleSignature();
+    const ruleSignature = (settings) => JSON.stringify(groups.map((group) =>
+      settings[group.dataset.folderGroup].map((entry) => typeof entry === "string"
+        ? [entry, false] : [entry.name, Boolean(entry.include_subfolders)]),
+    ));
+    const requested = ruleSignature(background ? snapshot : payload);
+    if (!discoveries.hidden) clearEffective();
     request("/folders?hierarchy=true", "POST", payload, (result) => {
-      tree.render(result.hierarchy || result.folders.map((name) => ({ name, selectable: true })));
+      const current = payload.revision === snapshot.revision && requested === ruleSignature(values());
+      const resolved = tree.render(result.hierarchy || result.folders.map((name) => ({ name, selectable: true })), current);
       discoveries.hidden = false;
+      discoverButton.textContent = "Refresh folders";
       if (!manualPaths.contains(document.activeElement)) manualPaths.open = false;
-      rulesEdited();
-      const destinations = result.resolved.destination_folders;
-      if (requested === ruleSignature()) {
-        targets.textContent = destinations.length
-          ? `Selected leaf destinations: ${destinations.join(", ")}`
-          : "No selected destination resolved to a selectable leaf folder.";
+      updateRules();
+      if (resolved) {
+        effectiveStatus.textContent = "Effective behavior for the discovered folders and these rules. Destination eligibility does not indicate training or predictions.";
+      } else {
+        clearEffective();
       }
       (background ? discoveryStatus : status).textContent = "Folders discovered.";
     }, background);
   }
-  document.querySelector("#discover-imap").addEventListener("click", () => {
+  discoverButton.addEventListener("click", () => {
     const payload = checkedValues();
     if (payload) discover(payload);
   });

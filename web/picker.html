@@ -23,10 +23,11 @@
       <div id="accounts" hidden>
         <label class="sr-only" for="account">Select an account</label>
         <select id="account"></select>
-        <button id="edit-imap" class="link-button" type="button" aria-controls="imap-settings" aria-expanded="false" hidden>Account details</button>
+        <button id="edit-imap" class="link-button" type="button" aria-controls="imap-settings" aria-expanded="false" aria-describedby="imap-list-notice" hidden>Account details</button>
         <button id="sign-out" class="link-button" type="button">Sign out</button>
       </div>
     </div>
+    <p id="imap-list-notice" class="page-width" hidden>With a saved login, Account details contacts the IMAP server to list folders without reading messages or changing mail.</p>
   </header>
   <main class="page-width">
     <p id="status" role="status">Checking your session…</p>
@@ -75,7 +76,7 @@
         <p id="imap-discovery-status" role="status"></p>
         <section id="imap-discovery" hidden aria-label="Mailbox folder tree">
           <ul id="imap-listed-folders"></ul>
-          <p id="imap-targets"></p>
+          <p id="imap-effective-status" role="status"></p>
           <p id="imap-unlisted"></p>
         </section>
         <details id="imap-folder-paths" open>

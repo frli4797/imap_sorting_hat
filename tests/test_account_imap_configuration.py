@@ -67,19 +67,28 @@ def test_folder_discovery_can_include_hierarchy(imap_settings):
     app, _, entries, tokens, _, _, mailbox, _, _ = imap_settings
     mailbox.list_folders.return_value = [
         ((), b"/", "INBOX"), ((b"\\Noselect",), b".", "Archive"),
-        ((), b".", "Archive.Receipts"), ((), None, "Flat/Name"),
+        ((), b".", "Archive.Receipts"), ((), b".", "Archive.Private.2026"), ((), None, "Flat/Name"),
     ]
     account, token = entries[0].id, tokens["alice"]
+    rules = {
+        "source_folders": ["INBOX", {"name": "Archive", "include_subfolders": True}],
+        "destination_folders": [{"name": "Archive", "include_subfolders": True}],
+        "ignore_folders": [{"name": "Archive.Private", "include_subfolders": True}],
+    }
     with app.test_client() as client:
-        flat = request(client, "POST", account, token, {}, "/folders").json
-        tree = request(client, "POST", account, token, {}, "/folders?hierarchy=true").json
+        flat = request(client, "POST", account, token, rules, "/folders").json
+        tree = request(client, "POST", account, token, rules, "/folders?hierarchy=true").json
     assert tree.pop("hierarchy") == [
-        {"name": "INBOX", "delimiter": "/", "selectable": True},
-        {"name": "Archive", "delimiter": ".", "selectable": False},
-        {"name": "Archive.Receipts", "delimiter": ".", "selectable": True},
-        {"name": "Flat/Name", "delimiter": None, "selectable": True},
+        {"name": "INBOX", "delimiter": "/", "selectable": True, "effective": "source"},
+        {"name": "Archive", "delimiter": ".", "selectable": False, "effective": "unassigned"},
+        {"name": "Archive.Receipts", "delimiter": ".", "selectable": True, "effective": "destination"},
+        {"name": "Archive.Private.2026", "delimiter": ".", "selectable": True, "effective": "ignored"},
+        {"name": "Flat/Name", "delimiter": None, "selectable": True, "effective": "unassigned"},
     ]
-    assert tree == flat and flat["folders"] == ["INBOX", "Archive.Receipts", "Flat/Name"]
+    assert tree == flat
+    assert flat["folders"] == ["INBOX", "Archive.Receipts", "Archive.Private.2026", "Flat/Name"]
+    assert flat["resolved"] == {"source_folders": ["INBOX"], "destination_folders": ["Archive.Receipts"]}
+    assert mailbox.list_folders.call_count == 2
     mailbox.fetch.assert_not_called()
     mailbox.select_folder.assert_not_called()
 
@@ -689,7 +698,9 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             page.get_by_role("button", name="Test IMAP login").click()
             expect(status).to_have_text("IMAP login succeeded.")
             page.get_by_role("button", name="Discover folders").click()
-            expect(page.locator("#imap-targets")).to_contain_text("Archive/Receipts")
+            expect(page.get_by_label("Destination for Archive/Receipts", exact=True)).to_have_accessible_description(
+                "Inherited rule Effective behavior: Eligible destination leaf"
+            )
             assert fake_imap.login.call_args.args == ("new-browser-login", "browser-write-only")
 
             for field, new_value, old_value in (
@@ -778,25 +789,30 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
 def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, configuration_url):
     """Edit a discovered hierarchy without losing unmatched paths or another account's draft."""
     from playwright.sync_api import expect, sync_playwright
+    from ish.account_configuration import ConfigurationError
     from ish.imap_configuration_probe import probe_account
 
-    app, _, entries, tokens, _, _, mailbox, _, runner = imap_settings
+    app, _, entries, tokens, files, _, mailbox, _, runner = imap_settings
     first, second = [entry.id for entry in entries[:2]]
     token = tokens["alice"]
+    files[1].write_text(files[1].read_text().replace("password: legacy-secret-1\n", ""))
     with app.test_client() as client:
         current = request(client, "GET", first, token).json
         saved = request(client, "PATCH", first, token, {
             "revision": current["revision"], "password": "synthetic-password",
             "source_folders": [{"name": "INBOX", "include_subfolders": True}, "Unlisted source"],
-            "destination_folders": ["Archive.2026", "Unlisted"],
+            "destination_folders": [{"name": "Archive.2026", "include_subfolders": False}, "Unlisted"],
         }).json
     mailbox.list_folders.return_value = [
-        ((), b".", "Inbox"), ((), b".", "INBOX.New"), ((), b".", "Archive.2026"),
+        ((), b".", "Inbox"), ((), b".", "INBOX.New"), ((), b".", "Archive"),
+        ((), b".", "Archive.2026"), ((), b".", "Archive.Private"),
         ((b"\\Noselect",), b".", "Labels"), ((), b".", "Labels.Review"), ((), None, "Flat/Name"),
     ]
-    entered, release = Event(), Event()
+    entered, release, fail_refresh = Event(), Event(), Event()
 
     def delayed(registry, owner, account, action, settings):
+        if fail_refresh.is_set():
+            raise ConfigurationError(502, "discovery_failed", "Synthetic discovery unavailable.")
         if account == first and settings.get("revision") != saved["revision"]:
             entered.set()
             assert release.wait(8)
@@ -814,6 +830,11 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             picker = page.get_by_label("Select an account")
             edit = page.get_by_role("button", name="Account details")
             picker.select_option(first)
+            expect(page.locator("#imap-list-notice")).to_be_visible()
+            expect(edit).to_have_accessible_description(
+                "With a saved login, Account details contacts the IMAP server to list folders without reading messages or changing mail."
+            )
+            runner.assert_not_called()
             edit.click()
             archive = page.get_by_label("Destination for Archive", exact=True)
             year = page.get_by_label("Destination for Archive.2026", exact=True)
@@ -821,9 +842,17 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             assert runner.call_args.args[-1] == {"revision": saved["revision"]}
             expect(page.get_by_label("Source for Inbox", exact=True)).to_have_value("recursive")
             descendant = page.get_by_label("Source for INBOX.New", exact=True)
-            expect(descendant).to_have_accessible_description("Inherited rule")
+            expect(descendant).to_have_accessible_description("Inherited rule Effective behavior: Scanned source")
             expect(descendant.locator("option:checked")).to_have_text("No direct rule")
             expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_be_visible()
+            expect(archive).to_have_accessible_description("Effective behavior: Parent folder")
+            expect(year).to_have_accessible_description("Effective behavior: Eligible destination leaf")
+            expect(page.get_by_label("Ignore for Labels", exact=True)).to_have_accessible_description(
+                "Effective behavior: Container"
+            )
+            expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_have_accessible_description(
+                "Effective behavior: Unused"
+            )
             expect(page.locator("#imap-unlisted")).to_contain_text("2 unlisted")
             for width in (390, 768, 1366):
                 page.set_viewport_size({"width": width, "height": 844})
@@ -832,14 +861,31 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             archive.select_option("recursive")
             page.get_by_label("Source for Inbox", exact=True).select_option("folder")
             page.get_by_label("Ignore for Labels.Review", exact=True).select_option("folder")
-            expect(page.locator("#imap-targets")).to_be_empty()
+            private = page.get_by_label("Ignore for Archive.Private", exact=True)
+            private.select_option("folder")
+            expect(page.locator("#imap-effective-status")).to_contain_text("Refresh folders")
+            expect(year).to_have_accessible_description("Inherited rule")
+            assert mailbox.list_folders.call_count == 1
+            refresh = page.get_by_role("button", name="Refresh folders")
+            fail_refresh.set()
+            refresh.click()
+            expect(page.locator("#imap-status")).to_have_text("Synthetic discovery unavailable.")
+            expect(private).to_have_accessible_description("")
+            fail_refresh.clear()
+            refresh.click()
+            expect(private).to_have_accessible_description("Effective behavior: Ignored")
+            expect(year).to_have_accessible_description("Inherited rule Effective behavior: Eligible destination leaf")
+            expect(descendant).to_have_accessible_description("Effective behavior: Unused")
+            assert mailbox.list_folders.call_count == 2
             page.get_by_role("button", name="Save IMAP settings").click()
             expect(page.locator("#imap-status")).to_have_text("IMAP settings saved.")
+            expect(page.locator("#imap-effective-status")).to_contain_text("Refresh folders")
+            assert mailbox.list_folders.call_count == 2
             with app.test_client() as client:
                 persisted = request(client, "GET", first, token).json
             assert persisted["destination_folders"] == ["Archive.2026", "Unlisted",
                                                           {"name": "Archive", "include_subfolders": True}]
-            assert persisted["ignore_folders"] == ["Labels.Review"]
+            assert persisted["ignore_folders"] == ["Labels.Review", "Archive.Private"]
             assert persisted["source_folders"] == ["INBOX", "Unlisted source"]
 
             page.get_by_role("button", name="Back to Preview").click()
@@ -849,15 +895,62 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             with page.expect_event("requestfailed", predicate=lambda request: f"/{first}/imap/folders" in request.url):
                 picker.select_option(second)
             edit.click()
+            expect(page.get_by_label("IMAP username")).to_have_value("legacy-1")
+            expect(page.locator("#imap-discovery")).to_be_hidden()
+            assert runner.call_args.args[2] == first
+            page.get_by_label("New IMAP password").fill("synthetic-second-password")
+            page.get_by_role("button", name="Discover folders").click()
             expect(year).to_have_value("")
             release.set()
             expect(page.get_by_text("Late", exact=True)).to_have_count(0)
-            expect(page.get_by_label("IMAP username")).to_have_value("legacy-1")
+            assert mailbox.list_folders.call_count == 3
             browser.close()
     finally:
         release.set()
     mailbox.fetch.assert_not_called()
     mailbox.move.assert_not_called()
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_does_not_apply_discovery_to_newer_draft_rules(imap_settings, configuration_url):
+    """Keep edits made during automatic discovery and resolve them only on refresh."""
+    from playwright.sync_api import expect, sync_playwright
+    from ish.imap_configuration_probe import probe_account
+
+    _, _, entries, tokens, _, _, mailbox, _, runner = imap_settings
+    started, release = Event(), Event()
+
+    def delayed(registry, owner, account, action, settings):
+        if set(settings) == {"revision"}:
+            started.set()
+            assert release.wait(8)
+        return probe_account(registry, owner, account, action, settings)
+
+    runner.side_effect = delayed
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(configuration_url)
+            page.get_by_label("Account credential").fill(tokens["alice"])
+            page.get_by_role("button", name="Sign in").click()
+            page.get_by_label("Select an account").select_option(entries[0].id)
+            page.get_by_role("button", name="Account details").click()
+            expect(page.locator("#imap-discovery-status")).to_have_text("Discovering folders…")
+            assert started.wait(5)
+            page.get_by_label("Source folder name", exact=True).fill("Archive/Receipts")
+            release.set()
+            receipts = page.get_by_label("Source for Archive/Receipts", exact=True)
+            expect(receipts).to_have_value("folder")
+            expect(receipts).to_have_accessible_description("")
+            expect(page.locator("#imap-effective-status")).to_contain_text("Refresh folders")
+            page.get_by_role("button", name="Refresh folders").click()
+            expect(receipts).to_have_accessible_description("Effective behavior: Scanned source")
+            browser.close()
+    finally:
+        release.set()
+    assert mailbox.list_folders.call_count == 2
+    mailbox.fetch.assert_not_called()
 
 
 def test_external_legacy_identity_change_cannot_reuse_bound_password(imap_settings):
