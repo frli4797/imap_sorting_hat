@@ -150,6 +150,16 @@ After verified cutover, address the warnings from the [RC2 build](https://github
 - Limit any pip root-user warning suppression to the disposable Docker builder stage. Keep other warnings visible.
 - Verify the offline tokenizer, its license and all picker assets in the wheel and [both image platforms](development.md#validate-the-edge-image).
 
+#### Skip full tests and Docker builds for documentation-only changes
+
+After verified cutover, apply this rule to pull requests and pushes to `main` that change only Markdown files under `docs/`.
+
+- Run link and diff checks. Report their result to satisfy required CI checks.
+- Skip the full test suite, including Chromium, and skip Docker builds. Leave staging on its last verified image.
+- Keep the usual checks for mixed changes, scripts, Compose files and other build inputs, including the root `README.md`.
+- If the changed files are uncertain, run the usual checks. Keep manual and release workflows unchanged.
+- Preserve the [staging checks](docker.md#automated-staging-refresh) that match each published image to its tested commit.
+
 #### Extend the web UI
 
 Extend the [web UI for setup, review and correction](architecture-decisions.md#use-the-web-ui-for-setup-review-and-correction).
