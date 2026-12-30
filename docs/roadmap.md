@@ -8,11 +8,14 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ### Qualify the registry release candidate
 
-Follow the [release procedure](development.md#prepare-a-release-candidate). Review the [v0.3.0-rc.2 release notes](release-notes.md) before tagging.
+Follow the [release procedure](development.md#prepare-a-release-candidate).
+Review the [v0.3.0-rc.3 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
-Verify [the indexing fix](https://github.com/frli4797/imap_sorting_hat/pull/80) on the pinned image with a known gap and no other backlog.
-Check for normal polling intervals and partial coverage.
+On the pinned image, verify the RC2 upgrade, folder discovery, local Preview and dry-run controls.
+Use synthetic mail to check navigation, manual filing, suggestion approvals and move receipts.
+Check training feedback for verified manual moves. Verify that uncertain and automatic moves give no feedback.
+Verify [normal polling with a known gap](https://github.com/frli4797/imap_sorting_hat/pull/80) and no other backlog. Coverage should remain partial.
 Keep `latest` on the stable release.
 
 ### Prepare for the production maintenance window
