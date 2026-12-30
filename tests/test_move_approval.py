@@ -500,29 +500,48 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
 
 @pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
 def test_picker_confirms_model_free_filing_across_widths(approval_fixture, approval_url):
-    """Keep manual filing explicit, scoped, and usable with no available predictions."""
+    """Keep the original suggestion distinct and confirm filing with or without a model."""
     from playwright.sync_api import expect, sync_playwright
 
     f = approval_fixture
     mailbox = f.mailboxes[0]
     target = "INBOX/Work/B"
-    with f.registry._connect() as db:
-        db.execute("DELETE FROM account_training_models")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
-        page = browser.new_page()
+        page = browser.new_page(viewport={"width": 320, "height": 720})
         page.goto(approval_url)
         page.get_by_label("Account credential").fill(f.tokens[0])
         page.get_by_role("button", name="Sign in").click()
         picker = page.get_by_label("Select an account")
         picker.select_option(f.accounts[0].id)
-        page.get_by_role("button", name="Preview sorting").click()
+        preview_button = page.get_by_role("button", name="Preview sorting")
+        preview_button.click()
+        invoice = page.locator("#preview-results > li").filter(has_text="Invoice")
+        confidence = invoice.locator(".row-score strong").inner_text()
+        assert confidence.endswith("%")
+        invoice.get_by_role("checkbox").check()
+        file_button = page.get_by_role("button", name="File in…")
+        file_button.click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_label("File selected messages in").select_option(target)
+        expect(dialog.locator(".confirm-destination")).to_have_text(f"INBOX → {target}")
+        expect(dialog).to_contain_text("Suggested folder: INBOX/Work/A")
+        expect(dialog).to_contain_text(f"Suggestion confidence: {confidence}")
+        expect(dialog).to_contain_text("Suggestion reason: Confident")
+        confirm = dialog.get_by_role("button", name="Confirm and file")
+        expect(confirm).to_be_in_viewport(ratio=1)
+        confirm.click()
+        expect(page.locator("#move-results")).to_contain_text("Moved")
+        first_move = ("INBOX", 1, target)
+        assert mailbox.native_moves == [first_move]
+        with f.registry._connect() as db:
+            db.execute("DELETE FROM account_training_models")
+        page.get_by_role("button", name="Refresh preview").click()
         expect(page.locator("#preview-status")).to_contain_text("Predictions unavailable")
         row = page.locator("#preview-results > li").filter(has_text="Already read")
         row.get_by_role("checkbox").check()
         expect(row).to_contain_text("Not scored")
         expect(page.get_by_role("button", name="Review selected moves")).to_be_disabled()
-        file_button = page.get_by_role("button", name="File in…")
         for width in (320, 790, 1366):
             page.set_viewport_size({"width": width, "height": 720})
             expect(file_button).to_be_in_viewport()
@@ -537,7 +556,7 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
             assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
             dialog.get_by_role("button", name="Cancel").click()
-            assert not mailbox.native_moves
+            assert mailbox.native_moves == [first_move]
         picker.select_option("")
         expect(file_button).to_be_hidden()
         picker.select_option(f.accounts[0].id)
@@ -548,7 +567,7 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
         page.get_by_label("File selected messages in").select_option(target)
         page.get_by_role("button", name="Confirm and file").click()
         expect(page.locator("#move-results")).to_contain_text("Moved")
-        assert mailbox.native_moves == [("INBOX", 3, target)]
+        assert mailbox.native_moves == [first_move, ("INBOX", 3, target)]
         browser.close()
 
 

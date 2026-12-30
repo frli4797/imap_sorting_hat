@@ -228,9 +228,11 @@ summary { color: var(--accent); cursor: pointer; width: fit-content; min-height:
   overflow-wrap: anywhere;
 }
 #confirm-moves::backdrop { background: #102a2280; }
+#confirm-moves[open] { display: flex; flex-direction: column; }
+#confirm-moves > :not(#confirm-list) { flex: none; }
 #confirm-count { margin-block: 0.25rem 0.75rem; color: var(--muted); }
 #filing-destination { display: block; max-width: 100%; margin-block: 0.25rem 0.75rem; }
-#confirm-list { max-height: 52vh; overflow-y: auto; padding: 0.25rem; }
+#confirm-list { min-height: 0; max-height: 52vh; overflow-y: auto; padding: 0.25rem; }
 #confirm-list li { padding-block: 0.75rem; border-top: 1px solid var(--line); }
 #confirm-list h3 { font-size: 1rem; }
 #confirm-list p { margin-block: 0.15rem; }

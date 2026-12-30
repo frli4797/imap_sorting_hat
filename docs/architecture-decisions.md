@@ -896,6 +896,8 @@ An alternate UID with matching content receives no label from the receipt.
 If a wrong receipt UID passes the flag check, the explicit choice still applies to the original source.
 If the receipt UID is missing and a different UID contains the message, an unverified outcome teaches nothing.
 A second registration of the same mailbox receives no positive feedback from the operation.
+An independent source label persists when the operation records no human choice for that observation.
+A recorded choice with mismatching source content is excluded.
 
 Explicit corrections and retirement retain precedence. External refiling can create an independently eligible observation.
 Content equality alone does not retract a human label. Revising a disputed choice requires explicit evidence

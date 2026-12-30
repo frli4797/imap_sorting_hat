@@ -391,6 +391,64 @@ def test_native_placement_label_after_destination_generation_change(
         assert labels("owner", account)[destination, 2, 2] == destination
 
 
+@pytest.mark.parametrize("versioned", [False, True], ids=["legacy", "shared_registration"])
+def test_moves_preserve_independent_source_labels(native_move_mailbox, tmp_path, monkeypatch, versioned):
+    """Keep an owned source label unless that registration deliberately files the copy."""
+    from ish.account_configuration import AccountConfigurationService
+    from ish.index_library import indexed_examples
+    from ish.indexed_preview import preview_account
+    from ish.move_apply import apply_operation
+    from ish.move_store import FILE, MoveStore
+    from test_account_indexing import index_connection
+
+    registry, account, mailbox, clock = native_move_mailbox
+    source, destination = DESTINATIONS[:2]
+    mailbox.folders[source][1].flags.discard(b"\\Seen")
+    run_pass(registry, account, mailbox)
+    original = observations(registry, account)[source, 1]
+    assert original.label == source
+    if versioned:
+        _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
+        run_pass(registry, shared, mailbox, owner="other")
+    config = AccountConfigurationService(registry)
+
+    def update(sources, destinations):
+        """Rediscover the same mailbox after changing folder roles."""
+        revision = config.resolve("owner", account).revision
+        config.update("owner", account, revision, dict(source_folders=sources, destination_folders=list(destinations)))
+        restart_poll(registry, account, mailbox, clock)
+
+    update(["INBOX", source], DESTINATIONS[1:])
+    assert observations(registry, account)[source, 1].label == source
+    if versioned:
+        store = MoveStore(registry)
+        preview = store.publish("owner", account, preview_account(registry, "owner", account))
+        ref = next(row["row_ref"] for row in preview["decisions"] if row["source_folder"] == source)
+        operation, created = store.start("owner", account, preview["preview_id"], [ref], "file",
+                                         action=FILE, destination=destination)
+        assert created
+        monkeypatch.setattr("ish.move_apply.account_connection", index_connection(mailbox))
+        apply_operation(registry, operation)
+        assert store.get_operation("owner", account, "file")["items"][0]["status"] == "applied"
+    else:
+        store, operation, item = move_item(registry, account, source, destination, 1)
+        historical_placement(mailbox, store, operation, item, acknowledged=True)
+
+    update(["INBOX"], DESTINATIONS)
+    restart_poll(registry, account, mailbox, clock)
+    rows = observations(registry, account)
+    assert rows[source, 1].observation_id == original.observation_id
+    assert rows[source, 1].label == (destination if versioned else source)
+    assert rows[destination, 2].label is None
+    if versioned:
+        for _ in range(2):
+            restart_poll(registry, shared, mailbox, clock, owner="other")
+        reopened = type(registry)(registry.path)
+        other = {(row.folder, row.uid): row for row in indexed_examples(reopened, "other", shared)}
+        assert (other[source, 1].state, other[source, 1].label) == ("observed", source)
+        assert other[destination, 2].label is None
+
+
 @pytest.mark.parametrize("receipt_present", [False, True], ids=["missing_receipt", "wrong_uid_verified"])
 def test_manual_feedback_stays_on_source_when_receipt_disagrees(
     native_move_mailbox, tmp_path, monkeypatch, receipt_present,

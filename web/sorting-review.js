@@ -288,7 +288,7 @@ export function createSortingReview({ onSessionExpired }) {
     const destination = filingDestination.value;
     applyMoves.disabled = dryRun || (filing && !destination);
     applyMoves.textContent = filing ? "Confirm and file" : "Confirm and move";
-    confirmList.replaceChildren(...items.map((item) => confirmationItem(filing ? { ...item, destination } : item)));
+    confirmList.replaceChildren(...items.map((item) => confirmationItem(item, filing ? destination : null)));
   }
 
   reviewMoves.addEventListener("click", () => reviewSelection(false));

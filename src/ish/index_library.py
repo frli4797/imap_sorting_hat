@@ -412,7 +412,7 @@ def move_label_guards(db, scope, account, binding, *, candidates=None):
 def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
     """Project one label per intact, independently eligible indexed observation."""
     binding = mailbox_binding(snapshot.values)
-    sources, moved, unresolved = move_label_guards(db, scope, account, binding)
+    _, moved, unresolved = move_label_guards(db, scope, account, binding)
     manual = _manual_move_labels(db, scope)
     has_label = db.execute("SELECT 1 FROM pragma_table_info('index_observations') WHERE name='filing_eligible'").fetchone()
     has_origin = db.execute("SELECT 1 FROM pragma_table_info('index_corrections') WHERE name='origin'").fetchone()
@@ -448,8 +448,6 @@ def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):
                 state, label = "manual_filing", destination
             else:
                 state = "uncertain_placement"
-        elif observation in sources:
-            state = "ish_move"
         else:
             state = "observed"
             label = folder if owned else None
