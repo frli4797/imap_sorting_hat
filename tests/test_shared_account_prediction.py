@@ -44,7 +44,9 @@ def test_preview_pages_pending_index_without_imap_or_provider(tmp_path, monkeypa
         rows = first.json["decisions"] + second.json["decisions"]
         assert len(rows) == 64
         assert len({(row["source_folder"], row["uidvalidity"], row["uid"]) for row in rows}) == 64
-        assert all(row["reason"] == "model_missing" and "proposal_id" not in row for row in rows)
+        assert all("proposal_id" not in row for row in rows)
+        assert {row["reason"] for row in rows if row["source_folder"] == "INBOX"} == {"model_missing"}
+        assert {row["reason"] for row in rows if row["source_folder"] != "INBOX"} == {"outside_sources"}
         assert any(row["review"]["subject"] == "Example 54" for row in first.json["decisions"])
     unexpected.assert_not_called()
 
@@ -200,13 +202,11 @@ def test_preview_pages_unreadable_gaps_and_keeps_legacy_index_readable(tmp_path,
         from types import SimpleNamespace
         from ish import indexed_preview
         from ish.account_indexing import retry_unreadable
-        from test_account_indexing import index_connection
 
         model = SimpleNamespace(scope=SimpleNamespace(generations={}), publication="synthetic", report={})
         score = Mock(return_value=[])
         with monkeypatch.context() as context:
             context.setattr(indexed_preview, "load_model", lambda *_: model)
-            context.setattr(indexed_preview, "account_connection", index_connection(mailbox))
             context.setattr(indexed_preview, "score_sources", score)
             ready = preview(client, first["next_after"])
             assert ready["model_status"] == "ready"

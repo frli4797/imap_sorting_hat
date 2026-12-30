@@ -1,18 +1,16 @@
-"""Page through account observations and score live eligible copies from the index."""
+"""Page through account observations and score indexed suggestions from the index."""
 
 import json
 import os
-from collections import defaultdict
 from datetime import datetime, timezone
 from time import monotonic
 
-from .account_configuration import AccountConfigurationService, ConfigurationError
-from .account_mailbox import account_connection, discover_folders, mailbox_binding, time_remaining, uid_field
+from .account_configuration import ConfigurationError
+from .account_mailbox import mailbox_binding
 from .automatic_model import load_model
 from .automatic_prediction import score_sources
 from .folders import mailbox_name_key
-from .index_library import decode_stored_message, discovery_keys, scoped_id
-from .move_apply import StaleMove, verify_training_folders
+from .index_library import decode_stored_message, discovery_keys, scoped_id, source_policy
 from .move_store import MAX_SELECTION, MoveStore
 from .preview_review import EXCERPT_CHARACTERS, HEADER_CHARACTERS, _compact
 from .preview_runner import DEADLINE_SECONDS, PreviewError
@@ -23,6 +21,10 @@ def _page(db, scope, snapshot, after):
     """Page current observations and gaps using a cursor of numeric identifiers."""
     if scope is None:
         return [], []
+    destinations, revision = discovery_keys(snapshot)
+    parameters = dict(scope=scope, destinations=destinations, revision=revision, sources=source_policy(snapshot.values))
+    discovered = """CASE WHEN f.eligible=1 THEN f.revision IN (:destinations, :revision)
+                         ELSE f.revision=:sources END"""
     has_coverage = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_coverage'").fetchone()
     coverage_fields = "c.high_water, c.completed_high, c.completed_at" if has_coverage else "NULL, NULL, NULL"
     join = ("LEFT JOIN index_coverage c ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity"
@@ -35,88 +37,45 @@ def _page(db, scope, snapshot, after):
            )""" if has_unreadable else "f.verified"
     )
     folders = db.execute(
-        f"""SELECT f.name, f.validity, f.newest, {verified}, f.revision IN (?, ?), f.disappeared, {coverage_fields}
-            FROM index_folders f {join} WHERE f.scope=? AND f.listed=1 ORDER BY f.name""",
-        (*discovery_keys(snapshot), scope),
+        f"""SELECT f.name, f.validity, f.newest, {verified}, {discovered}, f.disappeared, {coverage_fields}
+            FROM index_folders f {join} WHERE f.scope=:scope AND f.listed=1 ORDER BY f.name""",
+        parameters,
     ).fetchall()
     unreadable_rows = (
-        """UNION ALL SELECT folder, validity, uid, NULL, NULL, 'index_message_unreadable', NULL
-           FROM index_unreadable WHERE scope=?""" if has_unreadable else ""
+        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable', NULL
+           FROM index_unreadable WHERE scope=:scope""" if has_unreadable else ""
     )
-    gap_scopes = (scope, scope) if has_unreadable else (scope,)
+    group, order, uid = after
     rows = db.execute(
         f"""WITH copies AS (
-            SELECT o.folder, o.validity, o.uid, c.payload, o.first_seen, NULL AS gap, c.hash
-            FROM index_observations o JOIN index_content c USING (scope, hash)
-            WHERE o.scope=? AND o.absent<2
+            SELECT folder, validity, uid, first_seen, absent, NULL AS gap, hash
+            FROM index_observations WHERE scope=:scope AND absent<2
             UNION ALL
-            SELECT folder, validity, uid, NULL, NULL, 'index_message_too_large', NULL FROM index_gaps WHERE scope=?
+            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large', NULL FROM index_gaps WHERE scope=:scope
             {unreadable_rows}
+        ), page AS MATERIALIZED (
+            SELECT c.*, f.disappeared, f.rowid AS folder_order,
+                CASE
+                    WHEN c.gap IS NOT NULL THEN c.gap
+                    WHEN f.disappeared OR NOT ({discovered}) THEN 'index_stale'
+                    WHEN f.eligible THEN 'outside_sources'
+                    WHEN c.absent=1 THEN 'index_presence_uncertain'
+                END AS reason
+            FROM copies c JOIN index_folders f ON f.scope=:scope AND f.name=c.folder AND f.validity=c.validity
+            WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (:group, :order, :uid)
+            ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT :limit
         )
-        SELECT c.folder, c.validity, c.uid, c.payload, c.first_seen, f.newest, f.disappeared, f.rowid, c.gap, c.hash
-        FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
-        WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
-        ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
-        (scope, *gap_scopes, scope, *after, MAX_SELECTION + 1),
+        SELECT p.folder, p.validity, p.uid, c.payload, p.first_seen, p.disappeared, p.folder_order, p.reason, p.hash
+        FROM page p LEFT JOIN index_content c ON c.scope=:scope AND c.hash=p.hash
+        ORDER BY (p.folder<>'INBOX'), p.folder_order, p.uid DESC""",
+        dict(parameters, group=group, order=order, uid=uid, limit=MAX_SELECTION + 1),
     ).fetchall()
     decoded = []
-    for folder, validity, uid, payload, first_seen, newest, disappeared, rowid, gap, key in rows:
-        message = decode_stored_message(key, payload, uid) if gap is None else None
-        if gap is None and message is None:
-            gap = "index_pending"
-        decoded.append((folder, validity, uid, message, first_seen, newest, disappeared, rowid, gap))
+    for folder, validity, uid, payload, first_seen, disappeared, order, reason, key in rows:
+        message = decode_stored_message(key, payload, uid) if payload is not None else None
+        decoded.append((folder, validity, uid, message, first_seen, disappeared, order,
+                        reason or ("index_pending" if message is None else None)))
     return decoded, folders
-
-
-def _live_inputs(config, deadline, model, rows):
-    """Check current presence and flags without downloading message content."""
-    reasons, sources, current_folders = {}, [], {}
-    by_folder = defaultdict(list)
-    for row in rows:
-        by_folder[row[0]].append(row)
-    with account_connection(config, deadline) as imap:
-        folders = discover_folders(imap, config, deadline)
-        verify_training_folders(imap, folders, model.scope.generations, deadline)
-        names = {mailbox_name_key(folder.name): folder.name for folder in folders.available_folders if folder.selectable}
-        scan = {mailbox_name_key(name) for name in folders.scan_folders}
-        for key, name in names.items():
-            if key not in by_folder:
-                continue
-            time_remaining(deadline)
-            metadata = imap.select_folder(name, readonly=True)
-            validity = uid_field(metadata, b"UIDVALIDITY", "uidvalidity_unavailable")
-            newest = uid_field(metadata, b"UIDNEXT", "mailbox_read_failed") - 1
-            if b"UIDNOTSTICKY" in metadata:
-                raise PreviewError("uidvalidity_unavailable")
-            page = by_folder.pop(key)
-            matched = [uid for _, generation, uid, _, _, high, disappeared, _, _ in page
-                       if generation == validity and newest >= high and not disappeared]
-            time_remaining(deadline)
-            flags = imap.get_flags(matched) if matched else {}
-            time_remaining(deadline)
-            current = imap.folder_status(name, ["UIDVALIDITY"])
-            if uid_field(current, b"UIDVALIDITY", "uidvalidity_unavailable") != validity:
-                raise PreviewError("uidvalidity_unavailable")
-            current_folders[key] = (validity, newest)
-            for _, generation, uid, message, _, _, _, _, gap in page:
-                identity = (key, generation, uid)
-                if uid not in matched:
-                    reasons[identity] = "index_stale"
-                elif uid not in flags:
-                    reasons[identity] = "message_unavailable"
-                elif gap is not None:
-                    reasons[identity] = gap
-                elif key not in scan:
-                    reasons[identity] = "outside_sources"
-                elif any(flag.upper() == b"\\DELETED" for flag in flags[uid]):
-                    reasons[identity] = "message_deleted"
-                elif any(flag.upper() == b"\\SEEN" for flag in flags[uid]):
-                    reasons[identity] = "message_read"
-                else:
-                    sources.append((name, generation, uid, message))
-        for key, page in by_folder.items():
-            reasons.update({(key, validity, uid): "index_stale" for _, validity, uid, *_ in page})
-    return sources, reasons, {mailbox_name_key(name) for name in folders.move_targets}, current_folders
 
 
 def _review(message, first_seen):
@@ -137,14 +96,12 @@ def _review(message, first_seen):
     }
 
 
-def _coverage(row, live):
-    """Distinguish a completed sweep from lagging arrivals and invalid live metadata."""
+def _coverage(row):
+    """Report the last recorded sweep and the freshness of its discovery policy."""
     name, validity, observed, verified, policy, disappeared, high_water, completed_high, completed = row
-    if (disappeared or not policy
-            or (live is not None and (live[0] != validity or live[1] < (high_water or observed)))):
+    if disappeared or not policy:
         status = "stale"
-    elif (not verified or completed is None or observed != high_water or completed_high != high_water
-          or (live is not None and live[1] != high_water)):
+    elif not verified or completed is None or observed != high_water or completed_high != high_water:
         status = "partial"
     else:
         status = "indexed"
@@ -152,14 +109,13 @@ def _coverage(row, live):
         "folder": name,
         "status": status,
         "last_success_at": datetime.fromtimestamp(completed, timezone.utc).isoformat() if completed is not None else None,
-        "live_checked": live is not None,
+        "live_checked": False,
     }
 
 
 def preview_account(registry, owner, account, *, include_review=False, after=(0, 0, 0)):
-    """Read one page without fitting, provider calls, or mailbox writes."""
+    """Read one indexed page without opening credentials or contacting the mailbox."""
     deadline = monotonic() + DEADLINE_SECONDS
-    service = AccountConfigurationService(registry)
     try:
         with registry._connect(read_only=True) as db:
             db.execute("BEGIN")
@@ -172,18 +128,17 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
             raise PreviewError("configuration_invalid")
         model_status = "ready"
         model = None
-        reasons, scored, checked = {}, {}, {}
+        scored = {}
         try:
             model = load_model(registry, owner, account, revision)
-            if page:
-                config, _ = service.network_config(owner, account, require_imported=True, expected_revision=revision)
-                sources, reasons, allowed, checked = _live_inputs(config, deadline, model, page)
-                results = score_sources(registry, owner, account, model, sources, allowed, thresholds, deadline)
+            sources = [(folder, validity, uid, message)
+                       for folder, validity, uid, message, *_, reason in page if reason is None]
+            if sources:
+                results = score_sources(registry, owner, account, model, sources, model.scope.generations,
+                                        thresholds, deadline)
                 scored = {(mailbox_name_key(row["source_folder"]), row["uidvalidity"], row["uid"]): row for row in results}
                 if any(row["destination"] is not None for row in results):
-                    MoveStore(registry).learn_mailbox_binding(config)
-        except StaleMove as exc:
-            model_status = str(exc)
+                    MoveStore(registry).learn_mailbox_binding(snapshot.values)
         except PreviewError as exc:
             if exc.code not in ("awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt"):
                 raise
@@ -192,20 +147,15 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         raise PreviewError(exc.code) from None
 
     decisions = []
-    for folder, validity, uid, payload, first_seen, _, disappeared, _, gap in page:
+    for folder, validity, uid, payload, first_seen, disappeared, _, reason in page:
         identity = (folder, validity, uid)
-        reason = model_status
-        if gap is not None:
-            reason = gap
-        elif disappeared:
-            reason = "index_stale"
         item = scored.get(identity, dict(source_folder=folder, uidvalidity=validity, uid=uid,
-                                        destination=None, confidence=None, reason=reasons.get(identity, reason)))
+                                        destination=None, confidence=None, reason=reason or model_status))
         if include_review and payload is not None and not disappeared:
             item["review"] = _review(payload, first_seen)
         decisions.append(item)
     proposed = sum(item["destination"] is not None for item in decisions)
-    coverage = [_coverage(row, checked.get(row[0])) for row in folders]
+    coverage = [_coverage(row) for row in folders]
     return {
         "counts": dict(examined=len(page), proposed=proposed, skipped=len(page) - proposed),
         "decisions": decisions,
@@ -214,8 +164,9 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         "training": {key: model.report.get(key) for key in ("published_at", "eligible", "fit", "held_out", "folders")}
         if model_status == "ready" else None,
         "coverage": coverage,
+        "manual_effective_dry_run": snapshot.effective_dry_run,
         "limit_reached": False,
-        "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][7], -page[-1][2]], separators=(",", ":")) if len(rows) > MAX_SELECTION else None,
+        "next_after": json.dumps([int(page[-1][0] != "INBOX"), page[-1][6], -page[-1][2]], separators=(",", ":")) if len(rows) > MAX_SELECTION else None,
         "_mailbox_binding": mailbox_binding(snapshot.values),
         "_destination_generations": model.scope.generations if model_status == "ready" else {},
         "_model_publication": model.publication if model_status == "ready" else None,

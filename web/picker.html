@@ -101,7 +101,7 @@
       <div class="preview-intro">
         <h1 id="preview-title">Sorting preview</h1>
         <button id="preview-button" type="button">Preview sorting</button>
-        <p>Preview shows indexed mail and checks current mailbox status when a model is ready. Moves require separate confirmation.</p>
+        <p>Preview shows indexed suggestions. Mailbox availability and flags are unknown until the server checks them during approval.</p>
       </div>
       <p id="preview-status" role="status"></p>
       <details id="preview-coverage" hidden>
@@ -139,6 +139,7 @@
       <dialog id="confirm-moves" aria-labelledby="confirm-title">
         <h2 id="confirm-title">Confirm selected moves</h2>
         <p id="confirm-count"></p>
+        <p id="confirm-dry-run" hidden>Dry-run mode blocks moves. You can still review these suggestions.</p>
         <ul id="confirm-list" class="message-list" role="list" aria-label="Selected messages" tabindex="0"></ul>
         <footer>
           <button id="cancel-moves" type="button" autofocus>Cancel</button>

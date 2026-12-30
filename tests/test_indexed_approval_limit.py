@@ -29,6 +29,7 @@ def indexed_approval(automatic_fixture, count):
 def test_indexed_approval_limit_and_paging(automatic_fixture, eligible):
     fixture = indexed_approval(automatic_fixture, eligible)
     account = fixture.accounts[0].id
+    fixture.imap_factory.reset_mock()
     with fixture.app.test_client() as client:
         first = preview(client, fixture)
         first_ids = proposals(first)
@@ -43,6 +44,8 @@ def test_indexed_approval_limit_and_paging(automatic_fixture, eligible):
         rest = proposals(next_page.json)
         assert set(rest) == set(range(1, eligible - 39))
         assert len(set(first_ids.values()) | set(rest.values())) == eligible
+        fixture.imap_factory.assert_not_called()
+        fixture.embeddings.assert_not_called()
         if eligible > 40:
             oversized = approve(client, fixture, first, [*first_ids.values(), next(iter(rest.values()))])
             assert oversized.status_code == 400 and oversized.json["code"] == "invalid_approval"

@@ -414,6 +414,9 @@ def test_picker_confirms_cancels_and_recovers_approved_move(approval_fixture, ap
         review.click()
         dialog = page.get_by_role("dialog")
         expect(dialog).to_contain_text("Move 1 selected message(s) in Work?")
+        confirm = dialog.get_by_role("button", name="Confirm and move")
+        expect(confirm).to_be_enabled()
+        expect(confirm).to_have_accessible_description("")
         expect(dialog).to_contain_text("Invoice")
         expect(dialog.get_by_text(first_seen_details, exact=True)).to_be_visible()
         expect(dialog).to_contain_text("INBOX → INBOX/Work/A")
@@ -573,12 +576,18 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
             expect(count).to_have_text("2 selected")
             review.click()
             dialog = page.get_by_role("dialog")
-            expect(dialog).to_contain_text("Move 2 selected message(s) in Work?")
+            expect(dialog).to_contain_text("Review 2 selected suggestion(s) in Work.")
+            expect(dialog).to_contain_text("Dry-run mode blocks moves.")
             expect(dialog.locator("#confirm-list > li")).to_have_count(2)
             expect(dialog).to_contain_text(source[2].subject)
             expect(dialog).to_contain_text(destination)
             expect(dialog).to_contain_text(source[2].from_addr)
-            expect(dialog.get_by_role("button", name="Confirm and move")).to_be_in_viewport(ratio=1)
+            confirm = dialog.get_by_role("button", name="Confirm and move")
+            expect(confirm).to_be_disabled()
+            expect(confirm).to_have_accessible_description(
+                "Dry-run mode blocks moves. You can still review these suggestions.",
+            )
+            expect(confirm).to_be_in_viewport(ratio=1)
             assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
             if screenshot_dir and width == 320:
                 page.screenshot(path=Path(screenshot_dir) / "confirmation-320.png", animations="disabled")
@@ -620,15 +629,16 @@ def test_picker_filters_and_reviews_across_inbox_layouts(approval_fixture, appro
         memo_box = memo.get_by_role("checkbox")
         invoice_box.check()
         memo_box.check()
-        selected_ids = {invoice_box.input_value(), memo_box.input_value()}
         skips.click()
         review.click()
-        with page.expect_request(lambda request: request.url.endswith("/apply")) as submitted:
-            page.get_by_role("button", name="Confirm and move").click()
-        payload = submitted.value.post_data_json
-        assert payload["confirm"] is True
-        assert len(payload["proposal_ids"]) == 2 and set(payload["proposal_ids"]) == selected_ids
-        expect(page.locator("#move-status")).to_contain_text("Dry-run mode blocked")
+        dialog = page.get_by_role("dialog")
+        expect(dialog.locator("#confirm-list > li")).to_have_count(2)
+        confirm = dialog.get_by_role("button", name="Confirm and move")
+        expect(confirm).to_be_disabled()
+        confirm.dispatch_event("click")
+        expect(dialog).to_be_visible()
+        assert page.evaluate("sessionStorage.length") == 0
+        fixture.apply.assert_not_called()
         assert mailbox.folders == snapshot
         browser.close()
 
@@ -681,14 +691,17 @@ def dry_run_environment():
         yield
 
 
-@pytest.mark.parametrize("when", ["before_preview", "after_preview", "environment"])
+@pytest.mark.parametrize("when", ["before_preview", "after_preview", "environment_before", "environment"])
 def test_dry_run_blocks_apply_before_opening_imap(approval_fixture, monkeypatch, when):
     fixture = approval_fixture
     mailbox = fixture.mailboxes[0]
     with fixture.app.test_client() as client:
         if when == "before_preview":
             settings(fixture, 0, dry_run=True)
+        if when == "environment_before":
+            monkeypatch.setenv("ISH_DRY_RUN", "0")
         result = preview(client, fixture)
+        assert result["manual_effective_dry_run"] == (when in ("before_preview", "environment_before"))
         if when == "after_preview":
             settings(fixture, 0, dry_run=True)
         if when == "environment":

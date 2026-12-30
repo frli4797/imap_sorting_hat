@@ -196,13 +196,23 @@ def scoped_id(db, registry, owner, account, *, revision=None, create=False):
     return (scope[0] if scope else None), snapshot
 
 
-def destination_policy(values):
-    """Identify the settings that can change the eligible destinations in a LIST."""
+def _folder_policy(values, fields):
+    """Fingerprint normalized folder selections without assuming an IMAP delimiter."""
     policy = []
-    for field in ("destination_folders", "ignore_folders"):
+    for field in fields:
         selections = map(configured_folder_from_entry, values[field])
         policy.append(sorted({(mailbox_name_key(item.name), item.include_subfolders) for item in selections}))
-    return "destinations-v1:" + hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+
+
+def destination_policy(values):
+    """Identify the settings that can change eligible destinations in a LIST."""
+    return "destinations-v1:" + _folder_policy(values, ("destination_folders", "ignore_folders"))
+
+
+def source_policy(values):
+    """Identify the settings that can change which listed folders are sources."""
+    return "sources-v1:" + _folder_policy(values, ("source_folders", "destination_folders", "ignore_folders"))
 
 
 def discovery_keys(snapshot):
@@ -411,8 +421,10 @@ def _correction_evidence(db, scope, snapshot, account, previous, replacement):
     for row in db.execute(
         """SELECT o.id, o.hash, o.folder, o.validity, o.uid, o.first_seen, o.absent, f.eligible
            FROM index_observations o JOIN index_folders f ON f.scope=o.scope AND f.name=o.folder
-           AND f.validity=o.validity AND f.listed=1 AND f.verified=1 AND f.revision IN (?, ?)
-           WHERE o.scope=? AND o.id IN (?, ?)""", (*discovery_keys(snapshot), scope, previous, replacement),
+           AND f.validity=o.validity AND f.listed=1 AND f.verified=1
+           AND (f.revision IN (?, ?) OR (f.eligible=0 AND f.revision=?))
+           WHERE o.scope=? AND o.id IN (?, ?)""",
+        (*discovery_keys(snapshot), source_policy(snapshot.values), scope, previous, replacement),
     ):
         rows[row[0]] = row[1:]
     old, new = rows.get(previous), rows.get(replacement)

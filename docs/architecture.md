@@ -18,7 +18,7 @@ ish / python -m ish.app
 Web picker / ish accounts client commands
   └─ Account HTTP API ── registry.sqlite, operator key, YAML fallback
        ├─ IMAP probe ── login and folder discovery
-       ├─ Preview worker ── account index, published model and read-only IMAP metadata
+       ├─ Preview worker ── account index and published model
        └─ Approval worker ── verified UID MOVE
 
 ish worker --account ACCOUNT_ID
@@ -187,7 +187,7 @@ accounts use YAML for embeddings and thresholds, even with managed IMAP settings
 The service encrypts passwords for each account, host and login. An account lock
 prevents simultaneous edits and approvals.
 [Login checks](../src/ish/imap_configuration_probe.py) verify the revision before they
-use a supplied password. These checks, previews and approvals share the
+use a supplied password. These checks and approvals share the
 [IMAP host policy and TLS checks](../src/ish/account_mailbox.py).
 
 [Preview](../src/ish/indexed_preview.py) runs in a
@@ -197,8 +197,9 @@ Rows represent observations or recorded fetch gaps in the current UID generation
 Preview skips each gap with reason `index_message_too_large` or `index_message_unreadable`.
 Neither type of gap permits a move.
 
-Preview checks live IMAP metadata before proposing moves.
+Preview uses stored discovery and verified vectors to suggest moves. It opens no credentials.
 The API stores expiring proposals and their model publication.
+Approval checks current presence, unread state, folder identity and permission before dispatch.
 
 ## Registry import and account worker
 

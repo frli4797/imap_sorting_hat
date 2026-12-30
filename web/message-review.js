@@ -15,6 +15,7 @@ const reasons = {
   vector_conflict: "Verified embeddings disagree",
   vector_incompatible: "Embedding evidence could not be verified",
   index_stale: "Indexed copy needs verification",
+  index_presence_uncertain: "One index check found this copy absent",
   index_message_too_large: "Message exceeds the indexing limit",
   index_message_unreadable: "Index could not read this message",
   outside_sources: "Outside automatic sorting sources",

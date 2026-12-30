@@ -761,7 +761,7 @@ def test_external_legacy_identity_change_cannot_reuse_bound_password(imap_settin
         fake_imap.login.assert_called_once_with("legacy-0", "fresh-only")
 
 
-def test_managed_preview_and_approval_share_effective_login_and_host_policy(
+def test_indexed_preview_leaves_login_and_host_checks_to_approval(
     approval_fixture, monkeypatch,
 ):
     fixture = approval_fixture
@@ -775,9 +775,10 @@ def test_managed_preview_and_approval_share_effective_login_and_host_policy(
         })
         assert saved.status_code == 200
         prepare_model(fixture, 0, source_only=True)
+        fixture.imap_factory.reset_mock()
         proposal = preview(client, fixture)
+        fixture.imap_factory.assert_not_called()
         fake = fixture.clients["alice.example.test"]
-        assert fake.login.call_args.args == ("managed-login", "managed-move-secret")
         accepted = approve(client, fixture, proposal, [proposals(proposal)[1]])
         assert accepted.json["items"][0]["status"] == "applied"
         assert fake.login.call_args.args == ("managed-login", "managed-move-secret")
@@ -786,8 +787,8 @@ def test_managed_preview_and_approval_share_effective_login_and_host_policy(
         fixture.imap_factory.reset_mock()
         forbidden = approve(client, fixture, proposal, [proposals(proposal)[2]], "policy-changed")
         assert forbidden.json["items"][0]["reason"] == "host_not_allowed"
-        blocked = request_preview(client, account, token)
-        assert blocked.status_code == 422 and blocked.json["code"] == "host_not_allowed"
+        indexed = request_preview(client, account, token)
+        assert indexed.status_code == 200 and proposals(indexed.json)
         fixture.imap_factory.assert_not_called()
     assert len(fixture.mailboxes[0].native_moves) == 1
 

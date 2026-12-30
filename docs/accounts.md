@@ -139,7 +139,9 @@ Choose **Preview sorting** for an imported account, or run this command.
 ish accounts preview "$ACCOUNT_ID"
 ```
 
-Preview uses the account index and published model. It checks eligible mail without changing flags.
+Preview uses the account index and published model to suggest moves.
+Preview does not connect to IMAP or open credentials.
+Current availability and flags are unknown until you approve the moves.
 If the index or model is pending, check the [indexing](usage.md#index-an-imported-account) and [training](usage.md#train-a-registry-account-offline) procedures.
 Preview makes no embedding requests.
 
@@ -155,7 +157,9 @@ Page changes, refreshes and account changes clear the selection.
 
 Check the coverage status before interpreting an empty page.
 A partial or stale index can omit messages.
-Preview removes a copy from the list after two verified checks find it absent.
+Preview skips a copy after one index check finds it absent.
+Preview removes the copy after two verified checks find it absent.
+After a source change or upgrade, wait for the next successful folder discovery.
 **First seen** shows when ISH first indexed the copy in its current folder.
 
 ### Update an existing account
@@ -180,7 +184,10 @@ Proposals expire after ten minutes. Run a new preview after any settings change.
 2. Check the selection count at the bottom of the list.
 3. Choose **Review selected moves**.
 4. Check the message details and destination for each selected move.
-5. Choose **Confirm and move** to move the selected messages.
+5. Choose **Confirm and move** to submit the selected moves for server checks.
+
+Dry-run mode blocks **Confirm and move**. You can still review suggestions.
+The server checks dry-run settings and unread status again before a move.
 
 Filters keep earlier selections. The confirmation includes every selected message.
 Choose **Clear selection** to clear all checkboxes. If you cancel before confirmation,

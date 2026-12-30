@@ -13,7 +13,7 @@ from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import (
     decode_stored_message, destination_policy, initialize_library, moved_messages, prioritize_embedding,
-    scoped_id, store_observation,
+    scoped_id, source_policy, store_observation,
 )
 from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, retire_proven, start_scan
 from .preview_runner import PreviewError
@@ -162,6 +162,7 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
         initialize_library(db)
         scope, snapshot = scoped_id(db, registry, owner, account, revision=revision, create=True)
         policy = destination_policy(snapshot.values)
+        scan_policy = source_policy(snapshot.values)
         previous = db.execute("SELECT name, eligible, listed FROM index_folders WHERE scope=?", (scope,)).fetchall()
         discover_scan(db, scope, revision, {name for name, _, listed in previous if listed} != folders.keys())
         for name, was_eligible, _ in previous:
@@ -182,7 +183,7 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
             """INSERT INTO index_folders (scope, name, revision, eligible, listed) VALUES (?, ?, ?, ?, 1)
                ON CONFLICT(scope, name) DO UPDATE SET revision=excluded.revision,
                eligible=excluded.eligible, listed=1""",
-            ((scope, name, policy, name in eligible) for name in folders),
+            ((scope, name, policy if name in eligible else scan_policy, name in eligible) for name in folders),
         )
         order = db.execute(
             """SELECT name FROM index_folders WHERE scope=? AND listed=1
