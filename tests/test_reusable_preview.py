@@ -6,6 +6,8 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -105,6 +107,15 @@ def test_warm_worker_revalidates_registry_model_and_vectors(indexed_review_fixtu
     with registry._connect() as db:
         db.execute("DELETE FROM account_training_models")
     assert child.run(registry, "alice", account)["model_status"] == "model_missing"
+    with registry._connect() as db:
+        db.execute("""INSERT INTO index_gaps(scope, folder, validity, uid)
+                      SELECT scope, folder, validity, 41 FROM index_observations
+                      WHERE uid=1 AND folder='INBOX' AND scope=(SELECT id FROM index_scopes WHERE owner='alice')""")
+    gaps = child.run(registry, "alice", account)
+    assert gaps["decisions"][0]["reason"] == "index_message_too_large"
+    assert gaps["_source_evidence"][0] is None
+    empty = child.run(registry, "alice", account, after=(1, 2 ** 63 - 1, -1))
+    assert empty["decisions"] == empty["_source_evidence"] == []
     assert child._process is process
 
     sibling = AccountRegistry(shutil.copy2(registry.path, tmp_path / "sibling.sqlite"))
@@ -119,7 +130,9 @@ def test_warm_worker_revalidates_registry_model_and_vectors(indexed_review_fixtu
 @pytest.mark.parametrize(("behavior", "error"), [
     ("crash", "preview_failed"), ("malformed", "preview_failed"),
     ("oversized", "preview_failed"), ("late_identity", "preview_failed"),
-    ("blocked", "deadline_exceeded"), ("startup", "deadline_exceeded"),
+    ("blocked", "deadline_exceeded"), ("startup", "deadline_exceeded"), ("deadline", "deadline_exceeded"),
+    ("bad_proof", "preview_failed"), ("bad_uid", "preview_failed"), ("bad_destination", "preview_failed"),
+    ("bad_generation", "preview_failed"), ("bad_publication", "preview_failed"), ("bad_text", "preview_failed"),
 ])
 def test_failure_reaps_child_and_never_replays_current_request(
     indexed_review_fixture, worker, monkeypatch, behavior, error,
@@ -128,6 +141,8 @@ def test_failure_reaps_child_and_never_replays_current_request(
     child, _ = worker
     fixture = indexed_review_fixture
     target = (fixture.registry, "alice", fixture.accounts[0].id)
+    app = create_app(fixture.registry.path, secure_cookie=False)
+    app.testing = True
     spawn = subprocess.Popen
     processes = []
     program = """
@@ -140,7 +155,7 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
     mode = sys.argv[2]
     if mode == "startup":
         sleep(30)
-    identity, _, _, deadline = _receive(channel, REQUEST_BYTES)
+    identity, review, cursor, deadline = _receive(channel, REQUEST_BYTES)
     if mode == "blocked":
         sleep(30)
     elif mode == "malformed":
@@ -150,6 +165,29 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
     elif mode == "late_identity":
         identity[0] = "previous-request"
         _send(channel, [identity, {"error": "configuration_changed"}], RESPONSE_BYTES, deadline)
+    elif mode == "deadline":
+        _send(channel, [identity, {"error": "deadline_exceeded"}], RESPONSE_BYTES, deadline)
+    elif mode.startswith("bad_"):
+        from ish.sorting_preview import preview_envelope
+
+        envelope = preview_envelope([*identity[1:], review, cursor], deadline=deadline)
+        result = envelope["result"]
+        index = next(i for i, row in enumerate(result["decisions"]) if row["destination"] is not None)
+        proposed = result["decisions"][index]
+        match mode:
+            case "bad_proof":
+                result["_source_evidence"][index] = True
+            case "bad_uid":
+                proposed["uid"] = True
+            case "bad_destination":
+                result["_destination_generations"].pop(proposed["destination"])
+            case "bad_generation":
+                result["_filing_generations"][proposed["destination"]] = {}
+            case "bad_publication":
+                result["_model_publication"] = []
+            case "bad_text":
+                proposed["source_folder"] = chr(0xD800)
+        _send(channel, [identity, envelope], RESPONSE_BYTES, deadline)
 """
 
     def start(command, **options):
@@ -161,9 +199,17 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
         failure.setattr(reusable_preview.subprocess, "Popen", start)
         if behavior in ("blocked", "startup"):
             failure.setattr(preview_runner, "DEADLINE_SECONDS", 0.5)
-        with pytest.raises(preview_runner.PreviewError, match=error):
-            child.run(*target)
+        with app.test_client() as client:
+            response = client.post(
+                f"/v1/accounts/{target[2]}/sorting-preview",
+                headers={"Authorization": f"Bearer {fixture.tokens[0]}"}, json={},
+                environ_overrides={"SERVER_SOFTWARE": "gunicorn/27.0.1"},
+            )
+        status, message = preview_runner.ERRORS[error]
+        assert response.status_code == status and response.json == {"error": message, "code": error}
 
+    with fixture.registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM sorting_previews").fetchone() == (0,)
     assert len(processes) == 1 and processes[0].returncode is not None
     assert child._process is None
     assert child.run(*target)["model_status"] == "ready"
@@ -183,3 +229,73 @@ def test_queue_timeout_keeps_current_worker_slot(indexed_review_fixture, worker,
         with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
             job.result(timeout=3)
     assert child._process is process and process.poll() is None
+
+
+def test_stalled_process_creation_does_not_extend_deadline_or_open_second_slot(
+    indexed_review_fixture, worker, monkeypatch,
+):
+    """Time out while Popen is blocked and reap its late child before another launch."""
+    child, requests = worker
+    fixture = indexed_review_fixture
+    target = (fixture.registry, "alice", fixture.accounts[0].id)
+    entered, release = Event(), Event()
+    spawn = subprocess.Popen
+    processes = []
+    attempts = []
+
+    def start(command, **options):
+        attempts.append(command)
+        if len(attempts) == 1:
+            entered.set()
+            assert release.wait(5)
+        process = spawn(command, **options)
+        processes.append(process)
+        return process
+
+    with monkeypatch.context() as budget:
+        budget.setattr(reusable_preview.subprocess, "Popen", start)
+        budget.setattr(preview_runner, "DEADLINE_SECONDS", 0.1)
+        try:
+            first = requests.submit(child.run, *target)
+            assert entered.wait(3)
+            with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                first.result(timeout=2)
+            with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+                child.run(*target)
+            assert len(attempts) == 1 and not processes
+            requests.submit(child.close).result(timeout=2)
+            assert not release.is_set()
+        finally:
+            release.set()
+        budget.setattr(preview_runner, "DEADLINE_SECONDS", 20)
+        assert child.run(*target)["model_status"] == "ready"
+        assert len(attempts) == len(processes) == 2 and child._process is processes[1]
+        assert processes[0].returncode is not None
+
+
+def test_process_ready_at_deadline_receives_no_request(indexed_review_fixture, worker, monkeypatch):
+    """Leave a child that arrives at the exact deadline with its launcher for cleanup."""
+    child, _ = worker
+    fixture = indexed_review_fixture
+    spawn = subprocess.Popen
+    processes = []
+    now = 4.0
+    send = Mock()
+
+    def start(command, **options):
+        nonlocal now
+        process = spawn(command, **options)
+        processes.append(process)
+        now = 4.125
+        return process
+
+    monkeypatch.setattr(reusable_preview.subprocess, "Popen", start)
+    monkeypatch.setattr(reusable_preview, "monotonic", lambda: now)
+    monkeypatch.setattr(reusable_preview, "_send", send)
+    monkeypatch.setattr(preview_runner, "DEADLINE_SECONDS", 0.125)
+    with pytest.raises(preview_runner.PreviewError, match="deadline_exceeded"):
+        child.run(fixture.registry, "alice", fixture.accounts[0].id)
+    assert child._launch.done.wait(3)
+    assert len(processes) == 1 and processes[0].returncode is not None
+    assert child._process is None
+    send.assert_not_called()

@@ -3,11 +3,12 @@
 import atexit
 import json
 import logging
+import re
 import signal
 import socket
 import subprocess
 import sys
-from threading import Lock
+from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
@@ -58,19 +59,132 @@ def _send(sock, data, limit, deadline):
     sock.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
+def _uid(value):
+    """Check the wire representation of an IMAP UID or UIDVALIDITY."""
+    return type(value) is int and 1 <= value < 2 ** 32
+
+
+def _text(value):
+    """Require nonempty text that SQLite can encode."""
+    return isinstance(value, str) and bool(value.encode("utf-8"))
+
+
 def _valid_result(result):
-    """Check the response shape before it can reach proposal publication."""
+    """Validate all nested fields used to publish proposals and filing evidence."""
     fields = {
         "counts": dict, "decisions": list, "_mailbox_binding": str, "_configuration_revision": str,
         "_destination_generations": dict, "_filing_generations": dict, "_source_evidence": list,
     }
-    return (
-        isinstance(result, dict)
-        and all(isinstance(result.get(key), kind) for key, kind in fields.items())
-        and len(result["decisions"]) == len(result["_source_evidence"]) <= MAX_SELECTION
-        and all(isinstance(item, dict) and {"source_folder", "uidvalidity", "uid", "destination"} <= item.keys()
-                for item in result["decisions"])
-    )
+    if not isinstance(result, dict) or not all(isinstance(result.get(key), kind) for key, kind in fields.items()):
+        return False
+    if not _text(result["_mailbox_binding"]) or not _text(result["_configuration_revision"]):
+        return False
+
+    decisions, evidence = result["decisions"], result["_source_evidence"]
+    if not len(decisions) == len(evidence) <= MAX_SELECTION:
+        return False
+    publication = result.get("_model_publication")
+    if publication is not None and not _text(publication):
+        return False
+    generations = result["_destination_generations"]
+    for folders in (generations, result["_filing_generations"]):
+        if not all(_text(folder) and _uid(validity) for folder, validity in folders.items()):
+            return False
+
+    for item, proof in zip(decisions, evidence):
+        if not isinstance(item, dict) or {"row_ref", "proposal_id"}.intersection(item):
+            return False
+        if not _text(item.get("source_folder")) or not _uid(item.get("uidvalidity")) or not _uid(item.get("uid")):
+            return False
+        if proof is not None and not (
+            isinstance(proof, list) and len(proof) == 2 and type(proof[0]) is int and 1 <= proof[0] < 2 ** 63
+            and isinstance(proof[1], str) and re.fullmatch(r"decoded-v1:[0-9a-f]{64}", proof[1])
+        ):
+            return False
+        if "destination" not in item:
+            return False
+        destination = item["destination"]
+        if destination is not None and not (
+            _text(destination) and destination in generations and publication is not None and proof is not None
+        ):
+            return False
+    return True
+
+
+def _spawn():
+    """Launch with only the private socket descriptor in process arguments."""
+    parent, child = socket.socketpair()
+    try:
+        with child:
+            fd = child.fileno()
+            process = subprocess.Popen(
+                [sys.executable, "-m", "ish.reusable_preview", str(fd)], pass_fds=(fd,),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    except BaseException:
+        parent.close()
+        raise
+    return parent, process
+
+
+def _stop(sock, process):
+    """Retire an owned socket and child."""
+    if sock is not None:
+        sock.close()
+    if process is not None:
+        process.kill()
+        process.wait()
+
+
+class _Launch:
+    """Hold ownership of a cold child until a caller accepts it before its deadline."""
+
+    def __init__(self, deadline):
+        """Start one daemon launcher whose eventual completion releases the slot."""
+        self.done = Event()
+        self._state = Condition()
+        self._ready = False
+        self._accepted = None
+        self._connection = None
+        Thread(target=self._run, args=(deadline,), daemon=True).start()
+
+    def _run(self, deadline):
+        """Offer the connection or reap it if its caller no longer accepts it."""
+        try:
+            try:
+                _remaining(deadline)
+                connection = _spawn()
+            except (OSError, ValueError):
+                connection = None
+            with self._state:
+                self._connection = connection
+                self._ready = True
+                self._state.notify()
+                self._state.wait_for(
+                    lambda: self._accepted is not None, timeout=max(0, deadline - monotonic()),
+                )
+                accepted = self._accepted is True
+                self._connection = None
+            if connection is not None and not accepted:
+                _stop(*connection)
+        finally:
+            self.done.set()
+
+    def take(self, deadline):
+        """Atomically accept a ready connection, or leave cleanup to the launcher."""
+        with self._state:
+            accepted = False
+            try:
+                if not self._state.wait_for(lambda: self._ready, timeout=_remaining(deadline)):
+                    raise TimeoutError
+                _remaining(deadline)
+                if self._connection is None:
+                    raise OSError
+                accepted = True
+                return self._connection
+            finally:
+                self._accepted = accepted
+                self._state.notify()
 
 
 class PreviewWorker:
@@ -79,37 +193,25 @@ class PreviewWorker:
     def __init__(self):
         """Keep subprocess creation lazy so a preloaded app never starts a worker."""
         self._lock = Lock()
-        self._process = self._socket = self._scope = None
+        self._process = self._socket = self._scope = self._launch = None
 
-    def _start(self, scope):
-        """Launch with only the private socket descriptor in process arguments."""
-        parent, child = socket.socketpair()
-        try:
-            with child:
-                fd = child.fileno()
-                self._process = subprocess.Popen(
-                    [sys.executable, "-m", "ish.reusable_preview", str(fd)], pass_fds=(fd,),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-        except BaseException:
-            parent.close()
-            raise
-        self._socket = parent
+    def _start(self, scope, deadline):
+        """Wait for any abandoned launch to be reaped before starting another."""
+        if self._launch is not None and not self._launch.done.wait(_remaining(deadline)):
+            raise TimeoutError
+        _remaining(deadline)
+        self._launch = launch = _Launch(deadline)
+        self._socket, self._process = launch.take(deadline)
+        self._launch = None
         self._scope = scope
 
     def _discard(self):
         """Close the channel, kill and reap the child before releasing its slot."""
-        if self._socket is not None:
-            self._socket.close()
-            self._socket = None
-        if self._process is not None:
-            self._process.kill()
-            self._process.wait()
-            self._process = None
-        self._scope = None
+        _stop(self._socket, self._process)
+        self._socket = self._process = self._scope = None
 
     def close(self):
-        """Reap the child when the API worker exits gracefully."""
+        """Reap the active child without joining an abandoned launcher."""
         with self._lock:
             self._discard()
 
@@ -126,7 +228,7 @@ class PreviewWorker:
             if self._scope != scope or self._process.poll() is not None:
                 self._discard()
                 _remaining(deadline)
-                self._start(scope)
+                self._start(scope, deadline)
             request_id = [uuid4().hex, *identity]
             _send(self._socket, [request_id, include_review, after, deadline], REQUEST_BYTES, deadline)
             reply = _receive(self._socket, RESPONSE_BYTES, deadline)
@@ -146,8 +248,8 @@ class PreviewWorker:
             self._discard()
             raise preview_runner.PreviewError("deadline_exceeded") from None
         except (EOFError, OSError, ValueError, RecursionError):
-            self._discard()
             code = "deadline_exceeded" if monotonic() >= deadline else "preview_failed"
+            self._discard()
             raise preview_runner.PreviewError(code) from None
         finally:
             self._lock.release()
