@@ -48,6 +48,10 @@ def probe_account(registry, owner, account, action, settings):
             return {
                 "connected": True,
                 "folders": [folder.name for folder in folders.available_folders if folder.selectable],
+                "hierarchy": [
+                    {"name": folder.name, "delimiter": folder.delimiter, "selectable": folder.selectable}
+                    for folder in folders.available_folders
+                ],
                 "resolved": {
                     "source_folders": folders.scan_folders,
                     "destination_folders": folders.move_targets,

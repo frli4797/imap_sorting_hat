@@ -201,7 +201,10 @@ def create_app(
         configurations.authorize(owner, account_id)
         settings = configuration_payload()
         probe_revision(settings)
-        return imap_probe_runner(registry, owner, account_id, action, settings)
+        result = imap_probe_runner(registry, owner, account_id, action, settings)
+        if action == "folders" and request.args.get("hierarchy") != "true":
+            return {key: value for key, value in result.items() if key != "hierarchy"}
+        return result
 
     @app.errorhandler(ConfigurationError)
     @app.errorhandler(MoveRequestError)

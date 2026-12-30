@@ -62,6 +62,28 @@ def request(client, method, account, token, body=None, action=""):
     )
 
 
+def test_folder_discovery_can_include_hierarchy(imap_settings):
+    """Preserve the flat API and disclose only safe hierarchy metadata on request."""
+    app, _, entries, tokens, _, _, mailbox, _, _ = imap_settings
+    mailbox.list_folders.return_value = [
+        ((), b"/", "INBOX"), ((b"\\Noselect",), b".", "Archive"),
+        ((), b".", "Archive.Receipts"), ((), None, "Flat/Name"),
+    ]
+    account, token = entries[0].id, tokens["alice"]
+    with app.test_client() as client:
+        flat = request(client, "POST", account, token, {}, "/folders").json
+        tree = request(client, "POST", account, token, {}, "/folders?hierarchy=true").json
+    assert tree.pop("hierarchy") == [
+        {"name": "INBOX", "delimiter": "/", "selectable": True},
+        {"name": "Archive", "delimiter": ".", "selectable": False},
+        {"name": "Archive.Receipts", "delimiter": ".", "selectable": True},
+        {"name": "Flat/Name", "delimiter": None, "selectable": True},
+    ]
+    assert tree == flat and flat["folders"] == ["INBOX", "Archive.Receipts", "Flat/Name"]
+    mailbox.fetch.assert_not_called()
+    mailbox.select_folder.assert_not_called()
+
+
 def test_foreign_and_unknown_imap_configuration_accesses_no_files_or_providers(imap_settings, monkeypatch):
     app, _, entries, tokens, _, _, _, connection, runner = imap_settings
     load_file = Mock(side_effect=AssertionError("foreign request read a settings file"))
@@ -658,6 +680,7 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             expect(host).to_have_value("source.example.test")
             expect(password).to_have_value("")
             expect(page.get_by_text("standalone sorter", exact=False)).to_be_visible()
+            expect(page.get_by_label("Destination for Archive", exact=True)).to_have_value("folder")
 
             host.fill("other.example.test")
             username.fill("new-browser-login")
@@ -713,8 +736,7 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             edit.click()
             expect(host).to_have_value("source.example.test")
             expect(password).to_have_value("")
-            expect(page.locator('[data-folder-group="destination_folders"]')
-                   .get_by_label("Include subfolders")).not_to_be_checked()
+            expect(page.get_by_label("Destination for Archive", exact=True)).to_have_value("folder")
 
             username.fill("slow-attempt")
             password.fill("discard-on-switch")
@@ -750,6 +772,89 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
     assert connection.call_count >= 2
     fake_imap.move.assert_not_called()
     fake_imap.fetch.assert_not_called()
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, configuration_url):
+    """Edit a discovered hierarchy without losing unmatched paths or another account's draft."""
+    from playwright.sync_api import expect, sync_playwright
+    from ish.imap_configuration_probe import probe_account
+
+    app, _, entries, tokens, _, _, mailbox, _, runner = imap_settings
+    first, second = [entry.id for entry in entries[:2]]
+    token = tokens["alice"]
+    with app.test_client() as client:
+        current = request(client, "GET", first, token).json
+        saved = request(client, "PATCH", first, token, {
+            "revision": current["revision"], "password": "synthetic-password",
+            "source_folders": [{"name": "INBOX", "include_subfolders": True}],
+            "destination_folders": ["Archive.2026", "Unlisted"],
+        }).json
+    mailbox.list_folders.return_value = [
+        ((), b".", "Inbox"), ((), b".", "INBOX.New"), ((), b".", "Archive.2026"),
+        ((b"\\Noselect",), b".", "Labels"), ((), b".", "Labels.Review"), ((), None, "Flat/Name"),
+    ]
+    entered, release = Event(), Event()
+
+    def delayed(registry, owner, account, action, settings):
+        if account == first and settings.get("revision") != saved["revision"]:
+            entered.set()
+            assert release.wait(8)
+            return {"folders": ["Late"], "resolved": {"destination_folders": []}}
+        return probe_account(registry, owner, account, action, settings)
+
+    runner.side_effect = delayed
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(configuration_url)
+            page.get_by_label("Account credential").fill(token)
+            page.get_by_role("button", name="Sign in").click()
+            picker = page.get_by_label("Select an account")
+            edit = page.get_by_role("button", name="Account details")
+            picker.select_option(first)
+            edit.click()
+            archive = page.get_by_label("Destination for Archive", exact=True)
+            year = page.get_by_label("Destination for Archive.2026", exact=True)
+            expect(year).to_have_value("folder")
+            assert runner.call_args.args[-1] == {"revision": saved["revision"]}
+            expect(page.get_by_label("Source for Inbox", exact=True)).to_have_value("recursive")
+            expect(page.locator("label").filter(has=page.get_by_label("Source for INBOX.New", exact=True))).to_contain_text(
+                "Inherited rule"
+            )
+            expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_be_visible()
+            expect(page.locator("#imap-unlisted")).to_contain_text("1 unlisted")
+            for width in (390, 768, 1366):
+                page.set_viewport_size({"width": width, "height": 844})
+                expect(archive).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            archive.select_option("recursive")
+            page.get_by_label("Ignore for Labels.Review", exact=True).select_option("folder")
+            expect(page.locator("#imap-targets")).to_be_empty()
+            page.get_by_role("button", name="Save IMAP settings").click()
+            expect(page.locator("#imap-status")).to_have_text("IMAP settings saved.")
+            with app.test_client() as client:
+                persisted = request(client, "GET", first, token).json
+            assert persisted["destination_folders"] == ["Archive.2026", "Unlisted",
+                                                          {"name": "Archive", "include_subfolders": True}]
+            assert persisted["ignore_folders"] == ["Labels.Review"]
+
+            page.get_by_role("button", name="Back to Preview").click()
+            edit.click()
+            assert entered.wait(5)
+            expect(page.get_by_label("IMAP host")).to_be_enabled()
+            picker.select_option(second)
+            edit.click()
+            expect(year).to_have_value("")
+            release.set()
+            expect(page.get_by_text("Late", exact=True)).to_have_count(0)
+            expect(page.get_by_label("IMAP username")).to_have_value("legacy-1")
+            browser.close()
+    finally:
+        release.set()
+    mailbox.fetch.assert_not_called()
+    mailbox.move.assert_not_called()
 
 
 def test_external_legacy_identity_change_cannot_reuse_bound_password(imap_settings):

@@ -82,6 +82,10 @@ The [daemon startup controls](usage.md#run-registry-automatic-sorting) also appl
 | `POST /v1/accounts/{id}/imap/test` | `{"connected":true}` |
 | `POST /v1/accounts/{id}/imap/folders` | Selectable `folders` and `resolved` source and destination lists |
 
+Add `?hierarchy=true` to receive `hierarchy` with each listed mailbox's `name`, `delimiter`,
+and `selectable` status. A null delimiter means a flat mailbox name.
+The browser uses these fields to display both selectable mailboxes and hierarchy containers.
+
 Send `{}` to check the current settings. To test a change, send the proposed IMAP
 fields. If you send a password, include the current `revision` from GET. A missing or
 malformed revision with a password returns 400. A stale revision returns 409 before

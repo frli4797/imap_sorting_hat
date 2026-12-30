@@ -111,7 +111,13 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
 #imap-form .imap-option { display: flex; align-items: center; gap: 0.5rem; }
 #imap-form input[type="checkbox"] { width: auto; margin: 0; }
 .folder-entry { padding-block: 0.5rem; }
-#imap-listed-folders { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+#imap-discovery-status:empty, #imap-targets:empty, #imap-unlisted:empty, .folder-tree-roles small:empty { display: none; }
+#imap-listed-folders, #imap-listed-folders ul { list-style: none; padding-inline-start: 0.6rem; }
+#imap-listed-folders { max-height: 32rem; overflow: auto; overflow-wrap: anywhere; }
+.folder-tree-row { border-bottom: 1px solid var(--line); padding: 0.4rem; }
+#imap-settings .folder-tree-row button { margin: 0 0.4rem 0 0; padding: 0.15rem 0.45rem; }
+.folder-tree-roles { display: flex; flex-wrap: wrap; gap: 0.4rem 0.75rem; margin-top: 0.3rem; }
+.folder-tree-roles select, .folder-tree-roles small { display: block; max-width: 100%; }
 
 .preview-intro {
   display: grid;
