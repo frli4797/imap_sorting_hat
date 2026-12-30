@@ -911,8 +911,11 @@ A complete filtered header with one well-formed ID can contribute evidence. Ambi
 The accepted syntax covers the modern ASCII ID forms without comments. It preserves the ID's case.
 [Message-ID syntax](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.4) · [IMAP FETCH semantics](https://www.rfc-editor.org/rfc/rfc9051#section-6.4.5)
 
-IMAPClient can key a response by sequence when it omits the UID. It can also combine FETCH fragments.
-If the parsed UID key equals the sequence, the worker leaves the evidence unknown.
+The worker inspects FETCH fragments with IMAPClient's parser before merging.
+The requested UID must appear in the fragment that supplies FLAGS or the header.
+If the server returns a tagged rejection on a usable session, the worker repeats writable selection and both generation checks.
+It then tries one UID-bound FLAGS-only fetch. That path records no fingerprint.
+After a timeout, disconnect or invalid flag response, the worker stops before dispatch.
 A matching fingerprint identifies an ID value. Several copies or different messages can carry that value.
 Dispatch, receipt handling, flag verification and training use their existing rules.
 

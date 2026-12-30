@@ -14,7 +14,7 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_registry import AccountRegistry
 from .folders import mailbox_name_key
 from .index_library import verify_source_evidence
-from .move_message_id import MESSAGE_ID_FETCH, MESSAGE_ID_SECTION
+from .move_message_id import SourceFetchRejected, fetch_move_source
 from .move_store import APPROVE_SUGGESTIONS, APPLY_SECONDS, CONFIRMATION_VERSION, FILE, MoveStore
 from .preview_runner import PreviewError
 from .sorting_decision import destination_rejection
@@ -27,7 +27,7 @@ class StaleMove(Exception):
     """Carry a non-sensitive reason for rejecting an item before sending."""
 
 
-def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False):
+def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False, capture_id=True):
     """Check MOVE eligibility and capture optional evidence on the final fetch."""
     source = item["source_folder"]
     destination = item["destination"]
@@ -51,19 +51,20 @@ def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False)
         raise StaleMove("source_generation_changed")
     time_remaining(deadline)
     uid = item["uid"]
-    fetched = imap.fetch([uid], ["FLAGS"] if readonly else ["FLAGS", MESSAGE_ID_FETCH])
-    fields = fetched.get(uid, {})
-    flags = fields.get(b"FLAGS")
-    if not readonly and (not isinstance(flags, tuple) or any(not isinstance(flag, bytes) or not flag for flag in flags)):
-        raise StaleMove("message_no_longer_eligible")
+    section = None
+    if readonly:
+        flags = imap.fetch([uid], ["FLAGS"]).get(uid, {}).get(b"FLAGS")
+    else:
+        try:
+            flags, section = fetch_move_source(imap, uid, include_message_id=capture_id)
+        except SourceFetchRejected:
+            if not capture_id:
+                raise
+            return _validate_item(imap, folders, item, deadline, readonly=False, allow_read=allow_read, capture_id=False)
     unavailable = (b"\\DELETED",) if allow_read else (b"\\SEEN", b"\\DELETED")
     if flags is None or any(flag.upper() in unavailable for flag in flags):
         raise StaleMove("message_no_longer_eligible")
-    # IMAPClient can key UID-less responses by sequence. Keep evidence only
-    # when the parsed key and reported sequence are distinguishable.
-    seq = fields.get(b"SEQ")
-    attributable = not readonly and len(fetched) == 1 and type(seq) is int and 0 < seq < uid
-    return _persistent_flags(flags), fields.get(MESSAGE_ID_SECTION) if attributable else None
+    return _persistent_flags(flags), section
 
 
 def _persistent_flags(flags):

@@ -124,7 +124,7 @@ def test_second_mailbox_for_same_owner_has_its_own_schedule_and_state(automatic_
         "B": {1: message("Invoice"), 2: message("Invoice")},
     }, fixture.mailboxes[0].generation))
     fixture.other_mailbox = mailbox
-    fixture.clients["other.example.test"] = Mock(wraps=mailbox)
+    fixture.clients["other.example.test"] = Mock(wraps=mailbox, _imap=mailbox._imap)
     monkeypatch.setenv("ISH_ALLOWED_IMAP_HOSTS", "alice.example.test,bob.example.test,other.example.test")
     assert import_account(fixture.registry.path, path) == 0
     other = next(account for account in fixture.registry.list_accounts("alice") if account.id != fixture.accounts[0].id)

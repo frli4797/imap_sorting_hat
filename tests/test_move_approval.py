@@ -408,29 +408,27 @@ def test_tagged_ok_without_matching_copyuid_is_unknown(approval_fixture):
     (b"Message-ID: <a@b>\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
     (b"Message-ID:" + b" " * (MESSAGE_ID_LIMIT - 20) + b"<a@b>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
     (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"1", False, "applied"),
-    (b"Message-ID: <a@b>\r\n\r\n", b"2 (FLAGS (\\Answered)", b"0", False, "applied"),
-    (b"Message-ID: <a@b>\r\n\r\n", b"2 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"2 (FLAGS (\\Answered)", b"0", False, "stale"),
+    (b"Message-ID: <case-sensitive@sample.test>\r\n\r\n", b"2 (UID 2 FLAGS (\\Answered)", b"0", True, "applied"),
     (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 3 FLAGS (\\Answered)", b"0", False, "stale"),
     (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 2 FLAGS NIL", b"0", False, "stale"),
+    (b"Message-ID: <a@b>\r\n\r\n", b'1 (UID 2 FLAGS ("invalid flag")', b"0", False, "stale"),
 ], ids=["valid", "duplicate", "malformed", "truncated", "at-limit", "offset", "no-uid", "same-sequence",
-        "wrong-uid", "invalid-flags"])
+        "wrong-uid", "invalid-flags", "invalid-flag-atom"])
 def test_final_move_fetch_captures_only_bounded_message_id_evidence(
     approval_fixture, section, prefix, origin, has_evidence, status,
 ):
     """Use IMAPClient's real parser and keep optional evidence private."""
-    from imapclient.response_parser import parse_fetch_response
-
     f = approval_fixture
     mailbox = f.mailboxes[0]
 
-    def fetch(uids, selectors):
-        response = mailbox.fetch(uids, selectors)
-        if selectors == ["FLAGS", MESSAGE_ID_FETCH]:
-            line = prefix + b" BODY[HEADER.FIELDS (MESSAGE-ID)]<%s> {%d}" % (origin, len(section))
-            return parse_fetch_response([(line, section), b")"])
-        return response
+    def fetch_wire(uid, selectors):
+        assert uid == 2 and selectors == ["FLAGS", MESSAGE_ID_FETCH]
+        mailbox.fetch([uid], selectors)
+        line = prefix + b" BODY[HEADER.FIELDS (MESSAGE-ID)]<%s> {%d}" % (origin, len(section))
+        return [(line, section), b")"]
 
-    f.clients["alice.example.test"].fetch.side_effect = fetch
+    mailbox.fetch_wire = fetch_wire
     with f.app.test_client() as client:
         result = preview(client, f)
         assert not mailbox.fetches
@@ -453,6 +451,106 @@ def test_final_move_fetch_captures_only_bounded_message_id_evidence(
         else:
             assert claims == []
     assert len(mailbox.fetches) == (3 if status == "applied" else 2)
+
+
+@pytest.mark.parametrize("kind", ["uid-less-header", "split", "duplicate-sections", "conflicting-flags", "buffered"])
+def test_final_fetch_keeps_evidence_on_its_uid_fragment(approval_fixture, kind):
+    """Keep unsolicited or conflicting fragments from entering a dispatch claim."""
+    f = approval_fixture
+    mailbox = f.mailboxes[0]
+    section = b"Message-ID: <fragment@sample.test>\r\n\r\n"
+    attribute = b" BODY[HEADER.FIELDS (MESSAGE-ID)]<0> {%d}" % len(section)
+    header = [(b"1 (UID 2" + attribute, section), b")"]
+    conflict = [(header[0][0], section.replace(b"fragment", b"conflict")), b")"]
+    flags = b"1 (UID 2 FLAGS (\\Answered))"
+    if kind == "buffered":
+        mailbox.buffered_fetch.extend(header)
+
+    def fetch_wire(uid, selectors):
+        mailbox.fetch([uid], selectors)
+        responses = {
+            "uid-less-header": [(b"2 (" + attribute.lstrip(), section), b")", flags],
+            "split": [flags, *header],
+            "duplicate-sections": [flags, *header, *conflict],
+            "conflicting-flags": [flags, b"1 (UID 2 FLAGS (\\Deleted))", *header],
+            "buffered": [flags],
+        }
+        return responses[kind]
+
+    mailbox.fetch_wire = fetch_wire
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        response = approve(client, f, result, [proposals(result)[2]])
+        assert response.json["items"][0]["status"] == ("stale" if kind == "conflicting-flags" else "applied")
+    with f.registry._connect(read_only=True) as db:
+        rows = db.execute("SELECT message_id_fingerprint FROM sorting_dispatches").fetchall()
+    if kind == "split":
+        assert len(rows[0][0]) == 32
+    else:
+        assert rows == ([] if kind == "conflicting-flags" else [(None,)])
+
+
+@pytest.mark.parametrize("outcome", ["NO", "BAD", "source-reset", "destination-reset", "deleted", "disconnect",
+                                   "timeout", "lost-selection", "fallback-rejected", "fallback-uid-less"])
+def test_only_tagged_rejection_allows_fresh_flags_only_validation(approval_fixture, outcome):
+    """Retry validation only after a confirmed rejection, with fresh generations and FLAGS."""
+    from imaplib import IMAP4
+
+    f = approval_fixture
+    mailbox = f.mailboxes[0]
+    mailbox.message_id_section = b"Message-ID: <rejected@sample.test>\r\n\r\n"
+    fetch_wire = mailbox.fetch_wire
+    completed = []
+
+    def wire_fetch(uid, selectors):
+        response = fetch_wire(uid, selectors)
+        if outcome == "fallback-uid-less" and selectors == ["FLAGS"]:
+            return [b"2 (FLAGS (\\Answered))"]
+        return response
+
+    def complete(tag):
+        assert tag == b"fixture-fetch"
+        completed.append(tag)
+        if len(completed) == 2:
+            return ("NO" if outcome == "fallback-rejected" else "OK"), [b"FLAGS-only result"]
+        if outcome == "disconnect":
+            raise IMAP4.abort("synthetic disconnect")
+        if outcome == "timeout":
+            raise TimeoutError("synthetic timeout")
+        if outcome == "source-reset":
+            mailbox.generations["INBOX"] += 1
+        if outcome == "destination-reset":
+            mailbox.generations["INBOX/Work/B"] += 1
+        if outcome == "deleted":
+            mailbox.folders["INBOX"][2].flags.add(b"\\Deleted")
+        if outcome == "lost-selection":
+            mailbox._imap.state = "AUTH"
+        return ("BAD" if outcome == "BAD" else "NO"), [b"optional section rejected"]
+
+    mailbox.fetch_wire = wire_fetch
+    mailbox._imap._get_tagged_response = complete
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        response = approve(client, f, result, [proposals(result)[2]])
+        item = response.json["items"][0]
+        assert approve(client, f, result, [proposals(result)[2]]).json == response.json
+    if outcome in ("NO", "BAD"):
+        assert item["status"] == "applied"
+        assert [fields for _, _, fields in mailbox.fetches] == [
+            ("FLAGS",), ("FLAGS", MESSAGE_ID_FETCH), ("FLAGS",), ("FLAGS",),
+        ]
+        assert mailbox.selections[:3] == [("INBOX", True), ("INBOX", False), ("INBOX", False)]
+        assert mailbox.native_moves == [("INBOX", 2, "INBOX/Work/B")]
+    else:
+        assert item["status"] == "stale"
+        assert not mailbox.native_moves
+        assert len(completed) == (2 if outcome in ("deleted", "fallback-rejected", "fallback-uid-less") else 1)
+        if outcome in ("source-reset", "destination-reset"):
+            assert item["reason"] == outcome.replace("-reset", "_generation_changed")
+    with f.registry._connect(read_only=True) as db:
+        assert db.execute("SELECT message_id_fingerprint FROM sorting_dispatches").fetchall() == (
+            [(None,)] if outcome in ("NO", "BAD") else []
+        )
 
 
 def test_v9_dispatch_survives_upgrade_without_fingerprint(approval_fixture):
