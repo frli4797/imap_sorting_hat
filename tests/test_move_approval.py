@@ -23,6 +23,7 @@ from registry_fixtures import (
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
 from ish.index_library import indexed_examples
+from ish.move_message_id import MESSAGE_ID_FETCH, MESSAGE_ID_LIMIT, message_id_fingerprint
 
 AUTH = "Authorization"
 
@@ -74,7 +75,9 @@ def test_model_free_filing_credits_only_verified_items_and_replays(imported_move
         assert approve(client, f, result, [materialized], "foreign-action").status_code == 422
     assert mailbox.native_moves == [("INBOX", 3, target)]
     assert mailbox.folders[target][3].flags == {b"\\Seen"}
-    assert all(fields == ("FLAGS",) for _, _, fields in mailbox.fetches)
+    assert [fields for _, _, fields in mailbox.fetches] == [
+        ("FLAGS",), ("FLAGS",), ("FLAGS",), ("FLAGS", MESSAGE_ID_FETCH), ("FLAGS",), ("FLAGS", MESSAGE_ID_FETCH),
+    ]
     assert not any("UIDNEXT" in args[1] for args, _ in f.clients["alice.example.test"].folder_status.call_args_list)
     source = {row.uid: row.label for row in indexed_examples(f.registry, "alice", account) if row.folder == "INBOX"}
     assert source == {1: None, 2: None, 3: target}
@@ -398,6 +401,84 @@ def test_tagged_ok_without_matching_copyuid_is_unknown(approval_fixture):
     assert len(mailbox.native_moves) == 1
 
 
+@pytest.mark.parametrize(("section", "prefix", "origin", "has_evidence", "status"), [
+    (b"Message-ID:\r\n <case-sensitive@sample.test>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", True, "applied"),
+    (b"Message-ID: <a@b>\r\nMessage-ID: <a@b>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a..b@c>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a@b>\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID:" + b" " * (MESSAGE_ID_LIMIT - 20) + b"<a@b>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 2 FLAGS (\\Answered)", b"1", False, "applied"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"2 (FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"2 (UID 2 FLAGS (\\Answered)", b"0", False, "applied"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 3 FLAGS (\\Answered)", b"0", False, "stale"),
+    (b"Message-ID: <a@b>\r\n\r\n", b"1 (UID 2 FLAGS NIL", b"0", False, "stale"),
+], ids=["valid", "duplicate", "malformed", "truncated", "at-limit", "offset", "no-uid", "same-sequence",
+        "wrong-uid", "invalid-flags"])
+def test_final_move_fetch_captures_only_bounded_message_id_evidence(
+    approval_fixture, section, prefix, origin, has_evidence, status,
+):
+    """Use IMAPClient's real parser and keep optional evidence private."""
+    from imapclient.response_parser import parse_fetch_response
+
+    f = approval_fixture
+    mailbox = f.mailboxes[0]
+
+    def fetch(uids, selectors):
+        response = mailbox.fetch(uids, selectors)
+        if selectors == ["FLAGS", MESSAGE_ID_FETCH]:
+            line = prefix + b" BODY[HEADER.FIELDS (MESSAGE-ID)]<%s> {%d}" % (origin, len(section))
+            return parse_fetch_response([(line, section), b")"])
+        return response
+
+    f.clients["alice.example.test"].fetch.side_effect = fetch
+    with f.app.test_client() as client:
+        result = preview(client, f)
+        assert not mailbox.fetches
+        response = approve(client, f, result, [proposals(result)[2]])
+        assert response.json["items"][0]["status"] == status
+        assert operation(client, f).json == response.json
+        assert b"message_id" not in response.data.lower() and b"case-sensitive" not in response.data
+    with f.registry._connect(read_only=True) as db:
+        claims = db.execute("SELECT binding, message_id_fingerprint FROM sorting_dispatches").fetchall()
+        if status == "applied":
+            (binding, evidence), = claims
+            assert (evidence is not None) == has_evidence
+            if has_evidence:
+                candidate = b"message-id: <case-sensitive@sample.test>\r\n\r\n"
+                assert len(evidence) == 32 and evidence == message_id_fingerprint(db, binding, candidate)
+                other, = db.execute("SELECT binding FROM index_scopes WHERE owner='bob'").fetchone()
+                assert evidence != message_id_fingerprint(db, other, candidate)
+                assert evidence != message_id_fingerprint(db, binding, candidate.replace(b"case", b"Case"))
+                assert evidence.hex().encode() not in response.data
+        else:
+            assert claims == []
+    assert len(mailbox.fetches) == (3 if status == "applied" else 2)
+
+
+def test_v9_dispatch_survives_upgrade_without_fingerprint(approval_fixture):
+    """Old claims still block another MOVE and replay their original outcome."""
+    from registry_fixtures import historical_attempt, historical_preview
+
+    f = approval_fixture
+    previous = historical_preview(f)
+    applied = historical_attempt(f, previous, 1, destination_uid=3)
+    with f.registry._connect() as db:
+        original, = db.execute("SELECT * FROM sorting_dispatches").fetchall()
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
+        db.execute("PRAGMA user_version=9")
+    f.registry.check_schema()
+    f.registry.check_schema()
+    with f.registry._connect(read_only=True) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (10,)
+        assert db.execute("SELECT * FROM sorting_dispatches").fetchall() == [original]
+        assert original[-1] is None
+    with f.app.test_client() as client:
+        assert approve(client, f, previous, [proposals(previous)[1]]).json == applied
+        newer = preview(client, f)
+        assert approve(client, f, newer, [proposals(newer)[1]], "fresh-key").json["code"] == "already_dispatched"
+    assert len(f.mailboxes[0].native_moves) == 1
+
+
 def test_existing_registry_migrates_in_place(tmp_path):
     registry = AccountRegistry(tmp_path / "registry.sqlite")
     config = tmp_path / "settings.yaml"
@@ -427,7 +508,7 @@ def test_existing_registry_migrates_in_place(tmp_path):
     assert registry.list_accounts("alice") == [account]
     assert registry.owner_for_token(token) == registry.owner_for_session(session) == "alice"
     with sqlite3.connect(registry.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert db.execute("SELECT COUNT(*) FROM sorting_dispatches").fetchone()[0] == 0
 
 

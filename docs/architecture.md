@@ -347,6 +347,9 @@ persistent flags. It ignores the session flag `\Recent`. An interrupted confirma
 flag check requires [manual verification](api.md#operation-results). A status request
 never resends a move.
 
+The final writable source FETCH can supply a private Message-ID fingerprint for the dispatch claim.
+The existing claim transaction records it before MOVE. See the [evidence decision](architecture-decisions.md#record-private-message-id-evidence-at-dispatch).
+
 Another client can change mail between validation and MOVE. The registry compares the
 configured host and login. It recognizes historical IPv6 spellings but cannot identify
 arbitrary server aliases.

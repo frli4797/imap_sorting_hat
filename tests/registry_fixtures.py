@@ -14,6 +14,7 @@ from ish import account_cli
 from ish.account_api import create_app
 from ish.account_registry import AccountRegistry
 from ish.imap import BODY_KEY, HEADER_KEY
+from ish.move_message_id import MESSAGE_ID_FETCH, MESSAGE_ID_SECTION
 
 
 class PreviewMailbox(FakeImapClient):
@@ -167,6 +168,7 @@ class ApprovalMailbox(PreviewMailbox):
         self.native_moves = []
         self.after_move = lambda uid: None
         self.ack = None
+        self.message_id_section = None
         self._imap = SimpleNamespace(response=self._response)
 
     def _response(self, code):
@@ -198,10 +200,13 @@ class ApprovalMailbox(PreviewMailbox):
                 return {uid: {b"RFC822.SIZE": len(raw[BODY_KEY])}
                         for uid, raw in parts.items()}
             return parts
-        if data == ["FLAGS"]:
+        if data in (["FLAGS"], ["FLAGS", MESSAGE_ID_FETCH]):
+            assert data == ["FLAGS"] or not self.readonly
             self.fetches.append((self.selected_folder, tuple(uids), tuple(data)))
+            sequence = {uid: seq for seq, uid in enumerate(sorted(self.folders[self.selected_folder]), 1)}
             return {
-                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags)}
+                uid: {b"FLAGS": tuple(self.folders[self.selected_folder][uid].flags), b"SEQ": sequence[uid]}
+                | ({MESSAGE_ID_SECTION: self.message_id_section} if MESSAGE_ID_FETCH in data else {})
                 for uid in uids if uid in self.folders[self.selected_folder]
             }
         return super().fetch(uids, data)

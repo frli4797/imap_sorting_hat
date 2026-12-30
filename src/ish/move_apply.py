@@ -14,6 +14,7 @@ from .account_configuration import AccountConfigurationService, ConfigurationErr
 from .account_registry import AccountRegistry
 from .folders import mailbox_name_key
 from .index_library import verify_source_evidence
+from .move_message_id import MESSAGE_ID_FETCH, MESSAGE_ID_SECTION
 from .move_store import APPROVE_SUGGESTIONS, APPLY_SECONDS, CONFIRMATION_VERSION, FILE, MoveStore
 from .preview_runner import PreviewError
 from .sorting_decision import destination_rejection
@@ -27,7 +28,7 @@ class StaleMove(Exception):
 
 
 def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False):
-    """Check current policy, both UID namespaces, and the message's current flags."""
+    """Check MOVE eligibility and capture optional evidence on the final fetch."""
     source = item["source_folder"]
     destination = item["destination"]
     rejection = destination_rejection(source, destination, folders.move_targets)
@@ -49,11 +50,20 @@ def _validate_item(imap, folders, item, deadline, *, readonly, allow_read=False)
     if uid_field(status, b"UIDVALIDITY", "uidvalidity_unavailable") != item["uidvalidity"]:
         raise StaleMove("source_generation_changed")
     time_remaining(deadline)
-    flags = imap.fetch([item["uid"]], ["FLAGS"]).get(item["uid"], {}).get(b"FLAGS")
+    uid = item["uid"]
+    fetched = imap.fetch([uid], ["FLAGS"] if readonly else ["FLAGS", MESSAGE_ID_FETCH])
+    fields = fetched.get(uid, {})
+    flags = fields.get(b"FLAGS")
+    if not readonly and (not isinstance(flags, tuple) or any(not isinstance(flag, bytes) or not flag for flag in flags)):
+        raise StaleMove("message_no_longer_eligible")
     unavailable = (b"\\DELETED",) if allow_read else (b"\\SEEN", b"\\DELETED")
     if flags is None or any(flag.upper() in unavailable for flag in flags):
         raise StaleMove("message_no_longer_eligible")
-    return _persistent_flags(flags)
+    # IMAPClient can key UID-less responses by sequence. Keep evidence only
+    # when the parsed key and reported sequence are distinguishable.
+    seq = fields.get(b"SEQ")
+    attributable = not readonly and len(fetched) == 1 and type(seq) is int and 0 < seq < uid
+    return _persistent_flags(flags), fields.get(MESSAGE_ID_SECTION) if attributable else None
 
 
 def _persistent_flags(flags):
@@ -260,9 +270,11 @@ def apply_operation(registry, operation, *, allow_automatic=False):
                     verify_current()
                     folders = discover_folders(imap, config, deadline)
                     item = _imap_item(current, destination_names(folders, imap))
-                    source_flags = _validate_item(imap, folders, item, deadline, readonly=False, allow_read=bool(evidence))
+                    source_flags, id_section = _validate_item(
+                        imap, folders, item, deadline, readonly=False, allow_read=bool(evidence),
+                    )
                     time_remaining(deadline)
-                    if not store.claim(operation, current, check_revision=verify_claim):
+                    if not store.claim(operation, current, check_revision=verify_claim, message_id_section=id_section):
                         raise StaleMove("dispatch_unavailable")
                     try:
                         destination_uid = _move_with_evidence(imap, item)

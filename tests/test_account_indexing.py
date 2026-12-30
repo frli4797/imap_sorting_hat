@@ -88,6 +88,7 @@ def restore_old_queue_schema(db, *, version=8, with_priority=True):
                    PRIMARY KEY(scope, hash, profile, generation))""")
     db.execute("""CREATE INDEX index_embeddings_by_status
                   ON index_embeddings(scope, profile, generation, completed, attempted, hash)""")
+    db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
     db.execute(f"PRAGMA user_version={version}")
 
 
@@ -561,7 +562,7 @@ def test_confirmed_correction_preserves_history_and_never_reembeds(tmp_path, mon
     def verify_after_upgrade(config, deadline):
         """Check that the first mailbox read sees the new queue schema."""
         with registry._connect(read_only=True) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (9,)
+            assert db.execute("PRAGMA user_version").fetchone() == (10,)
         return index_connection(mailbox)(config, deadline)
 
     monkeypatch.setattr(index_cli, "confirm_correction", partial(confirm_correction, connection=verify_after_upgrade))

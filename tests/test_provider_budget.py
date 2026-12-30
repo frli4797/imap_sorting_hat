@@ -253,6 +253,7 @@ def test_indexed_only_v7_registry_reopens_without_an_archive_library(tmp_path, m
     with registry._connect() as db:
         db.execute("ALTER TABLE training_embedding_scopes DROP COLUMN upgrade_hold")
         db.execute("CREATE TABLE archive_embedding_attestations (library_id, profile, input_digest)")
+        db.execute("ALTER TABLE sorting_dispatches DROP COLUMN message_id_fingerprint")
         db.execute("PRAGMA user_version=7")
     registry.check_schema()
     registry.check_schema()
