@@ -9,11 +9,14 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 ### Qualify the registry release candidate
 
 Follow the [release procedure](development.md#prepare-a-release-candidate).
-Review the [v0.3.0-rc.3 release notes](release-notes.md) before tagging.
+Review the [v0.3.0-rc.4 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
-On the pinned image, verify the RC2 upgrade, folder discovery, local Preview and dry-run controls.
-Use synthetic mail to check navigation, manual filing, suggestion approvals and move receipts.
+On the pinned image, rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
+Verify folder discovery, local Preview and dry-run controls.
+Check repeated Preview requests, account isolation and recovery after a worker timeout.
+Use synthetic mail to check skipped suggestions, manual filing, suggestion approvals and move receipts.
+Verify that missing Message-ID evidence leaves the fingerprint empty. Keep private evidence out of logs.
 Check training feedback for verified manual moves. Verify that uncertain and automatic moves give no feedback.
 Verify [normal polling with a known gap](https://github.com/frli4797/imap_sorting_hat/pull/80) and no other backlog. Coverage should remain partial.
 Keep `latest` on the stable release.
