@@ -226,6 +226,18 @@ known.
 | `flags_unverified` | Acknowledged destination UID, but persistent flags differed or could not be verified. Inspect the mailbox. |
 | `outcome_unknown` | Dispatch may have occurred without a reliable acknowledgment. Inspect both folders. |
 
+For `flags_unverified`, check the item's reason before inspecting the destination.
+
+| Reason | Meaning |
+| --- | --- |
+| `destination_flags_unavailable` | The acknowledged UID or its flags did not appear in the response. |
+| `destination_generation_changed` | The destination UIDVALIDITY changed. |
+| `destination_verification_failed` | The read failed or the destination identity could not be verified. |
+| `destination_flags_changed` | The returned persistent flags differed from the source flags. |
+| `flag_verification_interrupted` | The worker stopped after recording the receipt. |
+
+Matching flags can occur on different messages. The worker preserves the receipt UID and sends the MOVE once.
+
 The first failure stops the batch. Earlier moves remain in effect. Never retry an
 uncertain move with a new key.
 

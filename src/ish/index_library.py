@@ -266,11 +266,10 @@ class IndexedExample:
     label: str | None
 
 
-def _verified_index_difference(source_key, source_payload, target_key, target_payload):
-    """Rule out a content match only when both stored records verify."""
-    first = decode_stored_message(source_key, source_payload)
-    second = decode_stored_message(target_key, target_payload)
-    return first is not None and second is not None and first != second
+def _verified_content_identity(key, payload):
+    """Return a common decoded identity only after verifying the stored key."""
+    message = decode_stored_message(key, payload)
+    return decoded_content_key(encode_index_content(message)) if message is not None else None
 
 
 def move_label_guards(db, scope, account, binding, *, candidates=None):
@@ -278,17 +277,21 @@ def move_label_guards(db, scope, account, binding, *, candidates=None):
     resolved_sources, resolved_targets, unresolved = set(), set(), set()
     guards = {"moved_source": resolved_sources, "moved_target": resolved_targets, "unresolved": unresolved}
     selected = "AND {copy}.id IN (SELECT value FROM json_each(:candidates))" if candidates is not None else ""
-    # An unresolved target has no destination UID to match, even after a reset.
-    # The callback returns a Boolean. The query projects local observation IDs.
-    db.create_function("ish_verified_content_differs", 4, _verified_index_difference, deterministic=True)
+    # A receipt withholds its named UID. It cannot rule out other matching
+    # copies in the destination generation. A UID-less claim can span a reset.
+    alternate = """target.scope=:scope AND target.folder=m.target
+        AND (target.validity=m.target_validity OR m.target_uid IS NULL)
+        AND target.uid IS NOT m.target_uid AND target.first_seen>=m.proposed"""
+    db.create_function("ish_content_identity", 2, _verified_content_identity, deterministic=True)
     for observation, guard in db.execute(
-        f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS (
+        f"""WITH bindings AS ({DISPATCH_MAILBOX_BINDINGS}), moves AS MATERIALIZED (
                 SELECT CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END AS source,
                        p.uidvalidity AS source_validity, p.uid AS source_uid,
                        CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END AS target,
                        p.destination_uidvalidity AS target_validity, i.destination_uid AS target_uid,
                        v.owner_id AS dispatch_owner, op.account_id AS dispatch_account,
-                       d.binding IN (SELECT * FROM bindings) AS bound_dispatch,
+                       (d.binding IN (SELECT * FROM bindings)
+                        OR (i.destination_uid IS NOT NULL AND op.binding IN (SELECT * FROM bindings))) AS bound_dispatch,
                        v.expires_at-:preview_seconds AS proposed
                 FROM sorting_items i JOIN sorting_operations op ON op.id=i.operation_id
                 JOIN sorting_previews v ON v.id=op.preview_id AND v.account_id=op.account_id
@@ -304,68 +307,63 @@ def move_label_guards(db, scope, account, binding, *, candidates=None):
                           (d.binding IS NOT NULL AND op.account_id=:account AND v.configuration_revision IS NULL
                            AND NOT EXISTS (SELECT 1 FROM sorting_binding_aliases a WHERE a.historical_binding=d.binding)))
                        AND i.status IN ('sending', 'outcome_unknown', 'acknowledged', 'applied', 'flags_unverified'))
+            ), alternate_moves AS MATERIALIZED (
+                SELECT m.* FROM moves m WHERE EXISTS (
+                    SELECT 1 FROM index_observations target WHERE {alternate} {selected.format(copy="target")}
+                )
+            ), content_keys AS (
+                SELECT target.scope, target.hash FROM index_observations target
+                WHERE EXISTS (SELECT 1 FROM alternate_moves)
+                  AND target.scope=:scope {selected.format(copy="target")} AND EXISTS (
+                    SELECT 1 FROM alternate_moves m WHERE {alternate}
+                )
+                UNION
+                SELECT src.scope, src.hash FROM alternate_moves m JOIN index_observations src
+                  ON src.scope=:scope AND src.folder=m.source
+                  AND src.validity=m.source_validity AND src.uid=m.source_uid
+                UNION
+                SELECT original.scope, original.hash FROM alternate_moves m
+                JOIN index_scopes dispatched ON dispatched.owner=m.dispatch_owner
+                  AND dispatched.account=m.dispatch_account AND dispatched.binding=:binding
+                JOIN index_observations original ON original.scope=dispatched.id AND original.folder=m.source
+                  AND original.validity=m.source_validity AND original.uid=m.source_uid
+                WHERE m.bound_dispatch
+            ), verified AS MATERIALIZED (
+                SELECT c.scope, c.hash, ish_content_identity(c.hash, CAST(c.payload AS BLOB)) AS identity
+                FROM content_keys k JOIN index_content c USING (scope, hash)
             )
             SELECT src.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_source' END
             FROM moves m JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
               {selected.format(copy="src")}
             UNION ALL
-            SELECT target.id, CASE WHEN m.target_uid IS NULL THEN 'unresolved' ELSE 'moved_target' END
+            SELECT target.id, 'moved_target'
             FROM moves m JOIN index_observations target ON target.scope=:scope AND target.folder=m.target
-              AND (target.validity=m.target_validity OR m.target_uid IS NULL)
+              AND target.validity=m.target_validity AND target.uid=m.target_uid
               {selected.format(copy="target")}
-            LEFT JOIN index_observations src ON m.target_uid IS NULL AND src.scope=:scope AND src.folder=m.source
+            UNION ALL
+            SELECT target.id, 'unresolved'
+            FROM alternate_moves m JOIN index_observations target ON {alternate} {selected.format(copy="target")}
+            LEFT JOIN index_observations src ON src.scope=:scope AND src.folder=m.source
               AND src.validity=m.source_validity AND src.uid=m.source_uid
-            LEFT JOIN index_content local ON local.scope=src.scope AND local.hash=src.hash
-            LEFT JOIN index_content own ON m.target_uid IS NULL AND own.scope=target.scope AND own.hash=target.hash
-            WHERE target.uid=m.target_uid OR (
-                m.target_uid IS NULL AND target.first_seen>=m.proposed AND CASE
-                    WHEN src.id IS NOT NULL THEN NOT ish_verified_content_differs(
-                        src.hash, CAST(local.payload AS BLOB), target.hash, CAST(own.payload AS BLOB)
-                    )
-                    WHEN m.bound_dispatch THEN NOT EXISTS (
-                        SELECT 1 FROM index_scopes dispatched
-                        JOIN index_observations original ON original.scope=dispatched.id AND original.folder=m.source
-                          AND original.validity=m.source_validity AND original.uid=m.source_uid
-                        JOIN index_content sent ON sent.scope=original.scope AND sent.hash=original.hash
-                        WHERE dispatched.owner=m.dispatch_owner AND dispatched.account=m.dispatch_account
-                          AND dispatched.binding=:binding
-                          AND ish_verified_content_differs(
-                              original.hash, CAST(sent.payload AS BLOB), target.hash, CAST(own.payload AS BLOB)
-                          )
-                    )
-                    ELSE 1 END
-            )""",
+            LEFT JOIN verified local ON local.scope=src.scope AND local.hash=src.hash
+            LEFT JOIN verified own ON own.scope=target.scope AND own.hash=target.hash
+            WHERE CASE
+                WHEN src.id IS NOT NULL THEN COALESCE(local.identity=own.identity, 1)
+                WHEN m.bound_dispatch THEN NOT EXISTS (
+                    SELECT 1 FROM index_scopes dispatched
+                    JOIN index_observations original ON original.scope=dispatched.id AND original.folder=m.source
+                      AND original.validity=m.source_validity AND original.uid=m.source_uid
+                    JOIN verified sent ON sent.scope=original.scope AND sent.hash=original.hash
+                    WHERE dispatched.owner=m.dispatch_owner AND dispatched.account=m.dispatch_account
+                      AND dispatched.binding=:binding AND sent.identity<>own.identity
+                )
+                ELSE 1 END""",
         dict(scope=scope, binding=binding, account=account, preview_seconds=PREVIEW_SECONDS,
              candidates=json.dumps(candidates) if candidates is not None else None),
     ):
         guards[guard].add(observation)
     return resolved_sources, resolved_targets, unresolved
-
-
-def moved_messages(db, scope, name, validity, first, last):
-    """Reuse exact source inputs for destinations identified by native MOVE receipts."""
-    rows = db.execute(
-        """SELECT i.destination_uid, c.hash, c.payload
-           FROM index_scopes s
-           JOIN sorting_previews v ON v.owner_id=s.owner AND v.account_id=s.account
-           JOIN sorting_operations op ON op.preview_id=v.id AND op.account_id=s.account
-           JOIN sorting_items i ON i.operation_id=op.id
-           JOIN sorting_proposals p ON p.preview_id=v.id AND p.id=i.proposal_id
-           JOIN index_observations o ON o.scope=s.id AND o.folder=(CASE WHEN lower(p.source_folder)='inbox' THEN 'INBOX' ELSE p.source_folder END)
-             AND o.validity=p.uidvalidity AND o.uid=p.uid
-           JOIN index_content c ON c.scope=o.scope AND c.hash=o.hash
-           WHERE s.id=? AND (op.binding=s.binding OR EXISTS (
-               SELECT 1 FROM sorting_binding_aliases a
-               WHERE a.historical_binding=op.binding AND a.canonical_binding=s.binding))
-           AND (CASE WHEN lower(p.destination)='inbox' THEN 'INBOX' ELSE p.destination END)=?
-           AND p.destination_uidvalidity=? AND i.destination_uid BETWEEN ? AND ?
-           AND i.status IN ('acknowledged', 'applied', 'flags_unverified')
-           GROUP BY i.destination_uid HAVING COUNT(DISTINCT c.hash)=1 AND COUNT(DISTINCT c.payload)=1""",
-        (scope, name, validity, first, last),
-    )
-    return {uid: message for uid, key, payload in rows
-            if (message := decode_stored_message(key, payload, uid)) is not None}
 
 
 def examples_in_scope(db, scope, snapshot, account, *, on_invalid=None):

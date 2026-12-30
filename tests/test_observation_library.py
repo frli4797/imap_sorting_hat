@@ -307,12 +307,13 @@ def native_move_mailbox(scenario, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("reset", "shared_before", "source_indexed"),
-    [(False, True, True), (True, True, True), (True, False, True), (True, False, False)],
-    ids=["acknowledged", "unknown_reset", "late_registration", "missing_source"],
+    ("reset", "shared_before", "source_indexed", "discrepant"),
+    [(False, True, True, False), (False, False, True, True), (True, True, True, False),
+     (True, False, True, False), (True, False, False, False)],
+    ids=["acknowledged", "wrong_receipt", "unknown_reset", "late_registration", "missing_source"],
 )
 def test_native_placement_label_after_destination_generation_change(
-    native_move_mailbox, tmp_path, monkeypatch, reset, shared_before, source_indexed,
+    native_move_mailbox, tmp_path, monkeypatch, reset, shared_before, source_indexed, discrepant,
 ):
     from fake_imap import FakeMailboxMessage
     from ish.message_library import message_library
@@ -337,6 +338,9 @@ def test_native_placement_label_after_destination_generation_change(
     receipt, = store.get_operation("owner", account, "test")["items"]
     assert receipt["status"] == ("outcome_unknown" if reset else "applied")
     assert receipt["destination_uid"] == (None if reset else 2)
+    if discrepant:
+        with registry._connect() as db:
+            db.execute("UPDATE sorting_items SET destination_uid=3 WHERE operation_id=?", (operation,))
     if not shared_before:
         _, shared = register_index_account(tmp_path, monkeypatch, owner="other")
 
@@ -353,15 +357,17 @@ def test_native_placement_label_after_destination_generation_change(
         if late:
             clock[0] += 30 * 24 * 60 * 60
             mailbox.folders[destination][4] = FakeMailboxMessage("Late arrival", "sender", "", "Unrelated")
+            mailbox.folders[destination][5] = mailbox.folders[destination][2]
         restart_poll(registry, account, mailbox, clock)
         restart_poll(registry, shared, mailbox, clock, owner="other")
         for owner, selected in (("owner", account), ("other", shared)):
             owned = labels(owner, selected)
             assert owned[destination, generation, 2] is None
             assert owned[destination, generation, 1] == expected_unrelated_label
-            assert owned[destination, generation, 3] == expected_unrelated_label
+            assert owned[destination, generation, 3] == (None if discrepant else expected_unrelated_label)
             if late:
                 assert owned[destination, generation, 4] == expected_unrelated_label
+                assert owned[destination, generation, 5] is None
     if source_indexed and not shared_before:
         assert ("INBOX", 1, 1) not in labels("other", shared)
         with registry._connect(read_only=True) as db:

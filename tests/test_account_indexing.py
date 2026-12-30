@@ -703,8 +703,11 @@ def test_concurrent_passes_and_pending_provider_retry(tmp_path, monkeypatch):
     assert run_pass(restarted, account, mailbox, **selected)["embeddings"]["pending"] == 0
 
 
-@pytest.mark.parametrize("damage", [None, "altered", "{", b"\xff"], ids=["intact", "altered", "json", "blob"])
-def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, damage):
+@pytest.mark.parametrize(("damage", "receipt"), [
+    (None, "exact"), (None, "missing"), (None, "wrong_first"), (None, "wrong_last"),
+    ("altered", "exact"), ("{", "exact"), (b"\xff", "exact"),
+])
+def test_index_reads_move_destination_independently(tmp_path, monkeypatch, damage, receipt):
     import json
 
     from ish.account_configuration import AccountConfigurationService
@@ -736,6 +739,8 @@ def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, 
         return run_pass(registry, account, mailbox, select_profile=training_profile_selection,
                         ensure_embeddings=service.ensure_embeddings)
 
+    if receipt == "missing":
+        mailbox.next_uids[destination] = 8789
     assert index()["status"] == "complete"
     result = store.publish("owner", account, {
         "_mailbox_binding": binding, "_configuration_revision": config.revision,
@@ -747,10 +752,23 @@ def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, 
     proposal = result["decisions"][0]["proposal_id"]
     operation, created = store.start("owner", account, result["preview_id"], [proposal], "test", automatic=True)
     assert created
-    destination_uid = mailbox.append(destination, mailbox.folders["INBOX"].pop(source_uid))
+    unrelated = FakeMailboxMessage("Genuine arrival", "sender", "", "Unrelated", {b"\\Flagged"})
+    moved = mailbox.folders["INBOX"].pop(source_uid)
+    if receipt == "missing":
+        mailbox.next_uids[destination] += 1
+    first_uid = mailbox.next_uids[destination]
+    reported_uid = {"missing": 8789, "wrong_last": first_uid + 1}.get(receipt, first_uid)
+    if receipt == "wrong_first":
+        unrelated_uid = mailbox.append(destination, unrelated)
+    else:
+        destination_uid = mailbox.append(destination, moved)
+    if receipt in ("exact", "missing"):
+        unrelated_uid = mailbox.append(destination, unrelated)
+    if receipt == "missing":
+        assert destination_uid == 8790
     with registry._connect() as db:
         db.execute("UPDATE sorting_items SET status='applied', destination_uid=? WHERE operation_id=?",
-                   (destination_uid, operation))
+                   (reported_uid, operation))
         if damage is not None:
             scope, key, payload = db.execute(
                 """SELECT scope, hash, payload FROM index_observations JOIN index_content USING (scope, hash)
@@ -763,34 +781,71 @@ def test_index_checks_move_source_before_reusing_content(tmp_path, monkeypatch, 
             db.execute(
                 "UPDATE index_content SET payload=? WHERE scope=? AND hash=?", (damage, scope, key),
             )
-    if damage is not None:
-        unrelated = FakeMailboxMessage("Genuine arrival", "sender", "", "Unrelated")
-        unrelated_uid = mailbox.append(destination, unrelated)
+    fetched = []
+    fetch = mailbox.fetch
+
+    def trace_fetch(uids, fields):
+        response = fetch(uids, fields)
+        if BODY_KEY.replace(b"BODY[", b"BODY.PEEK[") in fields:
+            fetched.extend(uids)
+        return response
+
+    monkeypatch.setattr(mailbox, "fetch", trace_fetch)
     mailbox.commands.clear()
     sends.clear()
-    result = index()
+    added = index()["indexed"]
+    if receipt.startswith("wrong"):
+        assert added == 1
+        first, = (row for row in indexed_examples(registry, "owner", account)
+                  if row.folder == destination and row.uid == first_uid)
+        assert first.label is None
+        if receipt == "wrong_first":
+            destination_uid = mailbox.append(destination, moved)
+        else:
+            unrelated_uid = mailbox.append(destination, unrelated)
+        added += index()["indexed"]
+    assert added == 2
+    assert sends == [PROFILES[profile].text(parse_message(unrelated.raw_parts()))]
+    assert sorted(fetched) == sorted((destination_uid, unrelated_uid))
     if damage is not None:
-        assert result["indexed"] == 2
-        assert sends == [PROFILES[profile].text(parse_message(unrelated.raw_parts()))]
-        assert any(command[0] == "UID FETCH" for command in mailbox.commands)
         with registry._connect(read_only=True) as db:
             assert db.execute("SELECT payload FROM index_content WHERE scope=? AND hash=?", (scope, key)).fetchone() == (
                 damage,
             )
-        assert any(row.folder == destination and row.uid == unrelated_uid
-                   for row in indexed_examples(registry, "owner", account))
-    else:
-        assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    unrelated_item, = (row for row in indexed_examples(registry, "owner", account)
+                       if row.folder == destination and row.uid == unrelated_uid)
+    assert unrelated_item.message.body == parse_message(unrelated.raw_parts()).body
+    if receipt.startswith("wrong"):
+        assert unrelated_item.label is None
+    elif damage is None:
+        assert unrelated_item.label == destination
     assert mailbox.folders[destination][destination_uid].flags == {b"\\Flagged"}
     item, = (row for row in indexed_examples(registry, "owner", account)
              if row.folder == destination and row.uid == destination_uid)
     assert item.message.body == parse_message(original.raw_parts()).body
-    assert item.state == "ish_move" and item.label is None
+    assert item.state == ("ish_move" if receipt == "exact" else "uncertain_placement")
+    assert item.label is None
+    if receipt == "wrong_first":
+        # Simulate the RC2 substitution under the wrong receipt UID.
+        with registry._connect() as db:
+            scope, key = db.execute(
+                "SELECT scope, hash FROM index_observations WHERE folder='INBOX' AND uid=?", (source_uid,),
+            ).fetchone()
+            db.execute("UPDATE index_observations SET hash=? WHERE scope=? AND folder=? AND uid=?",
+                       (key, scope, destination, reported_uid))
     registry = type(registry)(registry.path)
     mailbox.commands.clear()
     sends.clear()
     assert index()["indexed"] == 0
     assert sends == [] and not any(command[0] in ("UID SIZE", "UID FETCH") for command in mailbox.commands)
+    if receipt == "wrong_first":
+        labels = {row.uid: row.label for row in indexed_examples(registry, "owner", account)
+                  if row.folder == destination}
+        assert labels[destination_uid] is None and labels[reported_uid] is None
+        with registry._connect(read_only=True) as db:
+            assert db.execute("SELECT destination_uid FROM sorting_items WHERE operation_id=?", (operation,)).fetchone() == (
+                reported_uid,
+            )
 
 
 def test_store_content_preserves_an_unreadable_alternate_slot(tmp_path, monkeypatch):

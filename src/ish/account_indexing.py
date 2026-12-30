@@ -12,7 +12,7 @@ from .embedding_compatibility import PROFILES
 from .folders import mailbox_name_key
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .index_library import (
-    decode_stored_message, destination_policy, initialize_library, moved_messages, prioritize_embedding,
+    decode_stored_message, destination_policy, initialize_library, prioritize_embedding,
     scoped_id, source_policy, store_observation,
 )
 from .observation_evidence import discover_scan, record_arrival, record_window, reset_generation, retire_proven, start_scan
@@ -333,21 +333,19 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
                    WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ?""",
                 (scope, name, validity, low, high),
             )}
-            moved = moved_messages(db, scope, name, validity, low, high)
             quarantined = {uid for (uid,) in db.execute(
                 """SELECT uid FROM index_unreadable
                    WHERE scope=? AND folder=? AND validity=? AND uid BETWEEN ? AND ? AND attempts>=?""",
                 (scope, name, validity, low, high, UNREADABLE_ATTEMPTS),
             )}
-        quarantined.difference_update(known, moved)
+        quarantined.difference_update(known)
         unreadable = set()
         first, last, uids, messages, oversized = _read_window(
-            imap, low, high, known | moved.keys() | quarantined, deadline,
+            imap, low, high, known | quarantined, deadline,
             ascending=lane == "arrivals", unreadable=unreadable,
         )
         unreadable.intersection_update(uids)
         quarantined.intersection_update(uids)
-        messages.update({uid: moved[uid] for uid in uids if uid not in known and uid in moved})
         verified_validity, verified_newest = _select(imap, folder, deadline)
         if verified_validity != validity:
             raise PreviewError("uidvalidity_changed")
