@@ -1,13 +1,23 @@
-# Release notes for v0.3.0-rc.1
+# Release notes for v0.3.0-rc.2
 
 Use this candidate to verify registry sorting before production cutover.
-The Git tag is `v0.3.0-rc.1`, the Docker tag is `0.3.0-rc.1` and the Python package version is `0.3.0rc1`.
+The Git tag is `v0.3.0-rc.2`, the Docker tag is `0.3.0-rc.2` and the Python package version is `0.3.0rc2`.
 The release workflow leaves `latest` unchanged for candidates.
 
 **Caution.** The image starts the standalone sorter by default.
 Use explicit commands for the registry services.
 Never let two sorters move mail in the same mailbox.
 A dry run can still read mail and incur embedding charges.
+
+## Upgrading from v0.3.0-rc.1
+
+Keep the existing registry and its matching key. You do not need to import settings or history again.
+Move safeguards, provider permissions and confidence thresholds remain unchanged.
+
+[PR #80](https://github.com/frli4797/imap_sorting_hat/pull/80) fixes rapid polling when a history check finds no new messages at a known gap.
+The indexer waits for the normal account interval unless other work needs a faster pass.
+Coverage can remain partial even when `backlog` is false.
+Check [`oversized_pending` and `unreadable_pending`](usage.md#index-an-imported-account) for remaining gaps.
 
 ## Changes since v0.2.1
 
