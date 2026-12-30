@@ -1,12 +1,15 @@
 import { accountApi } from "./account-api.js";
 
 /** Bind the account-specific settings editor to the same HTTP API as the CLI. */
-export function createImapSettings({ onSessionExpired, onSave }) {
+export function createImapSettings({ onSessionExpired, onSave, onVisibilityChanged }) {
   const panel = document.querySelector("#imap-settings");
   const mode = document.querySelector("#imap-mode");
   const form = document.querySelector("#imap-form");
   const status = document.querySelector("#imap-status");
   const edit = document.querySelector("#edit-imap");
+  const back = document.querySelector("#back-to-preview");
+  const cancelEdits = document.querySelector("#cancel-imap");
+  const discard = document.querySelector("#discard-imap");
   const host = document.querySelector("#imap-host");
   const username = document.querySelector("#imap-username");
   const password = document.querySelector("#imap-password");
@@ -24,11 +27,13 @@ export function createImapSettings({ onSessionExpired, onSave }) {
   let account = null;
   let active = null;
   let snapshot = null;
+  let savedDraft = null;
   let editedIdentity = null;
 
-  function setBusy(busy) {
+  /** Disable form actions during requests and keep the editor open while saving. */
+  function setBusy(busy, saving = false) {
     for (const control of form.querySelectorAll("input, button")) control.disabled = busy;
-    edit.disabled = busy;
+    edit.disabled = back.disabled = cancelEdits.disabled = saving;
     if (!busy) updateAutomaticControl();
   }
 
@@ -70,22 +75,37 @@ export function createImapSettings({ onSessionExpired, onSave }) {
     field.addEventListener("change", identityEdited);
   }
 
-  function cancel() {
+  /** Clear settings and credentials, ignoring any response for this editor. */
+  function reset() {
     active?.abort();
     active = null;
     snapshot = null;
+    savedDraft = null;
     editedIdentity = null;
     password.value = "";
+    form.reset();
+    for (const group of groups) group.querySelector(".folder-entries").replaceChildren();
     mode.textContent = "";
     status.textContent = "";
     form.hidden = true;
-    panel.hidden = true;
     clearDiscovery();
     setBusy(false);
+    if (discard.open) discard.close();
   }
 
+  /** Synchronize the editor, its toggle and the Preview's visibility. */
+  function setOpen(open) {
+    if (panel.hidden === !open) return;
+    if (open) onVisibilityChanged(true);
+    panel.hidden = !open;
+    edit.setAttribute("aria-expanded", String(open));
+    if (!open) onVisibilityChanged(false);
+  }
+
+  /** Invalidate private editor state on account or session changes. */
   function select(id) {
-    cancel();
+    reset();
+    setOpen(false);
     account = id;
     edit.hidden = !id;
   }
@@ -122,6 +142,7 @@ export function createImapSettings({ onSessionExpired, onSave }) {
     group.querySelector(".add-folder").addEventListener("click", () => addEntry(group).focus());
   }
 
+  /** Render the server settings and record the clean form values. */
   function render(settings) {
     snapshot = settings;
     host.value = settings.host;
@@ -144,14 +165,15 @@ export function createImapSettings({ onSessionExpired, onSave }) {
       group.querySelector(".folder-entries").replaceChildren();
       for (const entry of settings[group.dataset.folderGroup]) addEntry(group, entry);
     }
+    savedDraft = draft();
     form.hidden = false;
   }
 
+  /** Read IMAP settings as accepted by the account API, excluding the password. */
   function values() {
     const result = {
       host: host.value, username: username.value, dry_run: dryRun.checked, revision: snapshot.revision,
     };
-    if (password.value) result.password = password.value;
     for (const group of groups) {
       result[group.dataset.folderGroup] = Array.from(group.querySelectorAll(".folder-entry"), (row) => {
         const [path, recursive] = row.querySelectorAll("input");
@@ -161,6 +183,12 @@ export function createImapSettings({ onSessionExpired, onSave }) {
     return result;
   }
 
+  /** Compare the form as displayed, including unfinished or invalid input. */
+  function draft() {
+    return JSON.stringify([values(), automaticEnabled.checked, automaticInterval.value, automaticLive.checked]);
+  }
+
+  /** Validate credentials and settings before a probe or save. */
   function checkedValues() {
     identityEdited();
     if (!snapshot || !form.reportValidity()) return null;
@@ -169,14 +197,17 @@ export function createImapSettings({ onSessionExpired, onSave }) {
       password.focus();
       return null;
     }
-    return values();
+    const result = values();
+    if (password.value) result.password = password.value;
+    return result;
   }
 
+  /** Send a request and deliver its result only while this editor still owns it. */
   async function request(path, method, payload, onSuccess) {
     if (!account || active) return;
     const controller = new AbortController();
     active = controller;
-    setBusy(true);
+    setBusy(true, method === "PATCH");
     status.textContent = "Working…";
     try {
       const response = await accountApi.imap(account, path, method, payload, controller.signal);
@@ -189,7 +220,7 @@ export function createImapSettings({ onSessionExpired, onSave }) {
       if (active !== controller) return;
       if (response.ok) {
         onSuccess(result);
-        return true;
+        return result;
       }
       if (result.code === "configuration_changed" || result.code === "revision_conflict") {
         password.value = "";
@@ -206,19 +237,39 @@ export function createImapSettings({ onSessionExpired, onSave }) {
     }
   }
 
-  edit.addEventListener("click", async () => {
-    cancel();
-    panel.hidden = false;
+  /** Open the editor and focus the form once it is ready, if focus stayed nearby. */
+  async function open() {
+    if (!account || !panel.hidden) return;
+    setOpen(true);
+    back.focus();
     const opened = await request("", "GET", null, (settings) => {
       render(settings);
       status.textContent = "";
     });
-    if (opened) host.focus();
+    if (opened && snapshot === opened && document.activeElement === back) host.focus();
+  }
+
+  /** Close the editor and discard its draft after any required confirmation. */
+  function close() {
+    reset();
+    setOpen(false);
+  }
+
+  /** Ask before leaving an edited form and block navigation while a save resolves. */
+  function requestClose() {
+    if (panel.hidden || back.disabled) return;
+    if (password.value || (snapshot && savedDraft !== draft())) discard.showModal();
+    else close();
+  }
+
+  edit.addEventListener("click", () => {
+    if (panel.hidden) open();
+    else requestClose();
   });
-  document.querySelector("#cancel-imap").addEventListener("click", () => {
-    cancel();
-    edit.focus();
-  });
+  back.addEventListener("click", requestClose);
+  cancelEdits.addEventListener("click", requestClose);
+  document.querySelector("#keep-imap-edits").addEventListener("click", () => discard.close());
+  document.querySelector("#discard-imap-edits").addEventListener("click", close);
   document.querySelector("#test-imap").addEventListener("click", () => {
     const payload = checkedValues();
     if (payload) request("/test", "POST", payload, () => {
