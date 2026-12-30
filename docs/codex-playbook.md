@@ -8,6 +8,17 @@ Use implementation prompts with developers. Ask the Enterprise Architect for a r
 Keep one developer responsible for the change and its review evidence.
 Use the task description or PR body for the brief. Link existing decisions and [roadmap criteria](roadmap.md) instead of copying them.
 
+### Manage context
+
+1. Prefer one fresh developer chat per PR. Keep the same owner through verification and merge coordination.
+2. Keep long-term design discussions in the Architect and Enterprise Architect chats.
+   Record agreed decisions in the [decision record](architecture-decisions.md) and priorities in the [roadmap](roadmap.md).
+3. Read the relevant sections and changed files first. Expand the scope when dependencies or risks require it.
+4. Filter command output, CI logs, metrics and inventories before sharing them.
+   Include failures, totals, gaps and links to the evidence. Keep Operator investigations separate and share only sanitized summaries.
+5. For a handoff, summarize scope, base and head commits, decisions, verification results, pending checks, open findings and the next action.
+   Link the brief and evidence. Avoid copying chat history.
+
 ### Before coding
 
 Treat changes to shared rules, persistent state, mailbox safety, provider costs or recovery as significant.
@@ -33,6 +44,30 @@ If the design materially exceeds the estimate, explain why and reassess the simp
 Return changed assumptions to both reviewers before continuing affected work.
 For departures, [obtain explicit maintainer agreement](architecture-decisions.md#discuss-departures-with-the-human-maintainer).
 
+### Coordinate builds and tests
+
+The developer who owns the change coordinates verification and monitors CI.
+Reviewers assess the evidence independently. Report missing coverage to the owner.
+
+1. List the required checks and artifacts. Check existing results and active runs before starting work.
+2. Compare the exact revision, local edits, build inputs, configuration, platform, dependencies, fixtures, test cases and required artifacts.
+   A larger run can cover a smaller check only if it includes every required case under equivalent conditions.
+3. Apply the following rules to each check.
+
+| Evidence | Owner action |
+| --- | --- |
+| Full coverage, passed | Link the result. Do not start or wait for a duplicate. |
+| Full coverage, running | Track one covering run. Do not start or wait for a duplicate. Continue independent work. |
+| Partial or uncertain coverage | Verify the gap. Run the missing checks or the full required job if inseparable. |
+| Failed, cancelled, skipped or stale | Investigate the result. Resolve failures and obtain passing evidence for each required check. |
+
+Preserve every separately required status check, review and release gate, even when jobs overlap.
+Only a passing result for the required revision satisfies a build or test gate.
+Use completion notifications when available. Check outstanding results before merge.
+
+For example, a running full suite can cover a focused test on the same revision and environment.
+A source checkout test cannot verify the installed wheel or Docker image.
+
 ### Before submitting
 
 1. Follow the [validation rules](../AGENTS.md#safe-validation). For documentation alone, review the prose and check links and examples manually.
@@ -40,15 +75,17 @@ For departures, [obtain explicit maintainer agreement](architecture-decisions.md
 2. Remove duplicate rules, speculative abstractions, redundant checks and derivable state where safe.
 3. Remove obsolete paths and tests together. Document remaining compatibility users and the removal condition.
 4. Reduce fixture setup and mocks. Test production behavior and preserve each distinct safeguard.
-5. Repeat affected checks after simplification. Report what you removed or why further cuts would lose coverage or behavior.
+5. After simplification, [verify affected checks on the new revision](#coordinate-builds-and-tests). Report what you removed or why further cuts would lose coverage or behavior.
 6. For significant changes, compare actual costs with the brief. Include the [complexity evidence](architecture-decisions.md#review-complexity-against-business-value) once in the PR.
 
 ### Independent reviews
 
 1. Assign an Architect and an Enterprise Architect separate from each other and the developer.
+   Prefer a fresh agent for each reviewer and task. Reviewers must not delegate.
 2. Give both the same proposal or revision, constraints and evidence. For routine work, supply the scope and verification plan.
 3. Start both reviews in parallel when practical. If capacity requires sequential reviews, collect both assessments before sharing findings.
 4. Ask each reviewer for one verdict and one consolidated list. Include evidence, impact and the smallest correction for each finding.
+   Each reviewer sends the verdict to the owner once per revision. The owner waits for findings without polling other chats.
 5. Combine overlapping findings once. Record both verdicts and missing evidence with the task.
 
 For proposals, obtain both verdicts before coding. Keep the reviewed brief with the task until the PR exists.
@@ -130,6 +167,72 @@ Use existing tools and test reports. Mark unavailable or incomparable measures e
 Investigate disproportionate growth against [business value](architecture-decisions.md#review-complexity-against-business-value).
 Avoid universal limits, target ratios and combined scores. Preserve readability and safety.
 
+## Working commands
+
+- Python target: `3.13`
+- Install dependencies: `python -m pip install -r requirements.txt`
+- Install package: `python -m pip install -e .`
+- Before starting a build or test, [check for existing coverage](#coordinate-builds-and-tests).
+- Run all tests: `pytest tests`
+- Run focused tests:
+  - `pytest tests/test_ish.py`
+  - `pytest tests/test_imap.py`
+  - `pytest tests/test_settings.py tests/test_metrics.py`
+  - `pytest tests/test_local_mailbox_workflow.py` for offline sorting and simulation
+- Get explicit authorization for the staging mailbox and OpenAI first. Set the approved image digest. Run one pass with `docker compose -f compose.simulation.yaml run --rm -T simulation-check`. See [staging setup](docker.md#simulation-with-docker-compose).
+- `ish` and `python -m ish` dispatch standalone, `accounts`, `worker` and `automatic` commands. `python -m ish.app` runs the standalone sorter.
+
+- GitHub Actions runs the full test suite on Python `3.13`.
+- There is no dedicated formatter config in the repo today. Match the existing style and keep diffs tight.
+
+## User-facing documentation
+
+Use [ASD-STE100 Simplified Technical English](https://www.asd-ste100.org/) as the writing guide.
+Aim for at least 75% adherence to the writing principles below in each guide.
+For a review, count the applicable checklist items that each guide meets.
+Divide by the number of applicable items. Report this as a project checklist
+score only. Formal STE compliance also requires a controlled vocabulary review.
+
+- Start with the reader's task. Use active voice and common words.
+- Give one instruction per sentence. Start with a command verb. Put any necessary condition first.
+- Limit instructions to 20 words and descriptive sentences to 25 words.
+- Cover one subject per paragraph. Use numbered steps for procedures and tables for choices.
+- Use one term for each concept. Keep established technical terms, commands, settings, API fields and UI labels exact.
+- Put safety warnings before the action. Explain mailbox changes, external calls, charges and recovery limits where relevant.
+- Keep the root README under 300 words. Explain the purpose, requirements and first task. Link to the detailed guides.
+- Avoid marketing language and repeated instructions. Keep each procedure in one guide. Link to it from other pages.
+- Preserve the rationale in architecture decisions. Distinguish current behavior from planned changes.
+
+Before submitting, read the changed prose against this checklist. Check links,
+examples and command options against the implementation. Exclude literal code
+and identifiers from prose checks. Use offline checks for commands with side effects.
+
+## Code map
+
+- `src/ish/cli.py`: runtime selection
+- `src/ish/account_api.py` and `src/ish/account_cli.py`: HTTP API, account client and operator commands
+- `src/ish/account_registry.py` and `src/ish/yaml_import.py`: account ownership, registry upgrades and explicit settings import
+- `src/ish/account_worker.py`, `src/ish/sorting_preview.py` and `src/ish/move_apply.py`: simulation, preview and approved moves
+- `src/ish/app.py`: application lifecycle, CLI parsing, cache/client wiring, and delegation to service modules
+- `src/ish/classification_service.py`: classification workflow, interactive vs unattended behavior, and IMAP move orchestration
+- `src/ish/training_manager.py`: classifier training, evaluation, and model persistence
+- `src/ish/message_repository.py`: cached message lookup and IMAP-backed cache fill
+- `src/ish/embedding_store.py`: cached embedding lookup and OpenAI-backed embedding fill
+- `src/ish/imap.py`: IMAP connection management, folder search, message fetch, move/copy behavior, message parsing
+- `src/ish/db.py`: SQLite cache for message content, folder/uid mapping, and embeddings
+- `src/ish/settings.py`: YAML-backed configuration and data directory setup
+- `src/ish/metrics.py`: logging configuration and optional Prometheus metrics
+- `src/ish/message.py`: immutable message model and content hash
+- `tests/`: unit-style coverage built mostly around mocks
+
+## Risk areas
+
+- `Message.hash()` is content-based and does not include UID. Cache mapping behavior depends on that design.
+- `SQLiteCache.store_message()` rewrites folder associations for a hash before inserting the current mapping.
+- `ISH.run()` can trigger both training and classification in one session.
+- `ClassificationService.move_messages()` is the last step before side effects on a mailbox. Changes there need careful tests.
+- Interactive vs unattended classification changes which IMAP search criteria are used and how moved messages are flagged.
+
 ## Good Default Framing
 
 When asking for work, include:
@@ -171,7 +274,7 @@ Avoid live IMAP or OpenAI calls.
 
 ```text
 Refactor `src/ish/imap.py` for readability without changing behavior.
-Keep the diff tight, preserve current tests, and run the relevant pytest file after the change.
+Keep the diff tight and preserve current tests. Verify the relevant pytest file using the build and test rules.
 ```
 
 ### Review a risky area
@@ -218,7 +321,7 @@ feature, fix, refactor, docs, test, or chore change.
 - Use `ish` or `python -m ish.app` for standalone sorting, `ish accounts` for account commands and `ish worker` for one imported account simulation.
 - Use offline fixtures by default. A dry run can still contact IMAP and OpenAI.
 - [Staging QA](docker.md#automated-staging-refresh) runs on schedule or by explicit Architect request. Continue work while it runs and report results separately.
-- Ask for focused tests first, then the full suite if the change grows.
+- Follow the [validation rules](../AGENTS.md#safe-validation) and [reuse matching results](#coordinate-builds-and-tests).
 - The [repository rules](../AGENTS.md) apply even when the prompt omits them.
 - All agents must [discuss departures](architecture-decisions.md#discuss-departures-with-the-human-maintainer) with the human maintainer before changing an agreed design.
 - Ask explicitly for a branch and PR type if you want Codex to keep GitHub hygiene tight.
@@ -228,6 +331,6 @@ feature, fix, refactor, docs, test, or chore change.
 ```text
 Inspect `src/ish/app.py` and `src/ish/db.py`, explain how cached embeddings are reused,
 then patch the bug causing stale folder mappings. Add the smallest regression test that
-covers the change and run only the relevant pytest target. Also note any architectural
+covers the change and verify the relevant pytest target. Also note any architectural
 issues the change reveals. Do not use live IMAP or OpenAI.
 ```
