@@ -24,7 +24,7 @@ _PROVIDER = {"response_ok", "embedding_request_uncertain", "embedding_billing_re
              "embedding_quota_exhausted", "embedding_credential_rejected", "embedding_rate_wait",
              "embedding_provider_rejected"}
 _ISSUES = _PROVIDER | {"embedding_cache_invalid", "embedding_input_too_large", "embedding_input_unavailable",
-                       "index_message_unreadable", "index_folder_read_failed", "discovery_failed",
+                       "index_message_too_large", "index_message_unreadable", "index_folder_read_failed", "discovery_failed",
                        "uidvalidity_changed", "uidvalidity_reused", "uidnext_regressed", "configuration_changed"}
 _OUTCOMES = {"complete", "partial", "dry_run", "published", "index_pass_failed", "automatic_pass_failed",
              "awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt",

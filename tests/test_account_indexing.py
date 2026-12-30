@@ -845,6 +845,74 @@ def test_oversized_uid_is_visible_and_does_not_block_older_mail(tmp_path, monkey
     assert run_pass(registry, account, mailbox)["oversized_pending"] == 0
 
 
+@pytest.mark.parametrize("gap", ["oversized", "unreadable", None])
+def test_drained_history_uses_normal_cadence_with_staggered_gaps(tmp_path, monkeypatch, gap):
+    """Retry unresolved bodies across restarts without making empty sweeps fast."""
+    from ish.account_indexing import MESSAGE_BYTES, embedding_adapter
+    from ish.registry_embeddings import EmbeddingService, activate_new_messages, current_training_binding
+
+    monkeypatch.setattr("ish.account_indexing.UID_WINDOW", 8)
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    profile = "openai/body-only-8192/text-embedding-3-small/v1"
+    activate_new_messages(registry, "owner", account, current_training_binding(registry, "owner", account), profile)
+    mailbox = synthetic_mailbox()
+    blocked = set(DESTINATIONS[:2]) if gap else set()
+    for folder, high in zip(DESTINATIONS[:2], (25, 33), strict=True):
+        mailbox.folders[folder][high] = mailbox.folders[folder][1]
+        mailbox.next_uids[folder] = high + 1
+    fetch = mailbox.fetch
+
+    def fetch_gap(uids, fields):
+        rows = fetch(uids, fields)
+        if mailbox.selected_folder in blocked and 1 in uids:
+            if gap == "oversized" and fields == ["RFC822.SIZE"]:
+                rows[1][b"RFC822.SIZE"] = MESSAGE_BYTES + 1
+            if gap == "unreadable" and fields != ["RFC822.SIZE"]:
+                del rows[1]
+        return rows
+
+    monkeypatch.setattr(mailbox, "fetch", fetch_gap)
+    select, offline = embedding_adapter()
+    prepared = EmbeddingService(embed=lambda profile, texts: [[.125] * profile.dimension for _ in texts],
+                                allow_provider=True, limit=64)
+
+    def poll(ensure=offline):
+        return run_pass(type(registry)(registry.path), account, mailbox,
+                        select_profile=select, ensure_embeddings=ensure)
+
+    assert poll(prepared.ensure_embeddings)["backlog"]
+    empty_catchup = poll()
+    assert empty_catchup["indexed"] == empty_catchup["embeddings"]["pending"] == 0
+    assert empty_catchup["backlog"]
+    for _ in range(24):
+        poll()
+    with registry._connect(read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM embedding_claims").fetchone() == (0,)
+    results = [poll() for _ in range(8)]
+    for result in results:
+        assert result["status"] == ("partial" if gap else "complete")
+        assert result["oversized_pending"] == (2 if gap == "oversized" else 0)
+        assert result["unreadable_pending"] == (2 if gap == "unreadable" else 0)
+        assert result["embeddings"]["pending"] == result["indexed"] == 0
+        assert result["embeddings"]["discovery_complete"]
+    assert not any(result["backlog"] for result in results)
+
+    if gap:
+        folder = DESTINATIONS[0]
+        mailbox.next_uids[folder] += 9
+        mailbox.append(folder, FakeMailboxMessage("Arrival", "a@example.test", "", "Synthetic new input"))
+        assert poll()["backlog"]
+        for folder in blocked:
+            del mailbox.folders[folder][1]
+        blocked.clear()
+        for _ in range(8):
+            result = poll()
+            if result["status"] == "complete":
+                break
+        assert result["status"] == "complete"
+        assert result["oversized_pending"] == result["unreadable_pending"] == 0
+
+
 def test_index_cli_help_in_fresh_process():
     import subprocess
     import sys

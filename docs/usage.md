@@ -120,6 +120,10 @@ After three failed windows, the index suspends reads for the affected UID.
 After you correct the mailbox problem, replace `once` with `retry-unreadable`.
 Run `once` or `poll` to resume bounded reads.
 
+A partial pass can report unresolved coverage or an embedding issue. Check `oversized_pending` and `unreadable_pending`.
+The `backlog` field indicates work that warrants a faster pass. It does not measure complete coverage.
+An empty history recheck of a known gap uses the normal account cadence unless other work needs a faster pass.
+
 #### Authorize embedding requests
 
 **Caution** Provider calls can send decoded mail to OpenAI and incur charges.

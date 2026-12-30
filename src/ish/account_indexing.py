@@ -199,10 +199,17 @@ def _begin_folder(registry, scope, name, *, rotate):
                        (time.time(), scope, name))
         return db.execute(
             """SELECT f.validity, f.newest, f.history, f.disappeared,
-                      COALESCE(c.high_water, f.newest), c.completed_high
+                      COALESCE(c.high_water, f.newest), c.completed_high,
+                      CASE WHEN ? AND c.completed_high IS NULL THEN EXISTS (
+                          SELECT 1 FROM index_gaps g
+                          WHERE g.scope=f.scope AND g.folder=f.name AND g.validity=f.validity
+                          UNION ALL
+                          SELECT 1 FROM index_unreadable u
+                          WHERE u.scope=f.scope AND u.folder=f.name AND u.validity=f.validity
+                      ) ELSE 0 END
                FROM index_folders f LEFT JOIN index_coverage c
                  ON c.scope=f.scope AND c.folder=f.name AND c.validity=f.validity
-               WHERE f.scope=? AND f.name=?""", (scope, name),
+               WHERE f.scope=? AND f.name=?""", (not rotate, scope, name),
         ).fetchone()
 
 
@@ -296,7 +303,7 @@ def _record_coverage(db, scope, folder, validity, observed, high_water, history,
 
 def _index_folder(registry, owner, account, revision, imap, scope, name, folder, deadline, *, sweep):
     """Run one arrival or historical chunk without crossing an unprocessed UID."""
-    previous_validity, observed, history, disappeared, previous_high, completed = _begin_folder(
+    previous_validity, observed, history, disappeared, previous_high, completed, known_gap = _begin_folder(
         registry, scope, name, rotate=not sweep,
     )
     validity, newest = _select(imap, folder, deadline)
@@ -304,6 +311,7 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
         raise PreviewError("uidvalidity_reused")
     if previous_validity != validity:
         observed, history, completed = newest, newest, None
+        known_gap = False
     elif newest < max(observed, previous_high):
         raise PreviewError("uidnext_regressed")
     verified_high = newest
@@ -364,9 +372,10 @@ def _index_folder(registry, owner, account, revision, imap, scope, name, folder,
         count += len(messages)
         if oversized:
             errors.append("index_message_too_large")
-    progressed = bool(windows) and not errors and (
-        observed < verified_high or (sweep and history > 0 and completed is None)
-    )
+    # A gap can prevent completion indefinitely. Only speed up its history retry
+    # when the window finds new messages.
+    more_history = sweep and history > 0 and completed is None and (count > 0 or not known_gap)
+    progressed = bool(windows) and not errors and (observed < verified_high or more_history)
     return count, errors, progressed
 
 
