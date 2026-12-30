@@ -499,9 +499,18 @@ def test_cli_confirms_cancels_and_recovers_over_http(approval_fixture, approval_
 
 
 @pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
-def test_picker_confirms_model_free_filing_across_widths(approval_fixture, approval_url):
+def test_picker_confirms_model_free_filing_across_widths(approval_fixture, approval_url, monkeypatch):
     """Keep the original suggestion distinct and confirm filing with or without a model."""
+    import numpy as np
     from playwright.sync_api import expect, sync_playwright
+    from sklearn.ensemble import RandomForestClassifier
+
+    def predict_proba(model, vectors):
+        """Keep Invoice confident and Memo below the probability threshold."""
+        assert model.classes_.tolist() == ["INBOX/Work/A", "INBOX/Work/B"]
+        return np.array([[0.90, 0.10] if vector[0] == 0 else [0.53, 0.47] for vector in vectors])
+
+    monkeypatch.setattr(RandomForestClassifier, "predict_proba", predict_proba)
 
     f = approval_fixture
     mailbox = f.mailboxes[0]
@@ -519,30 +528,51 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
         invoice = page.locator("#preview-results > li").filter(has_text="Invoice")
         confidence = invoice.locator(".row-score strong").inner_text()
         assert confidence.endswith("%")
+        memo = page.locator("#preview-results > li").filter(has_text="Memo")
+        expected = ["INBOX/Work/A · 53%", "INBOX/Work/B · 47%"]
+        suggestions = memo.locator(".row-destination").get_by_role("list", name="Advisory suggestions")
+        expect(suggestions.get_by_role("listitem")).to_have_text(expected)
+        expect(memo.locator(".skip-reason")).to_have_text("Low confidence")
+        memo.get_by_role("button", name="Details for Memo").click()
+        expect(memo.locator(".row-details").get_by_role("listitem")).to_have_text(expected)
+        memo.get_by_role("checkbox").check()
         invoice.get_by_role("checkbox").check()
+        expect(page.get_by_role("button", name="Review selected moves")).to_be_disabled()
         file_button = page.get_by_role("button", name="File in…")
         file_button.click()
         dialog = page.get_by_role("dialog")
-        dialog.get_by_label("File selected messages in").select_option(target)
-        expect(dialog.locator(".confirm-destination")).to_have_text(f"INBOX → {target}")
+        folder = dialog.get_by_label("File selected messages in")
+        expect(folder).to_have_value("")
+        expect(dialog.get_by_role("button", name="Confirm and file")).to_be_disabled()
+        folder.select_option(target)
+        expect(dialog.locator(".confirm-destination")).to_have_text([f"INBOX → {target}"] * 2)
+        advisory = dialog.get_by_role("list", name="Advisory suggestions")
+        expect(advisory.get_by_role("listitem")).to_have_text(expected)
+        expect(dialog).to_contain_text("Suggestion reason: Low confidence")
         expect(dialog).to_contain_text("Suggested folder: INBOX/Work/A")
         expect(dialog).to_contain_text(f"Suggestion confidence: {confidence}")
         expect(dialog).to_contain_text("Suggestion reason: Confident")
         confirm = dialog.get_by_role("button", name="Confirm and file")
         expect(confirm).to_be_in_viewport(ratio=1)
+        for width in (790, 1366):
+            page.set_viewport_size({"width": width, "height": 720})
+            expect(advisory.get_by_role("listitem")).to_have_text(expected)
+            assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
         page.set_viewport_size({"width": 720, "height": 320})
         review_list = dialog.locator("#confirm-list")
         review_list.scroll_into_view_if_needed()
         assert review_list.evaluate(
             "list => list.clientHeight >= 5 * parseFloat(getComputedStyle(document.documentElement).fontSize)"
         )
-        expect(review_list.get_by_role("heading", name="Invoice")).to_be_in_viewport()
+        memo_heading = review_list.get_by_role("heading", name="Memo")
+        memo_heading.scroll_into_view_if_needed()
+        expect(memo_heading).to_be_in_viewport()
         confirm.scroll_into_view_if_needed()
         expect(confirm).to_be_in_viewport(ratio=1)
         confirm.click()
         expect(page.locator("#move-results")).to_contain_text("Moved")
-        first_move = ("INBOX", 1, target)
-        assert mailbox.native_moves == [first_move]
+        first_moves = mailbox.native_moves.copy()
+        assert len(first_moves) == 2 and set(first_moves) == {("INBOX", 1, target), ("INBOX", 2, target)}
         with f.registry._connect() as db:
             db.execute("DELETE FROM account_training_models")
         page.get_by_role("button", name="Refresh preview").click()
@@ -565,7 +595,7 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
             assert dialog.evaluate("node => node.scrollWidth === node.clientWidth")
             dialog.get_by_role("button", name="Cancel").click()
-            assert mailbox.native_moves == [first_move]
+            assert mailbox.native_moves == first_moves
         picker.select_option("")
         expect(file_button).to_be_hidden()
         picker.select_option(f.accounts[0].id)
@@ -576,7 +606,7 @@ def test_picker_confirms_model_free_filing_across_widths(approval_fixture, appro
         page.get_by_label("File selected messages in").select_option(target)
         page.get_by_role("button", name="Confirm and file").click()
         expect(page.locator("#move-results")).to_contain_text("Moved")
-        assert mailbox.native_moves == [first_move, ("INBOX", 3, target)]
+        assert mailbox.native_moves == first_moves + [("INBOX", 3, target)]
         browser.close()
 
 
@@ -1037,6 +1067,23 @@ def test_dry_run_blocks_apply_before_opening_imap(approval_fixture, monkeypatch,
     assert response.status_code == 200 and response.json["items"][0]["reason"] == "dry_run_enabled"
     fixture.imap_factory.assert_not_called()
     assert mailbox.folders == before and not mailbox.native_moves
+
+
+def test_dry_run_keeps_advisory_skips_out_of_approval(approval_fixture, monkeypatch):
+    """A scored skip can be selected for filing but cannot authorize a dry-run move."""
+    fixture = approval_fixture
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "1")
+    settings(fixture, 0, dry_run=True)
+    fixture.imap_factory.reset_mock()
+    with fixture.app.test_client() as client:
+        result = preview(client, fixture)
+        row = next(item for item in result["decisions"] if item["uid"] == 1)
+        assert row["advisory_suggestions"] and "proposal_id" not in row
+        assert confirm_action(client, fixture, result, ids=[row["row_ref"]]).status_code == 422
+        response = confirm_action(client, fixture, result, filing="INBOX/Work/B", ids=[row["row_ref"]])
+        assert response.status_code == 200 and response.json["items"][0]["reason"] == "dry_run_enabled"
+    fixture.imap_factory.assert_not_called()
+    assert not fixture.mailboxes[0].native_moves
 
 
 def test_switch_to_dry_run_between_items_stops_remaining_moves(approval_fixture, monkeypatch):

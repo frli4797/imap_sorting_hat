@@ -166,6 +166,8 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
   overflow: hidden;
 }
 .skipped .row-destination strong { color: var(--skip); }
+.advisory-suggestions { margin-block: 0.125rem 0.375rem; padding-inline-start: 1.15em; overflow-wrap: anywhere; }
+.row-destination .advisory-suggestions { font-size: 0.825rem; }
 .row-score { position: relative; font-variant-numeric: tabular-nums; }
 .row-score meter { display: block; width: 3.75rem; height: 0.4rem; margin: 0.25rem 0 0 auto; }
 .row-score meter::-webkit-meter-bar { background: var(--tint); border: 0; }

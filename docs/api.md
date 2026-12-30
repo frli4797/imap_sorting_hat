@@ -121,7 +121,11 @@ Pages show up to 40 rows each, which fits the limit for one approval.
 Each request reads the current index.
 Refresh after indexing or mailbox changes to start from the first page.
 
-A skipped item has a null destination.
+A skipped item has a null destination. A decision with reason `low_confidence`
+or `ambiguous` can include `advisory_suggestions`, an array of up to two
+`{folder, confidence}` objects in model rank order. Each score is the model
+probability for that folder. Preview omits the field if it has no eligible
+scored choices. Advisory suggestions create no proposal IDs or filing selections.
 One verified absence yields `index_presence_uncertain`. Two verified absences omit the row.
 
 | Vector reason | Meaning |

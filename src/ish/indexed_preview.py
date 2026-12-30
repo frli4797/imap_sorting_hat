@@ -127,6 +127,7 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
             scope, snapshot = scoped_id(db, registry, owner, account)
             rows, folders = _page(db, scope, snapshot, after)
         page = rows[:MAX_SELECTION]
+        filing = {row[0]: row[1] for row in folders if row[-1] and row[4] and not row[5] and row[1]}
         revision = snapshot.revision
         thresholds, invalid = resolve_classification_thresholds(snapshot.base_settings | snapshot.values, os.environ)
         if invalid:
@@ -139,8 +140,10 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
             sources = [(folder, validity, uid, message)
                        for folder, validity, uid, message, *_, reason in page if reason is None]
             if sources:
+                advisory_destinations = {folder for folder, validity in model.scope.generations.items()
+                                         if filing.get(folder) == validity}
                 results = score_sources(registry, owner, account, model, sources, model.scope.generations,
-                                        thresholds, deadline)
+                                        thresholds, deadline, advisory_destinations=advisory_destinations)
                 scored = {(mailbox_name_key(row["source_folder"]), row["uidvalidity"], row["uid"]): row for row in results}
         except PreviewError as exc:
             if exc.code not in ("awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt"):
@@ -160,7 +163,6 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         decisions.append(item)
     proposed = sum(item["destination"] is not None for item in decisions)
     coverage = [_coverage(row) for row in folders]
-    filing = {row[0]: row[1] for row in folders if row[-1] and row[4] and not row[5] and row[1]}
     if any(item["destination"] is not None for item in decisions) or (filing and any(evidence)):
         MoveStore(registry).learn_mailbox_binding(snapshot.values)
     return {

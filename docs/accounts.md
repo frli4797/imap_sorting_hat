@@ -155,6 +155,8 @@ Check each message's source folder, decision and confidence. Use **All**, **Prop
 or **Skipped** to filter the page. Open **Details** for the sender and excerpt.
 Open **IMAP details** to see the UID and UIDVALIDITY.
 **Not scored** means Preview has no confidence score for the message.
+For a low-confidence or ambiguous skip, Preview can show up to two advisory
+folders with their individual model scores. The row still counts as skipped.
 
 Each page shows up to 40 results. You can approve up to 40 proposals from one page.
 Choose **Next page** to continue. For the CLI, pass the previous result's `next_after`
@@ -196,6 +198,8 @@ To choose a folder yourself, select indexed source messages and choose **File in
 Choose one permitted folder for the entire selection. Check the destination and choose **Confirm and file**.
 You can file read, unread and unscored messages, including when a model is unavailable.
 The selection can include messages with low confidence or tied suggestions.
+The confirmation repeats advisory folders beside the folder you choose. You
+choose the filing folder even when Preview shows an advisory suggestion.
 
 Both confirmations explain the training effect. Each verified move labels the original
 source message with the chosen folder for future training. Normal vector and eligibility rules apply.
