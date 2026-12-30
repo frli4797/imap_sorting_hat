@@ -146,6 +146,7 @@ Preview makes no embedding requests.
 Check each message's source folder, decision and confidence. Use **All**, **Proposed**
 or **Skipped** to filter the page. Open **Details** for the sender and excerpt.
 Open **IMAP details** to see the UID and UIDVALIDITY.
+**Not scored** means Preview has no confidence score for the message.
 
 Each page shows up to 40 results. You can approve up to 40 proposals from one page.
 Choose **Next page** to continue. For the CLI, pass the previous result's `next_after`
@@ -153,7 +154,9 @@ value to `ish accounts preview "$ACCOUNT_ID" --after`.
 Page changes, refreshes and account changes clear the selection.
 
 Check the coverage status before interpreting an empty page.
-A partial or stale index can omit messages. Received time is unavailable in the index.
+A partial or stale index can omit messages.
+Preview removes a copy from the list after two verified checks find it absent.
+**First seen** shows when ISH first indexed the copy in its current folder.
 
 ### Update an existing account
 

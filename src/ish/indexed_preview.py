@@ -20,7 +20,7 @@ from .settings import resolve_classification_thresholds
 
 
 def _page(db, scope, snapshot, after):
-    """Page current generations using a cursor that contains only numeric identifiers."""
+    """Page current observations and gaps using a cursor of numeric identifiers."""
     if scope is None:
         return [], []
     has_coverage = db.execute("SELECT 1 FROM sqlite_schema WHERE name='index_coverage'").fetchone()
@@ -40,31 +40,31 @@ def _page(db, scope, snapshot, after):
         (*discovery_keys(snapshot), scope),
     ).fetchall()
     unreadable_rows = (
-        """UNION ALL SELECT folder, validity, uid, NULL, 0, 'index_message_unreadable', NULL
+        """UNION ALL SELECT folder, validity, uid, NULL, NULL, 'index_message_unreadable', NULL
            FROM index_unreadable WHERE scope=?""" if has_unreadable else ""
     )
     gap_scopes = (scope, scope) if has_unreadable else (scope,)
     rows = db.execute(
         f"""WITH copies AS (
-            SELECT o.folder, o.validity, o.uid, c.payload, o.absent, NULL AS gap, c.hash
+            SELECT o.folder, o.validity, o.uid, c.payload, o.first_seen, NULL AS gap, c.hash
             FROM index_observations o JOIN index_content c USING (scope, hash)
-            WHERE o.scope=?
+            WHERE o.scope=? AND o.absent<2
             UNION ALL
-            SELECT folder, validity, uid, NULL, 0, 'index_message_too_large', NULL FROM index_gaps WHERE scope=?
+            SELECT folder, validity, uid, NULL, NULL, 'index_message_too_large', NULL FROM index_gaps WHERE scope=?
             {unreadable_rows}
         )
-        SELECT c.folder, c.validity, c.uid, c.payload, c.absent, f.newest, f.disappeared, f.rowid, c.gap, c.hash
+        SELECT c.folder, c.validity, c.uid, c.payload, c.first_seen, f.newest, f.disappeared, f.rowid, c.gap, c.hash
         FROM copies c JOIN index_folders f ON f.scope=? AND f.name=c.folder AND f.validity=c.validity
         WHERE f.listed=1 AND ((c.folder<>'INBOX'), f.rowid, -c.uid) > (?, ?, ?)
         ORDER BY (c.folder<>'INBOX'), f.rowid, c.uid DESC LIMIT ?""",
         (scope, *gap_scopes, scope, *after, MAX_SELECTION + 1),
     ).fetchall()
     decoded = []
-    for folder, validity, uid, payload, absent, newest, disappeared, rowid, gap, key in rows:
+    for folder, validity, uid, payload, first_seen, newest, disappeared, rowid, gap, key in rows:
         message = decode_stored_message(key, payload, uid) if gap is None else None
         if gap is None and message is None:
             gap = "index_pending"
-        decoded.append((folder, validity, uid, message, absent, newest, disappeared, rowid, gap))
+        decoded.append((folder, validity, uid, message, first_seen, newest, disappeared, rowid, gap))
     return decoded, folders
 
 
@@ -119,14 +119,21 @@ def _live_inputs(config, deadline, model, rows):
     return sources, reasons, {mailbox_name_key(name) for name in folders.move_targets}, current_folders
 
 
-def _review(message):
-    """Return bounded text fields from the indexed message."""
+def _review(message, first_seen):
+    """Return bounded indexed text and the time ISH first indexed this copy."""
+    indexed_at = None
+    if type(first_seen) in (int, float):
+        try:
+            indexed_at = datetime.fromtimestamp(first_seen, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
     sender, subject, body = message.from_addr, message.subject, message.body
     return {
         "sender": _compact(sender or "", HEADER_CHARACTERS),
         "subject": _compact(subject or "", HEADER_CHARACTERS),
         "excerpt": _compact(body or "", EXCERPT_CHARACTERS),
         "received_at": None,
+        "first_seen": indexed_at,
     }
 
 
@@ -185,17 +192,17 @@ def preview_account(registry, owner, account, *, include_review=False, after=(0,
         raise PreviewError(exc.code) from None
 
     decisions = []
-    for folder, validity, uid, payload, absent, _, disappeared, _, gap in page:
+    for folder, validity, uid, payload, first_seen, _, disappeared, _, gap in page:
         identity = (folder, validity, uid)
         reason = model_status
         if gap is not None:
             reason = gap
-        elif disappeared or absent >= 2:
+        elif disappeared:
             reason = "index_stale"
         item = scored.get(identity, dict(source_folder=folder, uidvalidity=validity, uid=uid,
                                         destination=None, confidence=None, reason=reasons.get(identity, reason)))
         if include_review and payload is not None and not disappeared:
-            item["review"] = _review(payload)
+            item["review"] = _review(payload, first_seen)
         decisions.append(item)
     proposed = sum(item["destination"] is not None for item in decisions)
     coverage = [_coverage(row, checked.get(row[0])) for row in folders]

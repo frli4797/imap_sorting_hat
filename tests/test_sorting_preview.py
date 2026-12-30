@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -14,13 +15,20 @@ from uuid import uuid4
 import pytest
 from werkzeug.serving import make_server
 
-from registry_fixtures import import_account, prepare_model, request_preview
+from registry_fixtures import approve, import_account, prepare_model, request_preview
 
 
 def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, caplog):
     """Review overlapping UIDs while keeping proposals free of stored message text."""
     fixture = indexed_review_fixture
     alice, bob = fixture.accounts
+    with fixture.registry._connect() as db:
+        db.executemany(
+            """UPDATE index_observations SET first_seen=CASE uid WHEN 1 THEN ? ELSE 'unavailable' END
+               WHERE scope IN (SELECT id FROM index_scopes WHERE owner=?)
+                 AND folder='INBOX' AND uid IN (1, 2)""",
+            ((0, "alice"), (3600, "bob")),
+        )
     snapshots = [deepcopy(mailbox.folders) for mailbox in fixture.mailboxes]
     disk = {path: path.read_bytes() for path in fixture.root.rglob("*") if path.is_file()}
     with fixture.app.test_client() as client:
@@ -40,6 +48,9 @@ def test_indexed_review_is_read_only_and_owner_scoped(indexed_review_fixture, ca
             assert rows[1]["review"]["subject"] == "Invoice"
             assert "private mail body" in rows[1]["review"]["excerpt"]
             assert rows[1]["review"]["received_at"] is None
+            assert rows[1]["review"]["first_seen"] == f"1970-01-01T0{index}:00:00+00:00"
+            assert rows[2]["review"]["first_seen"] is None
+            assert rows[3]["review"]["first_seen"].endswith("+00:00")
             assert rows[2]["reason"] == "vector_unavailable" and not rows[2].get("proposal_id")
             assert rows[3]["reason"] == "message_read"
             for row, without_review in zip(response.json["decisions"], default.json["decisions"], strict=True):
@@ -93,6 +104,55 @@ def test_indexed_review_truncates_display_text_without_changing_decisions(import
     assert text["sender"] == message.from_addr[:239] + "…"
     assert text["subject"] == message.subject[:239] + "…"
     assert text["excerpt"] == f"Subject: {message.subject}. {message.body}"[:319] + "…"
+
+
+def test_indexed_review_hides_only_the_confirmed_absent_copy(indexed_review_fixture, monkeypatch):
+    """Keep inconclusive skips and the current destination copy after a native move."""
+    import numpy as np
+    from sklearn.ensemble import RandomForestClassifier
+    from test_account_indexing import run_pass
+
+    fixture = indexed_review_fixture
+    account, token = fixture.accounts[0].id, fixture.tokens[0]
+    monkeypatch.setattr(RandomForestClassifier, "predict_proba",
+                        lambda model, vectors: np.tile([0.93, 0.07], (len(vectors), 1)))
+
+    def review(client):
+        response = request_preview(client, account, token, include_review=True)
+        assert response.status_code == 200
+        return response.json
+
+    with fixture.app.test_client() as client:
+        before = review(client)
+        source = before["decisions"][-1]
+        assert source["uid"] == 1 and source["confidence"] == 0.93
+        assert source["review"]["received_at"] is None
+        source_first_seen = source["review"]["first_seen"]
+        assert source_first_seen.endswith("+00:00")
+        moved = approve(client, fixture, before, [source["proposal_id"]])
+        assert moved.status_code == 200 and moved.json["items"][0]["status"] == "applied"
+        destination_uid = moved.json["items"][0]["destination_uid"]
+
+        after = review(client)
+        destination_times = []
+        for _ in range(2):
+            stale = next(row for row in after["decisions"] if (row["source_folder"], row["uid"]) == ("INBOX", 1))
+            assert stale["reason"] == "message_unavailable" and stale["confidence"] is None
+            assert stale["review"]["first_seen"] == source_first_seen and "proposal_id" not in stale
+            assert run_pass(fixture.registry, account, fixture.mailboxes[0], owner="alice")["status"] == "complete"
+            previous, after = after, review(client)
+            destination = next(row for row in after["decisions"]
+                               if (row["source_folder"], row["uid"]) == (source["destination"], destination_uid))
+            destination_times.append(destination["review"]["first_seen"])
+        assert destination_times[0] == destination_times[1] and destination_times[0] > source_first_seen
+        assert all((row["source_folder"], row["uid"]) != ("INBOX", 1) for row in after["decisions"])
+        assert after["counts"]["examined"] == previous["counts"]["examined"] - 1
+        assert after["counts"]["skipped"] == previous["counts"]["skipped"] - 1
+        with fixture.registry._connect(read_only=True) as db:
+            assert db.execute(
+                """SELECT o.absent FROM index_observations o JOIN index_scopes s ON s.id=o.scope
+                   WHERE s.owner='alice' AND o.folder='INBOX' AND o.uid=1""",
+            ).fetchone() == (2,)
 
 
 def test_indexed_preview_applies_each_environment_threshold(indexed_review_fixture, monkeypatch):
@@ -327,6 +387,30 @@ def test_picker_previews_selected_account_and_discards_late_response(indexed_rev
             expect(page.get_by_text("Skip", exact=True)).to_have_count(2)
             expect(page.get_by_text("Invoice", exact=True)).to_be_visible()
             expect(page.get_by_text("UIDVALIDITY 82", exact=False).first).to_be_hidden()
+            skipped = page.locator(".inbox-row.skipped").first
+            proposed = page.locator('.inbox-row[data-result="proposed"]')
+            skipped.get_by_role("button", name="Details", exact=False).click()
+            for width in (390, 768, 1440):
+                page.set_viewport_size({"width": width, "height": 844})
+                expect(skipped.locator(".row-score")).to_have_text("Not scored")
+                expect(skipped.locator(".row-details")).to_contain_text("Confidence: Not scored")
+                expect(proposed.locator("time")).to_have_attribute("datetime", re.compile(r"T.*\+00:00$"))
+                expect(proposed.locator("time")).to_have_attribute("aria-label", re.compile("^First seen "))
+                expect(skipped.locator(".row-details")).to_contain_text("First seen")
+                if width <= 1020:
+                    expect(proposed.locator(".row-time-label")).to_have_text("First seen")
+                    expect(proposed.locator(".row-time-label")).to_be_visible()
+                else:
+                    expect(page.locator(".inbox-head").get_by_text("First seen")).to_be_visible()
+                expect(proposed.locator(".row-score meter")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            assert page.evaluate("""async () => {
+                const { messageRow } = await import("/assets/message-review.js");
+                return [0, 0.21].map(confidence => {
+                    const row = messageRow({confidence, reason: "low_confidence"}, 1, () => {});
+                    return [row.querySelector(".row-score strong").textContent, row.querySelector("meter").value];
+                });
+            }""") == [["0%", 0], ["21%", 0.21]]
 
             release.set()
             assert completed.wait(timeout=8)

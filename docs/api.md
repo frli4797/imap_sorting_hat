@@ -137,14 +137,15 @@ Select proposals from one page at a time.
 
 ### Request email details for review
 
-Add `?include_review=true` to include bounded display text from stored content.
+Add `?include_review=true` for bounded display text and the first indexed time.
 The CLI omits this option. Render these fields as text.
 
 | Review field | Contents |
 | --- | --- |
 | `sender` | Decoded sender, up to 240 characters |
 | `subject` | Decoded subject, up to 240 characters |
-| `received_at` | Null because the index does not store received time |
+| `first_seen` | UTC timestamp when ISH first indexed this copy in its folder, or null if unavailable |
+| `received_at` | Null in indexed Preview |
 | `excerpt` | Decoded body text, up to 320 characters |
 
 The response uses `Cache-Control: no-store`. Proposal lookups and operation results
