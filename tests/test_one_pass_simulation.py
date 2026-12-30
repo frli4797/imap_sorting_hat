@@ -71,14 +71,14 @@ def test_simulation_distinguishes_empty_sources_and_mailbox_errors(registry_fixt
 @pytest.mark.usefixtures("simulation_embeddings")
 def test_simulation_applies_environment_thresholds(registry_fixture, monkeypatch, override, reasons):
     """Apply each override to the same distinct high and borderline predictions."""
-    from ish import sorting_preview
+    from ish import model_training
 
     for key, value in override.items():
         monkeypatch.setenv(key, value)
     classifier = Mock(classes_=["INBOX/Work/A", "INBOX/Work/B"])
     # The simulation visits UID 2 before UID 1.
     classifier.predict_proba.return_value = [[0.75, 0.25], [0.96, 0.04]]
-    monkeypatch.setattr(sorting_preview, "fit_classifier", Mock(return_value=classifier))
+    monkeypatch.setattr(model_training, "fit_classifier", Mock(return_value=classifier))
     rows = {row["uid"]: row for row in simulate(registry_fixture)["decisions"]}
     assert {uid: row["confidence"] for uid, row in rows.items()} == {1: 0.96, 2: 0.75}
     assert {uid: row["reason"] for uid, row in rows.items()} == reasons
@@ -93,7 +93,7 @@ def test_sorter_and_simulation_fit_and_predict_identically(registry_fixture, mon
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.ensemble import RandomForestClassifier
 
-    from ish import sorting_preview
+    from ish import model_training
     from ish.embedding_store import EMBEDDING_INPUT_PROFILE
     from ish.training_manager import TrainingManager
 
@@ -120,7 +120,7 @@ def test_sorter_and_simulation_fit_and_predict_identically(registry_fixture, mon
     )
     sorter_fit = Mock(wraps=sorter._train_classifier)
     monkeypatch.setattr(sorter, "_train_classifier", sorter_fit)
-    actual_fit = sorting_preview.fit_classifier
+    actual_fit = model_training.fit_classifier
     preview_models = []
 
     def record_preview_fit(X_train, y_train):
@@ -129,7 +129,7 @@ def test_sorter_and_simulation_fit_and_predict_identically(registry_fixture, mon
         return model
 
     preview_fit = Mock(side_effect=record_preview_fit)
-    monkeypatch.setattr(sorting_preview, "fit_classifier", preview_fit)
+    monkeypatch.setattr(model_training, "fit_classifier", preview_fit)
     result = simulate(fixture)
     assert result["counts"]["training"] == 2 * per_destination
     assert not model_file.exists()
@@ -186,7 +186,7 @@ def test_simulation_fails_when_uidvalidity_cannot_be_confirmed_after_fetch(regis
 @pytest.mark.parametrize(("destination_count", "sample_budget"), [(8, 64), (9, 63), (24, 48), (25, None)])
 def test_simulation_trains_every_destination_within_budget(registry_fixture, monkeypatch, destination_count, sample_budget):
     """The last class is scored and selectable without writes across both mailboxes."""
-    from ish import sorting_preview
+    from ish import model_training, sorting_preview
 
     fixture = registry_fixture
     mailbox, other = fixture.mailboxes
@@ -205,8 +205,8 @@ def test_simulation_trains_every_destination_within_budget(registry_fixture, mon
         ])
 
     fixture.embeddings.side_effect = fake_embeddings
-    fit = Mock(wraps=sorting_preview.fit_classifier)
-    monkeypatch.setattr(sorting_preview, "fit_classifier", fit)
+    fit = Mock(wraps=model_training.fit_classifier)
+    monkeypatch.setattr(model_training, "fit_classifier", fit)
     monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.4")
     monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.1")
     if sample_budget is None:

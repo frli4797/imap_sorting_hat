@@ -9,7 +9,6 @@ from pathlib import Path
 from time import monotonic
 
 import numpy as np
-from openai import OpenAI
 
 from .account_mailbox import (
     account_connection, discover_folders, mailbox_binding, search_uids, time_remaining, uid_field,
@@ -19,7 +18,6 @@ from .account_registry import AccountRegistry
 from .imap import BODY_KEY, HEADER_KEY, parse_message
 from .preview_runner import DEADLINE_SECONDS, MAX_DESTINATIONS, PreviewError
 from .preview_review import review_fields
-from .model_training import fit_classifier, split_training_data
 from .settings import resolve_classification_thresholds
 from .embedding_compatibility import PREVIEW_BODY_BYTES, PREVIEW_HEADER_BYTES, PREVIEW_INPUT, embedding_text
 from .sorting_decision import confidence_decision, destination_rejection, rank_predictions
@@ -120,6 +118,10 @@ def _embed(client, model: str, texts: list[str], deadline: float) -> list:
 
 def _preview(imap, config: dict, deadline: float, *, include_review=False) -> dict:
     """Inspect unread mail, train an ephemeral model, and emit proposals only."""
+    from openai import OpenAI
+
+    from .model_training import fit_classifier, split_training_data
+
     thresholds, _ = resolve_classification_thresholds(config, os.environ)
     try:
         probability = float(thresholds["classification_probability_threshold"])

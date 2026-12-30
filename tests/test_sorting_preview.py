@@ -338,6 +338,36 @@ def test_preview_worker_deadline_kills_a_worker_blocked_in_io(monkeypatch, tmp_p
     assert time.monotonic() - started < 5
 
 
+def test_indexed_worker_skips_simulation_imports(indexed_review_fixture, monkeypatch):
+    """Use a fresh worker and published model with the mailbox and credentials blocked."""
+    from ish.preview_runner import DEADLINE_SECONDS
+
+    fixture = indexed_review_fixture
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH")))))
+    program = """
+import runpy
+import sys
+from unittest.mock import patch
+
+with patch("ish.account_configuration.CredentialProvider.open", side_effect=AssertionError):
+    with patch("ish.account_mailbox.imapclient.IMAPClient", side_effect=AssertionError):
+        runpy.run_module("ish.sorting_preview", run_name="__main__")
+
+for dependency in ("openai", "ish.model_training"):
+    assert dependency not in sys.modules, dependency
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", program],
+        input=json.dumps([str(fixture.registry.path), "alice", fixture.accounts[0].id, True]),
+        capture_output=True, text=True, timeout=DEADLINE_SECONDS,
+    )
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)["result"]
+    assert result["model_status"] == "ready"
+    assert result["counts"] == {"examined": 3, "proposed": 1, "skipped": 2}
+
+
 def test_preview_worker_error_is_sanitized(monkeypatch, tmp_path):
     from ish import preview_runner
 
