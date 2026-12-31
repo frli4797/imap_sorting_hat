@@ -45,9 +45,21 @@ def probe_account(registry, owner, account, action, settings):
             if action == "test":
                 return {"connected": True}
             folders = discover_folders(imap, config, deadline)
+            effective = (
+                dict.fromkeys(folders.scan_folders, "source")
+                | dict.fromkeys(folders.move_targets, "destination")
+                | dict.fromkeys(folders.ignored_folders, "ignored")
+            )
             return {
                 "connected": True,
                 "folders": [folder.name for folder in folders.available_folders if folder.selectable],
+                "hierarchy": [
+                    {
+                        "name": folder.name, "delimiter": folder.delimiter, "selectable": folder.selectable,
+                        "effective": effective.get(folder.name, "unassigned"),
+                    }
+                    for folder in folders.available_folders
+                ],
                 "resolved": {
                     "source_folders": folders.scan_folders,
                     "destination_folders": folders.move_targets,

@@ -83,7 +83,8 @@ def discover_folders(imap, config: dict, deadline: float):
             config.get("ignore_folders", []), available,
         )
         return AccountFolders(
-            resolved.scan_folders, resolved.training_folders, resolved.move_targets, available,
+            resolved.scan_folders, resolved.training_folders, resolved.move_targets,
+            resolved.ignored_folders, available,
         )
     except (TypeError, ValueError):
         raise PreviewError("configuration_invalid") from None

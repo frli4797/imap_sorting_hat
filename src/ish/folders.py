@@ -40,6 +40,7 @@ class ResolvedFolders:
     scan_folders: list[str]
     training_folders: list[str]
     move_targets: list[str]
+    ignored_folders: set[str]
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ def resolve_folders(
         scan_folders=_dedupe(scan_folders),
         training_folders=_dedupe(training_folders),
         move_targets=_dedupe(training_folders),
+        ignored_folders=ignored,
     )
 
 

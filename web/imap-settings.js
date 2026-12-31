@@ -1,4 +1,5 @@
 import { accountApi } from "./account-api.js";
+import { createFolderTree, folderRuleKey } from "./folder-tree.js";
 
 /** Bind the account-specific settings editor to the same HTTP API as the CLI. */
 export function createImapSettings({ onSessionExpired, onSave, onVisibilityChanged }) {
@@ -7,6 +8,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const form = document.querySelector("#imap-form");
   const status = document.querySelector("#imap-status");
   const edit = document.querySelector("#edit-imap");
+  const listNotice = document.querySelector("#imap-list-notice");
   const back = document.querySelector("#back-to-preview");
   const cancelEdits = document.querySelector("#cancel-imap");
   const discard = document.querySelector("#discard-imap");
@@ -21,26 +23,71 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const automaticLive = document.querySelector("#automatic-live-moves");
   const rollback = document.querySelector("#rollback-imap");
   const discoveries = document.querySelector("#imap-discovery");
-  const listed = document.querySelector("#imap-listed-folders");
-  const targets = document.querySelector("#imap-targets");
+  const discoveryStatus = document.querySelector("#imap-discovery-status");
+  const manualPaths = document.querySelector("#imap-folder-paths");
+  const unlisted = document.querySelector("#imap-unlisted");
+  const effectiveStatus = document.querySelector("#imap-effective-status");
+  const discoverButton = document.querySelector("#discover-imap");
   const groups = Array.from(form.querySelectorAll("[data-folder-group]"));
+  const tree = createFolderTree(document.querySelector("#imap-listed-folders"), (role, name, scope) => {
+    const group = groups.find((field) => field.dataset.folderGroup === role);
+    const [existing, ...duplicates] = [...group.querySelectorAll(".folder-entry")].filter(
+      (row) => folderRuleKey(row.querySelector("input").value) === folderRuleKey(name),
+    );
+    if (!scope) {
+      existing?.remove();
+    } else if (existing) {
+      existing.querySelector('input[type="checkbox"]').checked = scope === "recursive";
+    } else {
+      addEntry(group, scope === "recursive" ? { name, include_subfolders: true } : name);
+    }
+    for (const row of duplicates) row.remove();
+    rulesEdited();
+  });
   let account = null;
   let active = null;
+  let backgroundDiscovery = null;
   let snapshot = null;
   let savedDraft = null;
   let editedIdentity = null;
 
   /** Disable form actions during requests and keep the editor open while saving. */
   function setBusy(busy, saving = false) {
-    for (const control of form.querySelectorAll("input, button")) control.disabled = busy;
+    for (const control of form.querySelectorAll("input, button, select")) control.disabled = busy;
     edit.disabled = back.disabled = cancelEdits.disabled = saving;
     if (!busy) updateAutomaticControl();
   }
 
   function clearDiscovery() {
+    cancelBackgroundDiscovery();
     discoveries.hidden = true;
-    listed.replaceChildren();
-    targets.textContent = "";
+    manualPaths.open = true;
+    tree.render([]);
+    effectiveStatus.textContent = "";
+    discoverButton.textContent = "Discover folders";
+    unlisted.textContent = "";
+  }
+
+  function cancelBackgroundDiscovery() {
+    backgroundDiscovery?.abort();
+    backgroundDiscovery = null;
+    discoveryStatus.textContent = "";
+  }
+
+  function rulesEdited() {
+    if (discoveries.hidden) return;
+    clearEffective();
+    updateRules();
+  }
+
+  function clearEffective() {
+    tree.clearEffective();
+    effectiveStatus.textContent = "Refresh folders to check effective behavior for these rules.";
+  }
+
+  function updateRules() {
+    const count = tree.update(values());
+    unlisted.textContent = count ? `${count} unlisted rule(s) in Edit folder paths manually.` : "";
   }
 
   function updateAutomaticControl() {
@@ -74,6 +121,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     field.addEventListener("input", identityEdited);
     field.addEventListener("change", identityEdited);
   }
+  password.addEventListener("input", clearDiscovery);
 
   /** Clear settings and credentials, ignoring any response for this editor. */
   function reset() {
@@ -98,6 +146,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     if (panel.hidden === !open) return;
     if (open) onVisibilityChanged(true);
     panel.hidden = !open;
+    listNotice.hidden = open || !account;
     edit.setAttribute("aria-expanded", String(open));
     if (!open) onVisibilityChanged(false);
   }
@@ -108,6 +157,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     setOpen(false);
     account = id;
     edit.hidden = !id;
+    listNotice.hidden = !id;
   }
 
   function addEntry(group, entry = "") {
@@ -132,24 +182,29 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     const remove = document.createElement("button");
     remove.type = "button";
     remove.textContent = "Remove";
-    remove.addEventListener("click", () => row.remove());
+    remove.addEventListener("click", () => { row.remove(); rulesEdited(); });
     row.append(inputLabel, recursiveLabel, remove);
     group.querySelector(".folder-entries").append(row);
     return path;
   }
 
   for (const group of groups) {
-    group.querySelector(".add-folder").addEventListener("click", () => addEntry(group).focus());
+    group.querySelector(".add-folder").addEventListener("click", () => {
+      addEntry(group).focus();
+      rulesEdited();
+    });
+    group.addEventListener("input", rulesEdited);
   }
+  manualPaths.addEventListener("invalid", () => { manualPaths.open = true; }, true);
 
   /** Render the server settings and record the clean form values. */
-  function render(settings) {
+  function render(settings, keepTree = false) {
     snapshot = settings;
     host.value = settings.host;
     username.value = settings.username;
     editedIdentity = JSON.stringify([host.value, username.value]);
     password.value = "";
-    clearDiscovery();
+    if (!keepTree) clearDiscovery();
     dryRun.checked = settings.mode === "legacy" || settings.dry_run;
     automatic.hidden = !settings.imported;
     automaticEnabled.checked = Boolean(settings.automatic_sorting);
@@ -165,6 +220,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
       group.querySelector(".folder-entries").replaceChildren();
       for (const entry of settings[group.dataset.folderGroup]) addEntry(group, entry);
     }
+    if (keepTree) rulesEdited();
     savedDraft = draft();
     form.hidden = false;
   }
@@ -203,21 +259,28 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   }
 
   /** Send a request and deliver its result only while this editor still owns it. */
-  async function request(path, method, payload, onSuccess) {
+  async function request(path, method, payload, onSuccess, background = false) {
     if (!account || active) return;
     const controller = new AbortController();
-    active = controller;
-    setBusy(true, method === "PATCH");
-    status.textContent = "Working…";
+    cancelBackgroundDiscovery();
+    const message = background ? discoveryStatus : status;
+    if (background) {
+      backgroundDiscovery = controller;
+    } else {
+      active = controller;
+      setBusy(true, method === "PATCH");
+    }
+    const ownsRequest = () => (background ? backgroundDiscovery : active) === controller;
+    message.textContent = background ? "Discovering folders…" : "Working…";
     try {
       const response = await accountApi.imap(account, path, method, payload, controller.signal);
-      if (active !== controller) return;
+      if (!ownsRequest()) return;
       if (response.status === 401) {
         onSessionExpired();
         return;
       }
       const result = await response.json();
-      if (active !== controller) return;
+      if (!ownsRequest()) return;
       if (response.ok) {
         onSuccess(result);
         return result;
@@ -226,14 +289,15 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
         password.value = "";
         clearDiscovery();
       }
-      status.textContent = result.error || "IMAP request failed.";
+      message.textContent = result.error || "IMAP request failed.";
     } catch {
-      if (active === controller) status.textContent = "Could not reach the account API.";
+      if (ownsRequest()) message.textContent = "Could not reach the account API.";
     } finally {
       if (active === controller) {
         active = null;
         setBusy(false);
       }
+      if (backgroundDiscovery === controller) backgroundDiscovery = null;
     }
   }
 
@@ -247,6 +311,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
       status.textContent = "";
     });
     if (opened && snapshot === opened && document.activeElement === back) host.focus();
+    if (opened?.credential_configured && snapshot === opened) discover({ revision: opened.revision }, true);
   }
 
   /** Close the editor and discard its draft after any required confirmation. */
@@ -276,22 +341,31 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
       status.textContent = "IMAP login succeeded.";
     });
   });
-  document.querySelector("#discover-imap").addEventListener("click", () => {
-    const payload = checkedValues();
-    if (payload) request("/folders", "POST", payload, (result) => {
-      listed.replaceChildren();
-      for (const folder of result.folders) {
-        const item = document.createElement("li");
-        item.textContent = folder;
-        listed.append(item);
-      }
-      const destinations = result.resolved.destination_folders;
-      targets.textContent = destinations.length
-        ? `Selected leaf destinations: ${destinations.join(", ")}`
-        : "No selected destination resolved to a selectable leaf folder.";
+  function discover(payload, background = false) {
+    const ruleSignature = (settings) => JSON.stringify(groups.map((group) =>
+      settings[group.dataset.folderGroup].map((entry) => typeof entry === "string"
+        ? [entry, false] : [entry.name, Boolean(entry.include_subfolders)]),
+    ));
+    const requested = ruleSignature(background ? snapshot : payload);
+    if (!discoveries.hidden) clearEffective();
+    request("/folders?hierarchy=true", "POST", payload, (result) => {
+      const current = payload.revision === snapshot.revision && requested === ruleSignature(values());
+      const resolved = tree.render(result.hierarchy || result.folders.map((name) => ({ name, selectable: true })), current);
       discoveries.hidden = false;
-      status.textContent = "Folders discovered.";
-    });
+      discoverButton.textContent = "Refresh folders";
+      if (!manualPaths.contains(document.activeElement)) manualPaths.open = false;
+      updateRules();
+      if (resolved) {
+        effectiveStatus.textContent = "Effective behavior for the discovered folders and these rules. Destination eligibility does not indicate training or predictions.";
+      } else {
+        clearEffective();
+      }
+      (background ? discoveryStatus : status).textContent = "Folders discovered.";
+    }, background);
+  }
+  discoverButton.addEventListener("click", () => {
+    const payload = checkedValues();
+    if (payload) discover(payload);
   });
   form.addEventListener("submit", (event) => event.preventDefault());
   document.querySelector("#save-imap").addEventListener("click", () => {
@@ -304,7 +378,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
       }
     }
     if (payload) request("", "PATCH", payload, (settings) => {
-      render(settings);
+      render(settings, !discoveries.hidden);
       status.textContent = "IMAP settings saved.";
       onSave();
     });

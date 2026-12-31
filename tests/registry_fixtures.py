@@ -256,6 +256,7 @@ class ApprovalMailbox(PreviewMailbox):
 def move_fixture(registry_fixture, monkeypatch):
     """Add native move semantics and the real inline Preview and apply services."""
     from ish.move_apply import apply_operation
+    from ish.imap_configuration_probe import probe_account
 
     fixture = registry_fixture
     monkeypatch.delenv("ISH_DRY_RUN", raising=False)
@@ -267,6 +268,7 @@ def move_fixture(registry_fixture, monkeypatch):
     fixture.apply = Mock(wraps=apply_operation)
     fixture.app = create_app(
         fixture.registry.path, secure_cookie=False, preview_runner=fixture.runner, apply_runner=fixture.apply,
+        imap_probe_runner=probe_account,
     )
     return fixture
 

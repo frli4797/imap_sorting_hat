@@ -39,14 +39,13 @@ These commands read account summaries without connecting to IMAP or OpenAI.
 
 ## Edit IMAP settings
 
-The login test and folder search contact IMAP. They do not fetch messages, change flags
-or call OpenAI.
+The login test and folder search contact IMAP. Folder discovery opens no messages.
 
 1. Select the account.
 2. Choose **Account details**.
-3. Enter the new settings.
-4. Test the login.
-5. Check the folders that the server returns.
+3. If the account has a saved credential, wait for its folder tree to load.
+4. For a new login, enter the credentials and choose **Discover folders**.
+5. Set **Source**, **Destination**, or **Ignore** on each folder as needed.
 6. Choose **Save IMAP settings** to apply your changes.
 
 Choose **Back to Preview**, **Account details**, or **Cancel IMAP edits** to close
@@ -59,8 +58,13 @@ Switching accounts clears the editor and Preview. A host or username change clea
 the password, test result and folder list. This also applies if you restore the
 original value.
 
-The folder search shows selectable folders and the destination
-[leaves](configuration.md#folder-selection).
+Use **Include subfolders** to apply a rule to the entire branch.
+An **Inherited rule** comes from a selected ancestor. The server applies ignore rules and the
+[destination leaf requirement](configuration.md#folder-selection) when resolving the selections.
+**Effective behavior** shows how the server resolved the current rules for the discovered folders.
+An eligible destination leaf can still lack training or predictions.
+After editing or saving the rules, choose **Refresh folders** to update the effective behavior.
+Use **Edit folder paths manually** to edit rules for folders the discovery did not return.
 
 Use these CLI commands to check the current settings.
 
