@@ -7,8 +7,9 @@ from imapclient.response_parser import parse_response
 
 MESSAGE_ID_LIMIT = 1024
 MESSAGE_ID_FETCH = f"BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]<0.{MESSAGE_ID_LIMIT}>"
-_MESSAGE_ID_PREFIX = b"BODY[HEADER.FIELDS (MESSAGE-ID)]"
-MESSAGE_ID_SECTION = _MESSAGE_ID_PREFIX + b"<0>"
+_MESSAGE_ID_PREFIXES = (b"BODY[HEADER.FIELDS (MESSAGE-ID)]", b'BODY[HEADER.FIELDS ("MESSAGE-ID")]')
+_MESSAGE_ID_SECTIONS = tuple(prefix + b"<0>" for prefix in _MESSAGE_ID_PREFIXES)
+MESSAGE_ID_SECTION = _MESSAGE_ID_SECTIONS[0]
 
 _FLAG = re.compile(rb'\\?[^\x00-\x20\x7f(){%*"\\\]]+')
 _ATOM = rb"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+"
@@ -57,11 +58,12 @@ def fetch_move_source(imap, uid, *, include_message_id):
             continue
         flags.extend(value for key, value in pairs if key == b"FLAGS")
         if include_message_id:
-            sections.extend((key, value) for key, value in pairs if key.startswith(_MESSAGE_ID_PREFIX))
+            # Count both spellings at every offset before accepting a single complete section.
+            sections.extend((key, value) for key, value in pairs if key.startswith(_MESSAGE_ID_PREFIXES))
     flags = flags[0] if len(flags) == 1 else None
     if not isinstance(flags, tuple) or any(not isinstance(flag, bytes) or not _FLAG.fullmatch(flag) for flag in flags):
         return None, None
-    section = sections[0][1] if len(sections) == 1 and sections[0][0] == MESSAGE_ID_SECTION else None
+    section = sections[0][1] if len(sections) == 1 and sections[0][0] in _MESSAGE_ID_SECTIONS else None
     return flags, section
 
 

@@ -251,6 +251,9 @@ For `outcome_unknown` or `flags_unverified`, check both folders and the message 
 With separate authorization, an operator can compare a candidate's Message-ID with a private dispatch claim.
 The usual operation response omits this evidence. Treat a null value as unknown.
 
+ISH accepts a quoted or unquoted Message-ID field name in the server response.
+It requires one complete section at offset zero. Duplicate sections leave the fingerprint empty.
+
 1. Open the private registry read-only. Find the claim for the authorized operation and source UID.
 2. Verify the candidate folder and UIDVALIDITY. Read its Message-ID section with BODY.PEEK.
 3. Use [the same fingerprint helper](../src/ish/move_message_id.py) with the claim's stored binding and the complete filtered section.

@@ -453,7 +453,10 @@ def test_final_move_fetch_captures_only_bounded_message_id_evidence(
     assert len(mailbox.fetches) == (3 if status == "applied" else 2)
 
 
-@pytest.mark.parametrize("kind", ["uid-less-header", "split", "duplicate-sections", "conflicting-flags", "buffered"])
+@pytest.mark.parametrize("kind", [
+    "uid-less-header", "split", "quoted", "quoted-offset", "duplicate-sections", "mixed-sections",
+    "mixed-offsets", "conflicting-flags", "buffered",
+])
 def test_final_fetch_keeps_evidence_on_its_uid_fragment(approval_fixture, kind):
     """Keep unsolicited or conflicting fragments from entering a dispatch claim."""
     f = approval_fixture
@@ -461,6 +464,8 @@ def test_final_fetch_keeps_evidence_on_its_uid_fragment(approval_fixture, kind):
     section = b"Message-ID: <fragment@sample.test>\r\n\r\n"
     attribute = b" BODY[HEADER.FIELDS (MESSAGE-ID)]<0> {%d}" % len(section)
     header = [(b"1 (UID 2" + attribute, section), b")"]
+    quoted = header[0][0].replace(b"MESSAGE-ID", b'"Message-Id"')
+    quoted_offset = quoted.replace(b"<0>", b"<1>")
     conflict = [(header[0][0], section.replace(b"fragment", b"conflict")), b")"]
     flags = b"1 (UID 2 FLAGS (\\Answered))"
     if kind == "buffered":
@@ -471,6 +476,10 @@ def test_final_fetch_keeps_evidence_on_its_uid_fragment(approval_fixture, kind):
         responses = {
             "uid-less-header": [(b"2 (" + attribute.lstrip(), section), b")", flags],
             "split": [flags, *header],
+            "quoted": [flags, (quoted, section), b")"],
+            "quoted-offset": [flags, (quoted_offset, section), b")"],
+            "mixed-sections": [flags, *header, (quoted, section), b")"],
+            "mixed-offsets": [flags, *header, (quoted_offset, section), b")"],
             "duplicate-sections": [flags, *header, *conflict],
             "conflicting-flags": [flags, b"1 (UID 2 FLAGS (\\Deleted))", *header],
             "buffered": [flags],
@@ -483,11 +492,15 @@ def test_final_fetch_keeps_evidence_on_its_uid_fragment(approval_fixture, kind):
         response = approve(client, f, result, [proposals(result)[2]])
         assert response.json["items"][0]["status"] == ("stale" if kind == "conflicting-flags" else "applied")
     with f.registry._connect(read_only=True) as db:
-        rows = db.execute("SELECT message_id_fingerprint FROM sorting_dispatches").fetchall()
-    if kind == "split":
-        assert len(rows[0][0]) == 32
-    else:
-        assert rows == ([] if kind == "conflicting-flags" else [(None,)])
+        rows = db.execute("SELECT binding, message_id_fingerprint FROM sorting_dispatches").fetchall()
+        if kind == "conflicting-flags":
+            assert rows == []
+        else:
+            (binding, evidence), = rows
+            if kind in ("split", "quoted"):
+                assert evidence is not None and evidence == message_id_fingerprint(db, binding, section)
+            else:
+                assert evidence is None
 
 
 @pytest.mark.parametrize("outcome", ["NO", "BAD", "source-reset", "destination-reset", "deleted", "disconnect",
