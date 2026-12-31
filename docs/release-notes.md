@@ -23,6 +23,20 @@ For rollback, stop the services and preserve the latest registry and key.
 [Reconcile later actions](migration.md#reconcile-actions-before-resuming) before resuming with the matching application and backup.
 A restore cannot reverse mail moves or charges.
 
+### IMAP folder tree
+
+With a saved login, opening **Account details** automatically contacts the IMAP server to list folders.
+Discovery does not open messages or change mail.
+For a new login, enter the credentials and choose **Discover folders**.
+
+Use the [folder tree](accounts.md#edit-imap-settings) to set **Source**, **Destination** and **Ignore** rules.
+The tree shows direct and inherited rules separately.
+Choose **Edit folder paths manually** for folders the server did not list.
+
+After editing or saving rules, choose **Refresh folders** to see **Effective behavior**.
+The tree clears the previous results until you refresh.
+An eligible destination may still lack enough examples for training.
+
 ### Preview
 
 - For low-confidence or ambiguous skips, Preview shows up to two eligible folders with their individual scores.

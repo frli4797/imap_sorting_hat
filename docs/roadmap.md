@@ -13,7 +13,10 @@ Review the [v0.3.0-rc.4 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
 On the pinned image, rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
-Verify folder discovery, local Preview and dry-run controls.
+Use a synthetic mailbox to check the discovery notice before opening **Account details**.
+Verify that the [folder tree](accounts.md#edit-imap-settings) shows saved recursive rules and respects ignored folders.
+Check that edits clear effective roles until **Refresh folders** succeeds.
+Verify local Preview and dry-run controls.
 Check repeated Preview requests, account isolation and recovery after a worker timeout.
 Use synthetic mail to check skipped suggestions, manual filing, suggestion approvals and move receipts.
 Verify that missing Message-ID evidence leaves the fingerprint empty. Keep private evidence out of logs.
