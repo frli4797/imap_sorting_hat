@@ -1,13 +1,65 @@
-# Release notes for v0.3.0-rc.3
+# Release notes for v0.3.0-rc.4
 
-Review the changes since RC2 before upgrading your registry.
-The planned Git tag is `v0.3.0-rc.3`, the Docker tag is `0.3.0-rc.3` and the Python package version is `0.3.0rc3`.
+Review the schema change before upgrading from RC3.
+The planned Git tag is `v0.3.0-rc.4`, the Docker tag is `0.3.0-rc.4` and the Python package version is `0.3.0rc4`.
 The release workflow leaves `latest` unchanged for candidates.
 
 **Caution.** The image starts the standalone sorter by default.
 Use explicit commands for the registry services.
 Never let two sorters move mail in the same mailbox.
 A dry run can still read mail and incur embedding charges.
+
+## Upgrading from v0.3.0-rc.3
+
+**Warning.** RC4 upgrades the registry from schema 9 to 10 at startup.
+RC3 cannot open the upgraded registry. These precautions also apply when upgrading from earlier candidates.
+
+1. Stop all registry services. Check for unfinished operations before upgrading.
+2. Take a consistent backup of the registry. Back up the matching key separately.
+3. Verify that you can [restore them together](migration.md#recover-or-restore-an-installation).
+4. Upgrade all registry services together. Keep the accounts, compatible model and vectors. Skip the settings and history imports.
+
+For rollback, stop the services and preserve the latest registry and key.
+[Reconcile later actions](migration.md#reconcile-actions-before-resuming) before resuming with the matching application and backup.
+A restore cannot reverse mail moves or charges.
+
+### IMAP folder tree
+
+With a saved login, opening **Account details** automatically contacts the IMAP server to list folders.
+Discovery does not open messages or change mail.
+For a new login, enter the credentials and choose **Discover folders**.
+
+Use the [folder tree](accounts.md#edit-imap-settings) to set **Source**, **Destination** and **Ignore** rules.
+The tree shows direct and inherited rules separately.
+Choose **Edit folder paths manually** for folders the server did not list.
+
+After editing or saving rules, choose **Refresh folders** to see **Effective behavior**.
+The tree clears the previous results until you refresh.
+An eligible destination may still lack enough examples for training.
+
+### Preview
+
+- For low-confidence or ambiguous skips, Preview shows up to two eligible folders with their individual scores.
+  These messages stay skipped. Use **File in…** to choose a folder.
+  The [Preview API](api.md#sorting-preview) includes `advisory_suggestions` only when eligible suggestions exist.
+- Each [Gunicorn worker](architecture.md#account-api) starts a Preview subprocess on demand.
+  It replaces the subprocess when the registry, owner, account or relevant environment settings change.
+  Later requests avoid repeated imports. Each request still loads the model and checks current settings and indexed data.
+  Allow memory for one resident subprocess per active Gunicorn worker.
+- The [20-second worker deadline](api.md#preview-limits) covers queueing, registry identity checks, startup and the reply.
+  Authorization and saving proposals take place outside this deadline.
+  A timeout can leave cleanup in progress. ISH does not replay the failed request.
+
+### MOVE diagnostics
+
+Before a manual or automatic MOVE, ISH requests the Message-ID header with the final source flag check.
+When available, ISH stores a private fingerprint with the dispatch claim. Existing claims receive no fingerprint.
+If the server explicitly rejects the combined request, ISH can recheck both folders and request flags alone once.
+Preview and indexing do not request this extra header.
+
+Use the [comparison procedure](accounts.md#compare-move-evidence) to investigate a disputed receipt.
+Several copies can share a Message-ID. A match cannot identify a specific copy or justify a retry.
+The fingerprint does not change move verification or training.
 
 ## Upgrading from v0.3.0-rc.2
 
