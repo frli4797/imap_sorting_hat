@@ -1127,6 +1127,22 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
         host = page.get_by_label("IMAP host")
         password = page.get_by_label("New IMAP password")
         dialog = page.get_by_role("dialog", name="Discard unsaved IMAP edits?")
+        direct = page.locator("#preview-report")
+        expect(direct).to_be_visible()
+        assert not any(url.endswith("/training/report") for url in requests)
+        start = len(requests)
+        box.focus()
+        scroll = page.evaluate("window.scrollY")
+        direct.evaluate("(button) => button.click()")
+        expect(page.locator("#model-report")).to_contain_text("Offline holdout evaluation")
+        expect(page.locator("#leave-report")).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(previous).to_be_enabled()
+        expect(proposed).to_have_attribute("aria-pressed", "true")
+        expect(box).to_be_checked()
+        expect(box).to_be_focused()
+        assert page.evaluate("window.scrollY") == scroll
+        assert all(url.endswith("/training/report") for url in requests[start:])
         start = len(requests)
 
         for width, exit_button in (
@@ -1148,14 +1164,15 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             train = page.get_by_role("button", name="Retrain now")
             feedback = page.locator("#training-status")
             report = page.locator("#model-report")
-            view = page.get_by_role("button", name="View model report")
-            expect(report).to_be_empty()
-            assert sum(url.endswith("/training/report") for url in requests) == (390, 768, 1440).index(width)
+            view = page.locator("#view-report")
+            expect(report).to_be_hidden()
             view.click()
-            expect(report).to_contain_text("Offline model evaluation")
+            expect(report).to_contain_text("Offline holdout evaluation")
             expect(report).to_contain_text("Precision")
             expect(report).to_contain_text("Coverage")
-            expect(report.locator("dt").first).to_be_visible()
+            expect(report.locator("summary").first).to_be_visible()
+            page.get_by_role("button", name="Back to Account details").click()
+            expect(view).to_be_focused()
             if width == 390:
                 expect(train).to_be_enabled()
             else:
@@ -1168,7 +1185,7 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             else:
                 password.fill("synthetic-draft")
             expect(train).to_be_disabled()
-            expect(report).to_be_empty()
+            expect(report).to_be_hidden()
             expect(view).to_be_disabled()
             expect(page.locator("#training-edits")).to_be_visible()
             if width == 390:
@@ -1214,21 +1231,6 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             })
             route.fulfill(json=result)
 
-        # Simulate a late response from a fetch implementation ignoring cancellation.
-        page.evaluate("""() => {
-          const fetch = window.fetch;
-          window.fetch = (...args) => {
-            if (!String(args[0]).endsWith("/training/report")) return fetch(...args);
-            window.fetch = fetch;
-            return new Promise(resolve => { window.finishReport = resolve; });
-          };
-        }""")
-        view.click()
-        expect(report).to_contain_text("Reading model report")
-        password.fill("draft")
-        page.evaluate('() => window.finishReport(new Response("{}"))')
-        expect(report).to_be_empty()
-        password.fill("")
         page.route("**/training", completed)
         page.get_by_role("button", name="Refresh status").click()
         expect(feedback).to_contain_text("Refresh Preview")
@@ -1247,6 +1249,125 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
         expect(confirmation.get_by_role("button", name="Confirm and move")).to_be_disabled()
         confirmation.get_by_role("button", name="Cancel").click()
         fixture.apply.assert_not_called()
+        browser.close()
+
+
+@pytest.mark.skipif(os.environ.get("ISH_TEST_BROWSER") != "1", reason="opt-in Chromium regression")
+def test_model_report_comparison(approval_fixture, approval_url):
+    """Compare sixteen folders from Preview without discovery or an approval."""
+    from playwright.sync_api import expect, sync_playwright
+
+    fixture = approval_fixture
+    path = fixture.root / "legacy-report.yaml"
+    path.write_bytes((fixture.root / "bob" / "settings.yaml").read_bytes())
+    legacy = fixture.registry.bootstrap("alice", "Legacy", path)
+    names = ["Accounts", "Banking", "Bookings", "Family", "Health", "Invoices", "Newsletters",
+             "Orders", "Receipts", "Travel", "Work/Clients/Research and development/Archive",
+             "Work/Engineering", "Work/InternationalOperationsAndTechnicalDocumentation",
+             "Work/Projects", "Work/Reports", "Work/Updates"]
+
+    def sample(route):
+        """Use a real scoped revision and synthetic metrics for responsive layout checks."""
+        result = route.fetch().json()
+        rows = {}
+        for i, name in enumerate(names):
+            n = 30 + 5 * i
+            hits = n - i % 4
+            rows[name] = dict(fit=n * 3, held_out=n, predicted=n, correct=hits,
+                              precision=hits / n, recall=hits / n,
+                              confidence=dict(accepted=n - 10, correct=hits - 10, errors=n - hits,
+                                              precision=(hits - 10) / (n - 10), coverage=(n - 10) / n,
+                                              correct_share=(hits - 10) / n))
+        rows["Bookings"] = dict(reason="insufficient_messages", eligible=4, groups=4, missing_vectors=2)
+        rows["Family"].update(precision=None, predicted=0, correct=0, recall=0, confidence=dict(
+            accepted=0, correct=0, errors=0, precision=None, coverage=0, correct_share=0))
+        rows["Work/Projects"].update(predicted=140, precision=94 / 140)
+        result.update(folders=rows, accuracy=976 / 1040, fit=3120, held_out=1040, published_at=1778070600,
+                      eligible_by_source=dict(observed=4164),
+                      confidence=dict(precision=836 / 855, coverage=855 / 1040, accepted=855, correct=836,
+                                      errors=19, probability=.55, gap=.15, correct_share=836 / 1040))
+        if old_model:
+            result.pop("confidence")
+            for row in rows.values():
+                row.pop("confidence", None)
+        route.fulfill(json=result)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("ISH_TEST_BROWSER_EXECUTABLE"))
+        page = browser.new_page()
+        old_model = False
+        page.route("**/training/report", sample)
+        requests = []
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(approval_url)
+        page.get_by_label("Account credential").fill(fixture.tokens[0])
+        page.get_by_role("button", name="Sign in").click()
+        account = page.get_by_label("Select an account")
+        account.select_option(fixture.accounts[0].id)
+        view = page.locator("#preview-report")
+        report = page.locator("#model-report")
+        expect(view).to_be_visible()
+        view.press("Enter")
+        rows = report.locator("tbody tr")
+        expect(rows).to_have_count(16)
+        expect(report).to_contain_text("Deferred")
+        expect(report).to_contain_text("Below 98% goal")
+        expect(report).to_contain_text("Meets 60% goal")
+        assert not any(url.endswith(("/folders", "/sorting-preview")) for url in requests)
+        for width, scheme in ((1366, "light"), (768, "dark"), (390, "light"), (320, "dark")):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.emulate_media(color_scheme=scheme)
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            expect(rows.first.locator("td span").first).to_be_visible(visible=width < 850)
+            page.evaluate("document.activeElement.blur()")
+            if directory := os.environ.get("ISH_TEST_SCREENSHOTS"):
+                page.screenshot(path=Path(directory) / f"report-{width}-{scheme}.png")
+            if width == 1366:
+                precision = report.get_by_role("button", name="Precision", exact=True)
+                precision.press("Enter")
+                expect(rows.first).to_contain_text("Work/Projects")
+                precision.press("Enter")
+                expect(rows.first).to_contain_text("Accounts")
+                expect(rows.last).to_contain_text("Family")
+                report.get_by_role("button", name="Folder", exact=True).press("Enter")
+            else:
+                sort = report.get_by_label("Sort folders by")
+                sort.select_option(label="Fit")
+                report.get_by_role("button", name="Ascending", exact=False).press("Enter")
+                expect(rows.first).to_contain_text("Work/Updates")
+                expect(rows.last).to_contain_text("Bookings")
+                sort.select_option(label="Folder")
+            expect(rows.first).to_contain_text("Accounts")
+        report.locator("tbody summary").first.press("Enter")
+        expect(rows.first).to_contain_text("30 predicted here")
+        page.locator("#leave-report").click()
+        expect(view).to_be_focused()
+        old_model = True
+        view.click()
+        expect(report.locator(".no-estimate")).to_have_count(2)
+        expect(rows.nth(3)).to_contain_text("45 missed by top choice")
+        expect(rows.nth(2)).to_contain_text("Deferred")
+        report.locator("tbody summary").nth(12).click()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        if directory:
+            page.screenshot(path=Path(directory) / "report-legacy-320.png", full_page=True)
+        page.locator("#leave-report").click()
+        # Simulate a late response from a fetch implementation ignoring cancellation.
+        page.evaluate("""() => {
+          const fetch = window.fetch;
+          window.fetch = (...args) => {
+            if (!String(args[0]).endsWith("/training/report")) return fetch(...args);
+            window.fetch = fetch;
+            return new Promise(resolve => { window.finishReport = resolve; });
+          };
+        }""")
+        view.click()
+        expect(report).to_contain_text("Reading model report")
+        account.select_option(legacy.id)
+        page.evaluate('() => window.finishReport(new Response("{}"))')
+        expect(report).to_be_hidden()
+        expect(page.locator("#report-content")).to_be_empty()
+        expect(view).to_be_hidden()
         browser.close()
 
 

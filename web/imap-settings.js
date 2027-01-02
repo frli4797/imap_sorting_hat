@@ -1,58 +1,6 @@
 import { accountApi } from "./account-api.js";
 import { createFolderTree, folderRuleKey } from "./folder-tree.js";
-
-/** Render offline results without treating absent evidence as a zero rate. */
-function showReport(panel, result) {
-  const percent = value => value == null ? "unavailable" : (100 * value).toFixed(2) + "%";
-  function add(parent, tag, text) {
-    const element = document.createElement(tag);
-    element.textContent = text;
-    parent.append(element);
-    return element;
-  }
-  panel.replaceChildren();
-  if (result.status !== "published") {
-    const messages = {
-      awaiting_folder_discovery: "Waiting for folder discovery.",
-      no_compatible_model: "No compatible model is available.",
-    };
-    add(panel, "p", messages[result.status] || "Model report unavailable.");
-    return;
-  }
-  add(panel, "h3", "Offline model evaluation");
-  add(panel, "p", `Published ${new Date(result.published_at * 1000).toLocaleString()} · ${result.evaluation_method || "Method unavailable"}`);
-  add(panel, "p", `${result.fit} fit examples · ${result.held_out} grouped holdout examples · Top choice accuracy ${percent(result.accuracy)}`);
-  const sources = Object.entries(result.eligible_by_source).map(([name, count]) => `${count} ${name.replaceAll("_", " ")}`);
-  if (sources.length) add(panel, "p", "Eligible examples including deferred folders · " + sources.join(" · "));
-  const c = result.confidence;
-  if (c) {
-    add(panel, "p", `Trainer thresholds at evaluation: score > ${c.probability}, gap ≥ ${c.gap}. Live settings may differ.`);
-    add(panel, "p", `${c.accepted} confident · ${c.correct} correct · ${c.errors} errors · Precision ${percent(c.precision)} · Coverage ${percent(c.coverage)} · Confident and correct across all examples ${percent(c.correct_share)}`);
-  } else {
-    add(panel, "p", "Confidence results unavailable for this publication.");
-  }
-  add(panel, "p", "Held-out labels can include inferred filings. These estimates exclude live mailbox and MOVE checks. They do not measure actual moves.");
-  add(panel, "p", "Precision measures how often predictions were correct. Recall measures how often the top choice found the actual folder. Coverage measures how often a prediction passed both thresholds.");
-  const list = add(panel, "dl", "");
-  for (const [name, row] of Object.entries(result.folders)) {
-    add(list, "dt", name);
-    if (row.eligible != null) {
-      add(list, "dd", `${row.eligible} eligible · ${row.groups ?? "unknown"} distinct inputs · ${row.missing_vectors ?? "unknown"} missing vectors`);
-    }
-    if (row.reason) {
-      add(list, "dd", "Deferred (" + row.reason.replaceAll("_", " ") + ")");
-      continue;
-    }
-    const parts = row.base_fit == null ? "" : ` (${row.base_fit} base, ${row.indexed_supplements} indexed and ${row.retained_supplements} retained supplements)`;
-    add(list, "dd", `${row.fit} fit${parts} · ${row.held_out} held out (support)`);
-    add(list, "dd", `Top choice · ${row.predicted} predicted here · ${row.correct} correct · Precision ${percent(row.precision)} · Recall ${percent(row.recall)}`);
-    const decision = row.confidence;
-    if (decision) {
-      add(list, "dd", `Confident predictions here · ${decision.accepted} accepted · ${decision.correct} correct · ${decision.errors} errors · Precision ${percent(decision.precision)}`);
-      add(list, "dd", `Actual label · Coverage ${percent(decision.coverage)} · Confident and correct ${percent(decision.correct_share)}`);
-    }
-  }
-}
+import { createModelReport } from "./model-report.js";
 
 /** Bind the account-specific settings editor to the same HTTP API as the CLI. */
 export function createImapSettings({ onSessionExpired, onSave, onVisibilityChanged }) {
@@ -112,41 +60,12 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   let checking = null;
 
   const viewReport = document.querySelector("#view-report");
-  const report = document.querySelector("#model-report");
-  let reporting = null;
-
-  /** Discard both visible results and late responses for an earlier editor. */
-  function clearReport() {
-    reporting?.abort();
-    reporting = null;
-    report.replaceChildren();
-    viewReport.setAttribute("aria-expanded", "false");
-  }
-
-  viewReport.addEventListener("click", async () => {
-    if (report.hasChildNodes()) return clearReport();
-    const controller = new AbortController();
-    reporting = controller;
-    viewReport.setAttribute("aria-expanded", "true");
-    report.textContent = "Reading model report…";
-    try {
-      const response = await accountApi.modelReport(account, controller.signal);
-      if (reporting !== controller) return;
-      if (response.status === 401) return onSessionExpired();
-      const result = await response.json();
-      if (reporting !== controller) return;
-      if (response.ok && result.revision === snapshot.revision) showReport(report, result);
-      else report.textContent = "Report unavailable. Reopen Account details.";
-    } catch {
-      if (reporting === controller) report.textContent = "Model report unavailable.";
-    }
-  });
+  const modelReport = createModelReport(onSessionExpired);
 
   /** Refresh controls after both typed and tree-driven edits. */
   function trainingControls() {
     const dirty = password.value || (snapshot && savedDraft !== draft());
     document.querySelector("#training-edits").hidden = !dirty;
-    if (dirty) clearReport();
     viewReport.disabled = Boolean(active || checking || dirty);
     refresh.disabled = Boolean(active || checking);
     retrain.disabled = Boolean(refresh.disabled || dirty || !latest || latest.requested_at && !latest.finished_at);
@@ -190,7 +109,6 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   async function checkTraining(submit = false) {
     if (!snapshot?.imported || (submit && (retrain.disabled || password.value || draft() !== savedDraft))) return;
     const payload = submit ? { revision: snapshot.revision, previous: latest.id } : null;
-    clearReport();
     checking?.abort();
     const controller = new AbortController();
     checking = controller;
@@ -306,7 +224,6 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   function reset() {
     active?.abort();
     active = null;
-    clearReport();
     checking?.abort();
     checking = latest = null;
     trainingStatus.textContent = "";
@@ -340,6 +257,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     reset();
     setOpen(false);
     account = id;
+    modelReport.select(id);
     edit.hidden = !id;
     listNotice.hidden = !id;
   }
@@ -384,6 +302,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   /** Render the server settings and record the clean form values. */
   function render(settings, keepTree = false) {
     snapshot = settings;
+    modelReport.configure(settings);
     host.value = settings.host;
     username.value = settings.username;
     editedIdentity = JSON.stringify([host.value, username.value]);

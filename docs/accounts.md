@@ -125,15 +125,22 @@ Only successful publication changes the daily due time. The last mailbox publica
 
 ## View the model report
 
-Open **Account details** and select **View model report**. Save or discard edits first.
-Select the button again to close the report. Reopen it for a fresh snapshot.
+Select an imported account. Choose **View model report** in Preview.
+This reads local results without opening settings, contacting IMAP or running training.
+Choose **Back to Preview** to return to the same page, filter and selection.
+You can also open the report beside **Retrain now** in Account details. Save or discard edits first.
+Reopen the report for a fresh snapshot.
 
 Check the publication date. A failed retraining attempt can leave the previous compatible model in use.
 If discovery is pending, wait for the indexer. If no compatible model exists, [check training](#retrain-after-changing-folders).
 
 Compare the fit examples with the separate holdout used for evaluation.
 Each group of identical model inputs stays on one side of the split.
-Review each folder's support (actual holdout labels), missing vectors, supplements and deferrals.
+Select a column heading to sort. On narrow screens, choose a metric and sort direction above the folders.
+Missing values appear last. Expand a folder for its sample counts and training details.
+Check top choice misses and confident errors separately. A missed label and a wrong prediction can describe the same example.
+Expand **How to read these results** for the trainer thresholds and evaluation method.
+The [overall improvement goals](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) do not change filing rules.
 
 | Measure | How to read it |
 | --- | --- |
