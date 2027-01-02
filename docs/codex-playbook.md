@@ -147,6 +147,10 @@ For PRs, use the following steps.
    Reuse valid evidence. Obtain fresh verdicts on the final revision.
 5. If assumptions change, reopen the affected design review.
 6. Require every assigned reviewer to clear the final revision before merge. Mark unavailable reviews as pending.
+7. For every UX or UI change, the responsible developer or Architect must show the human maintainer a preview or mockup.
+   Use safe examples to show the affected view or flow. Obtain explicit approval before merge.
+   If the experience changes, present it again and obtain fresh approval.
+   Record UX approval in the PR separately from technical verdicts and permission to merge.
 
 | Reviewer | Proposal | Implementation |
 | --- | --- | --- |
