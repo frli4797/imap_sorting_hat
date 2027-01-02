@@ -45,7 +45,8 @@ The login test and folder search contact IMAP. Folder discovery opens no message
 2. Choose **Account details**.
 3. If the account has a saved credential, wait for its folder tree to load.
 4. For a new login, enter the credentials and choose **Discover folders**.
-5. Set **Source**, **Destination**, or **Ignore** on each folder as needed.
+5. Choose **Roles** beside a folder. Set any combination of **Source**, **Destination**, and **Ignore**.
+   Choose **Apply rules** to update the draft.
 6. Choose **Save IMAP settings** to apply your changes.
 
 Choose **Back to Preview**, **Account details**, or **Cancel IMAP edits** to close
@@ -58,6 +59,7 @@ Switching accounts clears the editor and Preview. A host or username change clea
 the password, test result and folder list. This also applies if you restore the
 original value.
 
+Use the arrow to expand or collapse a branch. Guide lines connect subfolders to their parent.
 Use **Include subfolders** to apply a rule to the entire branch.
 An **Inherited rule** comes from a selected ancestor. The server applies ignore rules and the
 [destination leaf requirement](configuration.md#folder-selection) when resolving the selections.

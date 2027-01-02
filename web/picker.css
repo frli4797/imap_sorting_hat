@@ -113,15 +113,46 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
 .folder-entry { padding-block: 0.5rem; }
 #imap-list-notice { color: var(--muted); font-size: 0.875rem; padding-bottom: 0.6rem; }
 #imap-discovery-status:empty, #imap-effective-status:empty, #imap-unlisted:empty,
-.folder-effective:empty, .folder-tree-roles small:empty { display: none; }
-#imap-listed-folders, #imap-listed-folders ul { list-style: none; padding-inline-start: 0.6rem; }
-#imap-listed-folders ul ul ul ul ul { padding-inline-start: 0; }
+.folder-effective:empty { display: none; }
+#imap-listed-folders, #imap-listed-folders ul { list-style: none; padding-inline-start: 0; }
+#imap-listed-folders ul { margin-block: 0; margin-inline-start: 0.85rem; padding-inline-start: 0.9rem; border-inline-start: 1px solid var(--control); }
+#imap-listed-folders ul > li { position: relative; }
+#imap-listed-folders ul > li::before {
+  content: ""; position: absolute; inset-block-start: 1.1rem; inset-inline-start: -0.9rem;
+  width: 0.7rem; border-block-start: 1px solid var(--control);
+}
+#imap-listed-folders ul ul ul ul ul { margin-inline-start: 0; padding-inline-start: 0; border: 0; }
+#imap-listed-folders ul ul ul ul ul > li::before { display: none; }
 #imap-listed-folders { max-height: 32rem; overflow: auto; overflow-wrap: anywhere; }
-.folder-tree-row { border-bottom: 1px solid var(--line); padding: 0.4rem; }
-.folder-effective { display: block; color: var(--muted); font-size: 0.875rem; }
-#imap-settings .folder-tree-row button { margin: 0 0.4rem 0 0; padding: 0.15rem 0.45rem; }
-.folder-tree-roles { display: flex; flex-wrap: wrap; gap: 0.4rem 0.75rem; margin-top: 0.3rem; }
-.folder-tree-roles select, .folder-tree-roles small { display: block; max-width: 100%; }
+.folder-tree-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.6rem;
+  border-bottom: 1px solid var(--line); padding: 0.45rem 0.25rem;
+}
+.folder-tree-name { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.folder-tree-name strong { min-width: 0; }
+.folder-branch strong { color: var(--heading); }
+.folder-glyph {
+  position: relative; flex: 0 0 0.95rem; height: 0.7rem; margin-block-start: 0.12rem;
+  border: 1px solid var(--accent); border-radius: 0.12rem; color: var(--accent);
+}
+.folder-glyph::before {
+  content: ""; position: absolute; inset-block-start: -0.24rem; inset-inline-start: 0;
+  width: 0.42rem; height: 0.24rem; border: 1px solid currentColor; border-radius: 0.12rem 0.12rem 0 0;
+}
+.folder-branch .folder-glyph { background: var(--tint); }
+.folder-rules, .folder-effective { display: block; font-size: 0.875rem; }
+.folder-rules { color: var(--accent); }
+.folder-effective { color: var(--muted); }
+#imap-settings .folder-tree-row button { margin: 0; padding: 0.2rem 0.45rem; }
+#imap-settings .folder-disclosure { border-color: transparent; background: transparent; color: var(--accent); }
+#folder-roles-dialog {
+  width: min(28rem, calc(100% - 1.5rem)); max-height: calc(100% - 1.5rem);
+  color: var(--heading); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 0.75rem; padding: 1rem; overflow-wrap: anywhere;
+}
+#folder-roles-dialog::backdrop { background: #102a2280; }
+#imap-form #folder-roles-dialog input[type="radio"] { width: auto; margin: 0; }
+#folder-roles-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
 
 .preview-intro {
   display: grid;

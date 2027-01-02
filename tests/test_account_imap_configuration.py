@@ -689,7 +689,9 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             expect(host).to_have_value("source.example.test")
             expect(password).to_have_value("")
             expect(page.get_by_text("standalone sorter", exact=False)).to_be_visible()
-            expect(page.get_by_label("Destination for Archive", exact=True)).to_have_value("folder")
+            expect(page.get_by_role("button", name="Roles for Archive", exact=True)).to_have_accessible_description(
+                "Destination Effective behavior: Parent folder"
+            )
 
             host.fill("other.example.test")
             username.fill("new-browser-login")
@@ -698,8 +700,8 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             page.get_by_role("button", name="Test IMAP login").click()
             expect(status).to_have_text("IMAP login succeeded.")
             page.get_by_role("button", name="Discover folders").click()
-            expect(page.get_by_label("Destination for Archive/Receipts", exact=True)).to_have_accessible_description(
-                "Inherited rule Effective behavior: Eligible destination leaf"
+            expect(page.get_by_role("button", name="Roles for Archive/Receipts", exact=True)).to_have_accessible_description(
+                "Destination (inherited) Effective behavior: Eligible destination leaf"
             )
             assert fake_imap.login.call_args.args == ("new-browser-login", "browser-write-only")
 
@@ -747,7 +749,9 @@ def test_picker_edits_tests_discovers_and_switches_imap_accounts(imap_settings, 
             edit.click()
             expect(host).to_have_value("source.example.test")
             expect(password).to_have_value("")
-            expect(page.get_by_label("Destination for Archive", exact=True)).to_have_value("folder")
+            expect(page.get_by_role("button", name="Roles for Archive", exact=True)).to_have_accessible_description(
+                "Destination Effective behavior: Parent folder"
+            )
 
             username.fill("slow-attempt")
             password.fill("discard-on-switch")
@@ -836,46 +840,77 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             )
             runner.assert_not_called()
             edit.click()
-            archive = page.get_by_label("Destination for Archive", exact=True)
-            year = page.get_by_label("Destination for Archive.2026", exact=True)
-            expect(year).to_have_value("folder")
+            def roles_for(folder):
+                return page.get_by_role("button", name=f"Roles for {folder}", exact=True)
+
+            def set_rules(folder, choices):
+                roles_for(folder).click()
+                dialog = page.get_by_role("dialog", name=f"Roles for {folder}", exact=True)
+                for role, scope in choices.items():
+                    dialog.get_by_role("group", name=role, exact=True).get_by_role("radio", name=scope, exact=True).check()
+                dialog.get_by_role("button", name="Apply rules").click()
+
+            archive = roles_for("Archive")
+            year = roles_for("Archive.2026")
+            expect(year).to_have_accessible_description("Destination Effective behavior: Eligible destination leaf")
             assert runner.call_args.args[-1] == {"revision": saved["revision"]}
-            expect(page.get_by_label("Source for Inbox", exact=True)).to_have_value("recursive")
-            descendant = page.get_by_label("Source for INBOX.New", exact=True)
-            expect(descendant).to_have_accessible_description("Inherited rule Effective behavior: Scanned source")
-            expect(descendant.locator("option:checked")).to_have_text("No direct rule")
-            expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_be_visible()
-            expect(archive).to_have_accessible_description("Effective behavior: Parent folder")
-            expect(year).to_have_accessible_description("Effective behavior: Eligible destination leaf")
-            expect(page.get_by_label("Ignore for Labels", exact=True)).to_have_accessible_description(
-                "Effective behavior: Container"
-            )
-            expect(page.get_by_label("Ignore for Flat/Name", exact=True)).to_have_accessible_description(
-                "Effective behavior: Unused"
-            )
+            expect(roles_for("Inbox")).to_have_accessible_description("Source + subfolders Effective behavior: Source for scanning")
+            descendant = roles_for("INBOX.New")
+            expect(descendant).to_have_accessible_description("Source (inherited) Effective behavior: Source for scanning")
+            expect(archive).to_have_accessible_description("No rules Effective behavior: Parent folder")
+            expect(roles_for("Labels")).to_have_accessible_description("No rules Effective behavior: Container")
+            expect(roles_for("Flat/Name")).to_have_accessible_description("No rules Effective behavior: Unused")
             expect(page.locator("#imap-unlisted")).to_contain_text("2 unlisted")
-            for width in (390, 768, 1366):
-                page.set_viewport_size({"width": width, "height": 844})
-                expect(archive).to_be_visible()
+            disclosure = page.get_by_role("button", name="Subfolders of Archive", exact=True)
+            disclosure.click()
+            expect(disclosure).to_have_attribute("aria-expanded", "false")
+            expect(year).to_be_hidden()
+            disclosure.click()
+            expect(year).to_be_visible()
+            for width in (320, 768, 1366):
+                page.set_viewport_size({"width": width, "height": 720})
+                archive.click()
+                dialog = page.get_by_role("dialog", name="Roles for Archive")
+                dialog.get_by_role("group", name="Source", exact=True).get_by_role("radio", name="This folder", exact=True).check()
+                assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+                page.keyboard.press("Escape")
+                expect(dialog).to_be_hidden()
+                expect(archive).to_be_focused()
+                expect(archive).to_have_accessible_description("No rules Effective behavior: Parent folder")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            archive.select_option("recursive")
-            page.get_by_label("Source for Inbox", exact=True).select_option("folder")
-            page.get_by_label("Ignore for Labels.Review", exact=True).select_option("folder")
-            private = page.get_by_label("Ignore for Archive.Private", exact=True)
-            private.select_option("folder")
+            set_rules("Archive", {})
+            expect(archive).to_have_accessible_description("No rules Effective behavior: Parent folder")
+            roles_for("Labels").click()
+            dialog = page.get_by_role("dialog", name="Roles for Labels", exact=True)
+            expect(dialog.get_by_role("group", name="Source", exact=True).get_by_role("radio", name="This folder")).to_be_disabled()
+            dialog.get_by_role("button", name="Cancel", exact=True).click()
+
+            set_rules("Archive", {"Destination": "Include subfolders"})
+            set_rules("Inbox", {"Source": "This folder"})
+            set_rules("Labels.Review", {"Ignore": "This folder"})
+            private = roles_for("Archive.Private")
+            set_rules("Archive.Private", {"Source": "This folder", "Destination": "This folder", "Ignore": "This folder"})
+            expect(private).to_have_accessible_description("Source · Destination · Destination (inherited) · Ignore")
+            expect(private).to_be_focused()
             expect(page.locator("#imap-effective-status")).to_contain_text("Refresh folders")
-            expect(year).to_have_accessible_description("Inherited rule")
+            expect(year).to_have_accessible_description("Destination · Destination (inherited)")
             assert mailbox.list_folders.call_count == 1
+            with app.test_client() as client:
+                assert request(client, "GET", first, token).json["revision"] == saved["revision"]
             refresh = page.get_by_role("button", name="Refresh folders")
             fail_refresh.set()
             refresh.click()
             expect(page.locator("#imap-status")).to_have_text("Synthetic discovery unavailable.")
-            expect(private).to_have_accessible_description("")
+            expect(private).to_have_accessible_description("Source · Destination · Destination (inherited) · Ignore")
             fail_refresh.clear()
             refresh.click()
-            expect(private).to_have_accessible_description("Effective behavior: Ignored")
-            expect(year).to_have_accessible_description("Inherited rule Effective behavior: Eligible destination leaf")
-            expect(descendant).to_have_accessible_description("Effective behavior: Unused")
+            expect(private).to_have_accessible_description(
+                "Source · Destination · Destination (inherited) · Ignore Effective behavior: Ignored"
+            )
+            expect(year).to_have_accessible_description(
+                "Destination · Destination (inherited) Effective behavior: Eligible destination leaf"
+            )
+            expect(descendant).to_have_accessible_description("No rules Effective behavior: Unused")
             assert mailbox.list_folders.call_count == 2
             page.get_by_role("button", name="Save IMAP settings").click()
             expect(page.locator("#imap-status")).to_have_text("IMAP settings saved.")
@@ -884,9 +919,9 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             with app.test_client() as client:
                 persisted = request(client, "GET", first, token).json
             assert persisted["destination_folders"] == ["Archive.2026", "Unlisted",
-                                                          {"name": "Archive", "include_subfolders": True}]
+                                                          {"name": "Archive", "include_subfolders": True}, "Archive.Private"]
             assert persisted["ignore_folders"] == ["Labels.Review", "Archive.Private"]
-            assert persisted["source_folders"] == ["INBOX", "Unlisted source"]
+            assert persisted["source_folders"] == ["INBOX", "Unlisted source", "Archive.Private"]
 
             page.get_by_role("button", name="Back to Preview").click()
             edit.click()
@@ -900,10 +935,19 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
             assert runner.call_args.args[2] == first
             page.get_by_label("New IMAP password").fill("synthetic-second-password")
             page.get_by_role("button", name="Discover folders").click()
-            expect(year).to_have_value("")
+            expect(year).to_have_accessible_description("No rules Effective behavior: Unused")
             release.set()
             expect(page.get_by_text("Late", exact=True)).to_have_count(0)
             assert mailbox.list_folders.call_count == 3
+            year.click()
+            dialog = page.get_by_role("dialog", name="Roles for Archive.2026")
+            dialog.get_by_role("group", name="Ignore", exact=True).get_by_role("radio", name="This folder").check()
+            picker.evaluate(
+                "(select, account) => { select.value = account; select.dispatchEvent(new Event('change')); }",
+                first,
+            )
+            expect(dialog).to_be_hidden()
+            expect(page.locator("#folder-roles-dialog")).to_be_empty()
             browser.close()
     finally:
         release.set()
@@ -940,12 +984,11 @@ def test_picker_does_not_apply_discovery_to_newer_draft_rules(imap_settings, con
             assert started.wait(5)
             page.get_by_label("Source folder name", exact=True).fill("Archive/Receipts")
             release.set()
-            receipts = page.get_by_label("Source for Archive/Receipts", exact=True)
-            expect(receipts).to_have_value("folder")
-            expect(receipts).to_have_accessible_description("")
+            receipts = page.get_by_role("button", name="Roles for Archive/Receipts", exact=True)
+            expect(receipts).to_have_accessible_description("Source")
             expect(page.locator("#imap-effective-status")).to_contain_text("Refresh folders")
             page.get_by_role("button", name="Refresh folders").click()
-            expect(receipts).to_have_accessible_description("Effective behavior: Scanned source")
+            expect(receipts).to_have_accessible_description("Source Effective behavior: Source for scanning")
             browser.close()
     finally:
         release.set()
