@@ -9,10 +9,11 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 ### Qualify the registry release candidate
 
 Follow the [release procedure](development.md#prepare-a-release-candidate).
-Review the [v0.3.0-rc.6 release notes](release-notes.md) before tagging.
+Review the [v0.3.0-rc.7 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
-On the pinned image, verify that RC6 opens RC5 and RC4 registries at schema version 10.
+Check the GitHub prerelease against the tagged notes and build evidence.
+On the pinned image, verify that RC7 opens RC6, RC5 and RC4 registries at schema version 10.
 Rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
 Use a synthetic mailbox to check the discovery notice before opening **Account details**.
 Verify that the [folder tree](accounts.md#edit-imap-settings) shows saved recursive rules and respects ignored folders.
@@ -31,7 +32,9 @@ Verify that temporary absence alone preserves the established model.
 Check the training report for `base-input-groups-v2`.
 Verify [Retrain now](accounts.md#retrain-after-changing-folders) after a folder change.
 Check the upgrade from RC6 with different dry-run and threshold overrides across registry roles.
-Verify that earlier requests stay superseded and fresh requests proceed after discovery.
+Verify that pending and completed RC6 requests appear as superseded.
+Check that a fresh request proceeds after discovery and that saved edits still supersede it.
+Verify that dry-run mode still blocks moves.
 Check request recovery and the next scheduled training cycle.
 Compare the [model report](accounts.md#view-the-model-report) for older and new publications.
 Verify that **Back to Preview** preserves the selection.
