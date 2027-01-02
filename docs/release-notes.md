@@ -1,7 +1,7 @@
-# Release notes for v0.3.0-rc.5
+# Release notes for v0.3.0-rc.6
 
 Review the upgrade steps for your current registry version.
-The planned Git tag is `v0.3.0-rc.5`, the Docker tag is `0.3.0-rc.5` and the Python package version is `0.3.0rc5`.
+The planned Git tag is `v0.3.0-rc.6`, the Docker tag is `0.3.0-rc.6` and the Python package version is `0.3.0rc6`.
 The release workflow leaves `latest` unchanged for candidates.
 
 **Caution.** The image starts the standalone sorter by default.
@@ -9,9 +9,34 @@ Use explicit commands for the registry services.
 Never let two sorters move mail in the same mailbox.
 A dry run can still read mail and incur embedding charges.
 
+## Upgrading from v0.3.0-rc.5
+
+RC6 keeps registry schema version 10. Follow the [shared upgrade steps](#registry-upgrade-and-rollback).
+The first accepted retraining request creates the optional `training_requests` table.
+It stores the latest request and result per owner and account. RC5 cannot process these requests.
+
+### Change folder rules and retrain
+
+Opening **Account details** with a saved login contacts IMAP for folder discovery.
+
+1. Choose [**Roles**](accounts.md#edit-imap-settings) beside a folder.
+   Set each role for the folder or include its subfolders.
+   Choose **Apply rules** to update the draft.
+2. Choose **Save IMAP settings**. Wait for the indexer to discover folders and process known destination arrivals.
+3. For an imported account, choose [**Retrain now**](accounts.md#retrain-after-changing-folders).
+   The offline trainer uses local examples. The request cannot fetch mail, request embeddings or move messages.
+4. Choose **Refresh status** to check the result. After publication, refresh Preview before approving suggestions.
+
+### Review the published model
+
+Choose [**View model report**](accounts.md#view-the-model-report) in Preview or Account details for an imported account.
+Check the publication date. A failed retraining attempt can leave the previous compatible model in use.
+Compare folder results on the held-out examples. These estimates do not measure live moves.
+Older publications can lack confidence results. A dash means the metric is unavailable.
+
 ## Upgrading from v0.3.0-rc.4
 
-RC5 keeps registry schema 10. Follow the [shared upgrade steps](#registry-upgrade-and-rollback).
+RC6 also keeps schema version 10 for RC4 registries. Follow the [shared upgrade steps](#registry-upgrade-and-rollback).
 
 ### Selective training history
 
@@ -44,7 +69,7 @@ Never repeat a MOVE to collect missing evidence.
 
 ## Registry upgrade and rollback
 
-**Warning.** When upgrading from RC3, RC5 changes the registry from schema 9 to 10 at startup.
+**Warning.** When upgrading from RC3, RC6 changes the registry from schema 9 to 10 at startup.
 RC3 cannot open the upgraded registry. These precautions also apply when upgrading from earlier candidates.
 
 1. Stop all registry services. Check for unfinished operations before upgrading.
@@ -54,12 +79,12 @@ RC3 cannot open the upgraded registry. These precautions also apply when upgradi
 
 For rollback, stop the services and preserve the latest registry and key.
 [Reconcile later actions](migration.md#reconcile-actions-before-resuming) before resuming with the matching application and backup.
-Switching back to the RC4 image does not restore a previous model.
+Switching back to the RC4 or RC5 image does not restore a previous model.
 A restore cannot reverse mail moves or charges.
 
 ## Upgrading from v0.3.0-rc.3
 
-Review the [schema warning and upgrade steps](#registry-upgrade-and-rollback) before starting RC5.
+Review the [schema warning and upgrade steps](#registry-upgrade-and-rollback) before starting RC6.
 
 ### IMAP folder tree
 

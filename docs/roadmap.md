@@ -9,13 +9,14 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 ### Qualify the registry release candidate
 
 Follow the [release procedure](development.md#prepare-a-release-candidate).
-Review the [v0.3.0-rc.5 release notes](release-notes.md) before tagging.
+Review the [v0.3.0-rc.6 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
-On the pinned image, verify that RC5 opens an RC4 registry without changing schema 10.
+On the pinned image, verify that RC6 opens RC5 and RC4 registries at schema version 10.
 Rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
 Use a synthetic mailbox to check the discovery notice before opening **Account details**.
 Verify that the [folder tree](accounts.md#edit-imap-settings) shows saved recursive rules and respects ignored folders.
+Check that **Apply rules** updates the draft and **Save IMAP settings** persists the selected roles.
 Check that edits clear effective roles until **Refresh folders** succeeds.
 Verify local Preview and dry-run controls.
 Check repeated Preview requests, account isolation and recovery after a worker timeout.
@@ -28,13 +29,24 @@ Verify that only base examples qualify folders and supply the grouped evaluation
 Check that history supplements small fit sets toward 200 without limiting larger sets.
 Verify that temporary absence alone preserves the established model.
 Check the training report for `base-input-groups-v2`.
+Verify [Retrain now](accounts.md#retrain-after-changing-folders) after a folder change.
+Check request recovery and the next scheduled training cycle.
+Compare the [model report](accounts.md#view-the-model-report) for older and new publications.
+Verify that **Back to Preview** preserves the selection.
 Verify [normal polling with a known gap](https://github.com/frli4797/imap_sorting_hat/pull/80) and no other backlog. Coverage should remain partial.
 Keep `latest` on the stable release.
 
+### Investigate automatic worker recovery before the stable release
+
+Investigate the unexpected worker exit. Review a simple recovery and alerting proposal before general availability.
+Cover missing worker metrics and stalled sorting. Preserve intentional stops and prevent duplicate moves.
+
 ### Prepare for the production maintenance window
 
-**Cutover is postponed.** The maintainer intentionally stopped production standalone v0.1.1.
-Leave it stopped during preparation. Preserve its installation as the migration source and rollback reference.
+For existing registry installations, follow the [upgrade and rollback steps](release-notes.md#registry-upgrade-and-rollback). Skip the standalone import.
+
+For a first migration, preserve the standalone v0.1.1 installation as the migration source and rollback reference.
+If the standalone sorter is stopped, leave it stopped.
 Wait for the maintainer to approve the maintenance window and authorize the switch.
 Keep local [#58 outside the migration](architecture-decisions.md#separate-the-one-time-v011-import-from-future-upgrades). Leave it stopped and archived.
 
