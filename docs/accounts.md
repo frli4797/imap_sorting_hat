@@ -123,6 +123,29 @@ If the wait persists, ask the operator to check indexing and the training poller
 A settings change supersedes the request. If inputs changed during fitting, let indexing settle and request training again.
 Only successful publication changes the daily due time. The last mailbox publication may belong to a separate run.
 
+## View the model report
+
+Open **Account details** and select **View model report**. Save or discard edits first.
+Select the button again to close the report. Reopen it for a fresh snapshot.
+
+Check the publication date. A failed retraining attempt can leave the previous compatible model in use.
+If discovery is pending, wait for the indexer. If no compatible model exists, [check training](#retrain-after-changing-folders).
+
+Compare the fit examples with the separate holdout used for evaluation.
+Each group of identical model inputs stays on one side of the split.
+Review each folder's support (actual holdout labels), missing vectors, supplements and deferrals.
+
+| Measure | How to read it |
+| --- | --- |
+| Top choice accuracy | Share of holdout examples whose first choice matched the label. |
+| Precision | Share of predictions for a folder that matched its label. Confident precision counts only accepted predictions. |
+| Recall | Share of a folder's actual labels that the top choice found. |
+| Coverage | Share of actual examples that passed both confidence thresholds, including errors. |
+| Confident and correct | Share of actual examples that passed both thresholds and matched the label. |
+
+These are offline estimates. Some labels come from observed filing. Live settings and mailbox checks can change actual results.
+Older publications can lack confidence results. Precision is unavailable when there are no predictions to evaluate.
+
 ## Schedule automatic sorting
 
 These controls apply to imported accounts. Ask your operator to start the

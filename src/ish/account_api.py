@@ -176,6 +176,16 @@ def create_app(
             raise ConfigurationError(400, "invalid_configuration", "Send an IMAP settings object.")
         return payload
 
+    @app.get("/v1/accounts/<account_id>/training/report")
+    def training_report(account_id):
+        """Show the current offline evaluation independently of retraining attempts."""
+        from .model_report import model_report
+
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        return model_report(registry, owner, account_id)
+
     @app.route("/v1/accounts/<account_id>/training", methods=["GET", "POST"])
     def training(account_id):
         """Inspect or queue one offline fit for the owner's saved settings."""

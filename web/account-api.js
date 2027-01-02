@@ -34,6 +34,9 @@ export const accountApi = {
     return fetch(accountPath(id));
   },
 
+  modelReport(id, signal) {
+    return fetch(`${accountPath(id)}/training/report`, { signal });
+  },
   training(id, payload, signal) {
     return fetch(`${accountPath(id)}/training`, payload ? jsonRequest("POST", payload, signal) : { signal });
   },

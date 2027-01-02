@@ -195,7 +195,7 @@ Build on the [existing account controls and Preview](accounts.md).
 6. **Manage background work.** Add index refresh and embedding regeneration alongside [Retrain now](accounts.md#retrain-after-changing-folders).
    Show the scope and potential charges before confirmation. Report progress and failures after the browser reopens.
 7. **Review statistics and sorting history.** Show runs, moves, skips, corrections and uncertain outcomes by account and folder.
-   Show evaluation precision, recall and automatic coverage separately. Compare current and historical example counts.
+   Keep live results separate from the [offline model report](accounts.md#view-the-model-report). Compare example counts across runs.
    Identify excluded labels and the examples used for training and evaluation.
 
 ## Later

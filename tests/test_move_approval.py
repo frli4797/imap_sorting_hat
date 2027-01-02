@@ -1147,6 +1147,15 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             expect(rows).to_have_count(0)
             train = page.get_by_role("button", name="Retrain now")
             feedback = page.locator("#training-status")
+            report = page.locator("#model-report")
+            view = page.get_by_role("button", name="View model report")
+            expect(report).to_be_empty()
+            assert sum(url.endswith("/training/report") for url in requests) == (390, 768, 1440).index(width)
+            view.click()
+            expect(report).to_contain_text("Offline model evaluation")
+            expect(report).to_contain_text("Precision")
+            expect(report).to_contain_text("Coverage")
+            expect(report.locator("dt").first).to_be_visible()
             if width == 390:
                 expect(train).to_be_enabled()
             else:
@@ -1159,6 +1168,8 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             else:
                 password.fill("synthetic-draft")
             expect(train).to_be_disabled()
+            expect(report).to_be_empty()
+            expect(view).to_be_disabled()
             expect(page.locator("#training-edits")).to_be_visible()
             if width == 390:
                 password.fill("")
@@ -1203,6 +1214,21 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             })
             route.fulfill(json=result)
 
+        # Simulate a late response from a fetch implementation ignoring cancellation.
+        page.evaluate("""() => {
+          const fetch = window.fetch;
+          window.fetch = (...args) => {
+            if (!String(args[0]).endsWith("/training/report")) return fetch(...args);
+            window.fetch = fetch;
+            return new Promise(resolve => { window.finishReport = resolve; });
+          };
+        }""")
+        view.click()
+        expect(report).to_contain_text("Reading model report")
+        password.fill("draft")
+        page.evaluate('() => window.finishReport(new Response("{}"))')
+        expect(report).to_be_empty()
+        password.fill("")
         page.route("**/training", completed)
         page.get_by_role("button", name="Refresh status").click()
         expect(feedback).to_contain_text("Refresh Preview")

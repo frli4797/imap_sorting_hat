@@ -299,6 +299,10 @@ Check `excluded` for missing vectors and other exclusions.
 A repeated deferral means the folder was deferred in the current run and the last comparable publication.
 A missing comparable assessment leaves the previous outcome unknown.
 Check `fit`, `held_out` and `folders` for evaluation counts, precision and recall.
+When available, `confidence` records the trainer's thresholds and held-out decision counts.
+Missing or invalid threshold evidence leaves these estimates unavailable. Check live overrides separately.
+For definitions, see [View the model report](accounts.md#view-the-model-report).
+
 If a folder reports `unverified_identity`, finish indexing it.
 
 A new destination becomes available for predictions after a model includes it.

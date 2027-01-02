@@ -162,7 +162,9 @@ The trainer then [supplements small fit sets](architecture-decisions.md#suppleme
 The stale-input check includes the candidate pool. Changing even an unused candidate can defer publication until the next attempt.
 Each included folder appears in both sets. The report lists counts and reasons for any deferral.
 It fits a class-balanced random forest with 100 trees and reports precision and recall by folder.
-This evaluation scores all held-out predictions before the automatic sorting thresholds apply.
+One probability pass preserves the forest's first-maximum accuracy and separately applies the shared ranking and confidence rules.
+These can resolve ties differently. The trainer records the thresholds used for this offline evaluation.
+The [model report](api.md#read-the-published-model-report) checks compatibility and projects authorized aggregates without loading the classifier.
 
 The training poller defaults to 24 hours after a successful publication.
 An operator can override the interval or train on demand.

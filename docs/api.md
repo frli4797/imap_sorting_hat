@@ -126,6 +126,23 @@ A stale revision or a late repeat after completion returns 409. Reload status be
 
 See [Retrain after changing folders](accounts.md#retrain-after-changing-folders) for recovery.
 
+## Read the published model report
+
+Use authenticated `GET /v1/accounts/{id}/training/report` for an imported account.
+Compare `revision` with the open settings. Discard stale responses.
+The report describes the latest compatible publication independently of the last training request.
+
+- `status` can be `awaiting_folder_discovery`, `no_compatible_model`, `report_unavailable` or `published`.
+- Published results include `published_at` (Unix seconds), `fit`, `held_out`, top choice `accuracy` and authorized `folders`.
+  Check `evaluation_method` and `eligible_by_source` when available.
+- Each included folder has `predicted`, `correct`, `precision`, `recall` and support (`held_out`).
+  Deferred folders show `reason` instead. A rate with no denominator is `null`.
+- Optional `confidence` gives `accepted`, `correct`, `errors`, `precision`, `coverage` and `correct_share`.
+  The overall block records the trainer's evaluated `probability` and `gap` thresholds.
+  Folder blocks count accepted predictions by predicted folder and `covered` examples by actual folder.
+
+See [View the model report](accounts.md#view-the-model-report) for interpretation and limitations.
+
 ## Sorting preview
 
 Send `POST /v1/accounts/{id}/sorting-preview` with `{}` for an imported account.
