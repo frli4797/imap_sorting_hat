@@ -1,5 +1,6 @@
 import { accountApi } from "./account-api.js";
 import { createFolderTree, folderRuleKey } from "./folder-tree.js";
+import { createModelReport } from "./model-report.js";
 
 /** Bind the account-specific settings editor to the same HTTP API as the CLI. */
 export function createImapSettings({ onSessionExpired, onSave, onVisibilityChanged }) {
@@ -60,10 +61,14 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   let latest = null;
   let checking = null;
 
+  const viewReport = document.querySelector("#view-report");
+  const modelReport = createModelReport(onSessionExpired);
+
   /** Refresh controls after both typed and tree-driven edits. */
   function trainingControls() {
     const dirty = password.value || (snapshot && savedDraft !== draft());
     document.querySelector("#training-edits").hidden = !dirty;
+    viewReport.disabled = Boolean(active || checking || dirty);
     refresh.disabled = Boolean(active || checking);
     retrain.disabled = Boolean(refresh.disabled || dirty || !latest || latest.requested_at && !latest.finished_at);
   }
@@ -254,6 +259,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     reset();
     setOpen(false);
     account = id;
+    modelReport.select(id);
     edit.hidden = !id;
     listNotice.hidden = !id;
   }
@@ -298,6 +304,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   /** Render the server settings and record the clean form values. */
   function render(settings, keepTree = false) {
     snapshot = settings;
+    modelReport.configure(settings);
     host.value = settings.host;
     username.value = settings.username;
     editedIdentity = JSON.stringify([host.value, username.value]);

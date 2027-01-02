@@ -81,7 +81,7 @@ def main():
                 wait_for_picker(server)
                 for asset in (
                     "picker.html", "picker.css", "picker.js", "account-api.js",
-                    "imap-settings.js", "sorting-review.js", "message-review.js", "folder-tree.js",
+                    "imap-settings.js", "model-report.js", "sorting-review.js", "message-review.js", "folder-tree.js",
                 ):
                     status, body = request(f"/assets/{asset}")
                     assert status == 200 and body, asset

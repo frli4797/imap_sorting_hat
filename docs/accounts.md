@@ -125,6 +125,36 @@ If the wait persists, ask the operator to check indexing and the training poller
 A settings change supersedes the request. If inputs changed during fitting, let indexing settle and request training again.
 Only successful publication changes the daily due time. The last mailbox publication may belong to a separate run.
 
+## View the model report
+
+Select an imported account. Choose **View model report** in Preview.
+This reads local results without opening settings, contacting IMAP or running training.
+Choose **Back to Preview** to return to the same page, filter and selection.
+You can also open the report beside **Retrain now** in Account details. Save or discard edits first.
+Reopen the report for a fresh snapshot.
+
+Check the publication date. A failed retraining attempt can leave the previous compatible model in use.
+If discovery is pending, wait for the indexer. If no compatible model exists, [check training](#retrain-after-changing-folders).
+
+Compare the fit examples with the separate holdout used for evaluation.
+Each group of identical model inputs stays on one side of the split.
+Select a column heading to sort. On narrow screens, choose a metric and sort direction above the folders.
+Missing values appear last. Expand a folder for its sample counts and training details.
+Check top choice misses and confident errors separately. A missed label and a wrong prediction can describe the same example.
+Expand **How to read these results** for the trainer thresholds and evaluation method.
+The [overall improvement goals](architecture-decisions.md#evaluate-automatic-sorting-separately-from-classification) do not change filing rules.
+
+| Measure | How to read it |
+| --- | --- |
+| Top choice accuracy | Share of holdout examples whose first choice matched the label. |
+| Precision | Share of predictions for a folder that matched its label. Confident precision counts only accepted predictions. |
+| Recall | Share of a folder's actual labels that the top choice found. |
+| Coverage | Share of actual examples that passed both confidence thresholds, including errors. |
+| Confident and correct | Share of actual examples that passed both thresholds and matched the label. |
+
+These are offline estimates. Some labels come from observed filing. Live settings and mailbox checks can change actual results.
+Older publications can lack confidence results. Precision is unavailable when there are no predictions to evaluate.
+
 ## Schedule automatic sorting
 
 These controls apply to imported accounts. Ask your operator to start the

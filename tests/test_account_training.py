@@ -3,6 +3,9 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -574,10 +577,10 @@ def test_supplement_after_split_keeps_holdout_and_prefers_index(tmp_path, monkey
     evaluate = account_training._evaluate
     partitions = []
 
-    def inspect(vectors, labels, counts, fit, held):
+    def inspect(vectors, labels, counts, fit, held, config):
         partitions.append(([vectors[i].tobytes() for i in fit], [vectors[i].tobytes() for i in held]))
         assert not set(partitions[-1][0]).intersection(partitions[-1][1])
-        return evaluate(vectors, labels, counts, fit, held)
+        return evaluate(vectors, labels, counts, fit, held, config)
 
     monkeypatch.setattr(account_training, "_evaluate", inspect)
     report = service.run(force=True)
@@ -705,6 +708,7 @@ def test_request_saved_training(tmp_path, monkeypatch, capsys):
     result = client.get(path, headers=auth).json
     assert result["status"] == "published" and result["gaps"] == 1
     assert result["assessment"] == published["destination_assessment"]
+    assert client.get(path + "/report", headers=auth).json["published_at"] == published["published_at"]
     assert result["last_publication"] == result["finished_at"] == published["published_at"]
     assert client.post(path, headers=auth, json=payload).status_code == 409
     assert service.run()["status"] == "not_due"
@@ -728,6 +732,7 @@ def test_training_request_isolation_and_supersession(tmp_path, monkeypatch):
     auth = {"Authorization": "Bearer " + registry.issue_token("owner")}
     assert client.post("/session", headers=auth).status_code == 204
     assert client.get(path.replace(account, foreign)).status_code == 404
+    assert client.get(path.replace(account, foreign) + "/report").status_code == 404
     assert client.post(path.replace(account, foreign), headers=auth, json={}).status_code == 404
     revision = client.get(path).json["revision"]
     form = dict(revision=revision, previous=None)
@@ -793,5 +798,128 @@ def test_claimed_training_attempt(tmp_path, monkeypatch, capsys, outcome):
     assert attempts == ([] if outcome == "insufficient_examples" else [request["id"]])
     if outcome == "insufficient_examples":
         assert result["assessment"][DESTINATIONS[0]]["reason"] == "missing_vectors"
-    assert service.report() == (report if outcome == "published" else first)
+    from ish.model_report import model_report
+    saved = report if outcome == "published" else first
+    assert service.report() == saved
+    assert model_report(*args)["published_at"] == saved["published_at"]
     assert service.run()["status"] == "not_due"
+
+
+def test_model_report_decisions(monkeypatch):
+    """Preserve first-class argmax and measure confidence using the sorter's tie order."""
+    from unittest.mock import Mock
+    from ish import account_training
+
+    forest = Mock(classes_=np.array(["A", "B"]))
+    forest.predict_proba.return_value = np.array([[.5, .5], [.75, .25], [.25, .75]])
+    monkeypatch.setattr(account_training, "balanced_forest", lambda: forest)
+    monkeypatch.setattr(account_training.joblib, "dump", lambda *args, **kwargs: None)
+
+    def evaluate(probability, gap):
+        """Evaluate the same three held-out examples with trainer overrides."""
+        monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", str(probability))
+        monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", str(gap))
+        return account_training._evaluate([[1]] * 3, ["A", "A", "B"], {"A": 2, "B": 1}, [], [0, 1, 2], {})[1]
+
+    report = evaluate(.4, 0)
+    forest.predict_proba.assert_called_once()
+    forest.predict.assert_not_called()
+    assert report["accuracy"] == 1
+    assert report["confidence"]["correct"] == 2
+    assert report["confidence"]["folders"]["B"] == dict(accepted=2, correct=1, covered=1)
+    assert evaluate(.5, .5)["confidence"]["accepted"] == 2
+    assert evaluate(.75, 0)["confidence"]["accepted"] == 0
+    for invalid in ("oops", "NaN", "inf", -1):
+        assert evaluate(invalid, 0)["confidence"] is None
+
+
+def test_scoped_model_report(tmp_path, monkeypatch, capsys):
+    """Expose only compatible published aggregates, including pre-confidence evaluations."""
+    from ish.account_api import create_app
+    from ish.account_training import AccountTraining
+
+    monkeypatch.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "1")
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    service = AccountTraining(registry, "owner", account)
+    client = create_app(registry.path, secure_cookie=False).test_client()
+    path = f"/v1/accounts/{account}/training/report"
+    headers = {"Authorization": "Bearer " + registry.issue_token("owner")}
+
+    def read():
+        """Fetch using the owner token and check the response excludes private data."""
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200
+        assert not any(key in response.text for key in ("compatibility", "uidvalidity", "digest", "private"))
+        return response.json
+
+    assert client.get(path).status_code == 401
+    assert read()["status"] == "no_compatible_model"
+    published = service.run()
+    monkeypatch.delenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD")
+    result = read()
+    assert published["status"] == result["status"] == "published"
+    assert result["accuracy"] == published["accuracy"]
+    assert result["eligible_by_source"] == published["eligible_by_source"]
+    # A fresh API process must agree with the trainer without importing its classifier.
+    subprocess.run([sys.executable, "-c", """
+import sys
+sys.path.insert(0, sys.argv[3])
+from ish.account_registry import AccountRegistry
+from ish.model_report import model_report
+assert model_report(AccountRegistry(sys.argv[1]), "owner", sys.argv[2])["status"] == "published"
+assert "sklearn" not in sys.modules
+""", str(registry.path), account, str(Path(__file__).resolve().parents[1] / "src")], check=True)
+    assert result["confidence"] == dict(probability=1, gap=.15, accepted=0, correct=0, errors=0,
+                                        precision=None, coverage=0, correct_share=0)
+    assert result["folders"][DESTINATIONS[2]]["reason"] == "insufficient_messages"
+    assert result["folders"][DESTINATIONS[0]]["indexed_supplements"] == 0
+    assert result["folders"][DESTINATIONS[0]]["missing_vectors"] == 1
+
+    monkeypatch.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "nan")
+    legacy = service.run(force=True)
+    assert legacy["status"] == "published" and legacy["confidence"] is None
+    legacy.pop("confidence")
+    legacy["evaluation_method"] = "exact-input-groups-v1"
+    legacy["folders"][DESTINATIONS[0]].update(predicted=0, precision=0, correct=0, note="private")
+    legacy["folders"][DESTINATIONS[1]]["predicted"] = legacy["held_out"]
+    with registry._connect() as db:
+        db.execute("UPDATE account_training_models SET report=?", (json.dumps(legacy),))
+        db.execute("UPDATE index_folders SET listed=0 WHERE name=?", (DESTINATIONS[2],))
+    result = read()
+    assert "confidence" not in result and result["evaluation_method"] == "exact-input-groups-v1"
+    assert result["folders"][DESTINATIONS[0]]["precision"] is None
+    assert DESTINATIONS[2] not in result["folders"]
+    legacy["folders"][DESTINATIONS[0]]["correct"] = 1
+    with registry._connect() as db:
+        db.execute("UPDATE account_training_models SET report=?", (json.dumps(legacy),))
+    assert read()["status"] == "report_unavailable"
+    with registry._connect() as db:
+        db.execute("UPDATE index_folders SET validity=2 WHERE name=?", (DESTINATIONS[0],))
+    assert read()["status"] == "no_compatible_model"
+    with registry._connect() as db:
+        db.execute("UPDATE index_folders SET revision=''")
+    assert read()["status"] == "awaiting_folder_discovery"
+
+
+def test_report_confidence_requires_consistent_counts():
+    """Predictions to B may exceed its support, but coverage must count actual B rows."""
+    from types import SimpleNamespace
+    from ish.model_report import _summary
+
+    scope = SimpleNamespace(destinations=["A", "B"])
+    decisions = dict(probability=.6, gap=.1, accepted=2, correct=1, folders={
+        "A": dict(accepted=0, correct=0, covered=1),
+        "B": dict(accepted=2, correct=1, covered=1),
+    })
+    report = dict(compatibility=dict(destinations=scope.destinations), fit=8, held_out=2, folders={
+        "A": dict(fit=4, predicted=0, correct=0, held_out=1),
+        "B": dict(fit=4, predicted=2, correct=1, held_out=1),
+    }, confidence=decisions)
+    assert _summary(report, scope)["folders"]["B"]["confidence"]["coverage"] == 1
+    for changes in (dict(correct=3), dict(accepted=1), dict(folders={}),
+                    dict(folders={"A": decisions["folders"]["A"], "B": dict(accepted=2, correct=1)}),
+                    dict(folders={"A": decisions["folders"]["A"], "B": dict(accepted=2, correct=1, covered=2)})):
+        report["confidence"] = decisions | changes
+        result = _summary(report, scope)
+        assert result["accuracy"] == .5 and "confidence" not in result
+        assert all("confidence" not in row for row in result["folders"].values())

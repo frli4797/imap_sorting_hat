@@ -101,6 +101,7 @@
           <legend>Training</legend>
           <p>Use saved folder rules and available offline examples. No mail is fetched or moved.</p>
           <button type="button" id="retrain" disabled>Retrain now</button>
+          <button type="button" id="view-report" aria-controls="model-report">View model report</button>
           <button type="button" id="refresh-training">Refresh status</button>
           <p id="training-edits" hidden>Save or discard your edits before retraining.</p>
           <p id="training-status" role="status"></p>
@@ -118,10 +119,19 @@
         <button type="button" id="discard-imap-edits">Discard edits</button>
       </dialog>
     </section>
+    <section id="model-report" hidden aria-labelledby="report-title">
+      <button id="leave-report" type="button" class="link-button">Back to Preview</button>
+      <h1 id="report-title">Model report</h1>
+      <p id="report-status" role="status"></p>
+      <div id="report-content"></div>
+    </section>
     <section id="preview" aria-labelledby="preview-title" hidden>
       <div class="preview-intro">
         <h1 id="preview-title">Sorting preview</h1>
-        <button id="preview-button" type="button">Preview sorting</button>
+        <div class="preview-actions">
+          <button id="preview-report" aria-controls="model-report" type="button" hidden>View model report</button>
+          <button id="preview-button" type="button">Preview sorting</button>
+        </div>
         <p>Preview shows indexed suggestions. Mailbox availability and flags are unknown until the server checks them during approval.</p>
       </div>
       <p id="preview-status" role="status"></p>

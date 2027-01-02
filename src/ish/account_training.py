@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from time import time
 from uuid import uuid4
@@ -14,12 +15,14 @@ import numpy as np
 
 from . import training_requests
 from .account_configuration import AccountConfigurationService, ConfigurationError
-from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
+from .account_model_compatibility import compatible_report, manifest_for
 from .embedding_compatibility import PROFILES
 from .folders import configured_folder_from_entry, mailbox_name_key
 from .index_library import preserve_legacy_discovery
 from .model_training import balanced_forest
 from .registry_embeddings import set_profile
+from .settings import resolve_classification_thresholds
+from .sorting_decision import confidence_decision, rank_predictions
 from .training_corpus import collect, resolve_scope
 
 MIN_MESSAGES = 10
@@ -164,14 +167,39 @@ def _supplement(corpus, fit, included, assessment):
     return dict(eligible=len(corpus.labels), eligible_by_source=dict(sources), excluded=dict(excluded))
 
 
-def _evaluate(vectors, labels, counts, fit, held_out):
+def _confidence(scores, classes, expected, config):
+    """Count threshold decisions by both actual and predicted destination."""
+    thresholds, invalid = resolve_classification_thresholds(config, os.environ)
+    try:
+        probability = float(thresholds["classification_probability_threshold"])
+        gap = float(thresholds["classification_runner_up_gap_threshold"])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if invalid or not (0 <= probability <= 1 and 0 <= gap <= 1):
+        return None
+    rows = {name: dict(accepted=0, correct=0, covered=0) for name in classes}
+    for scores_row, actual in zip(scores, expected, strict=True):
+        ranks = rank_predictions(scores_row, classes)
+        if confidence_decision(ranks, probability, gap)[0] == "confident":
+            chosen = ranks[0][1]
+            rows[actual]["covered"] += 1
+            rows[chosen]["accepted"] += 1
+            rows[chosen]["correct"] += int(chosen == actual)
+    return dict(probability=probability, gap=gap, folders=rows,
+                accepted=sum(row["accepted"] for row in rows.values()),
+                correct=sum(row["correct"] for row in rows.values()))
+
+
+def _evaluate(vectors, labels, counts, fit, held_out, config):
     """Fit the real forest and report held-out precision and recall by folder."""
     X = np.asarray(vectors, dtype=np.float32)
     y = np.asarray(labels)
     classifier = balanced_forest()
     classifier.fit(X[fit], y[fit])
     expected = y[held_out]
-    predicted = classifier.predict(X[held_out])
+    scores = classifier.predict_proba(X[held_out])
+    # Forest.predict uses the first maximum. Sorting breaks ties by folder name.
+    predicted = classifier.classes_[scores.argmax(axis=1)]
     folders = {}
     for folder, count in sorted(counts.items()):
         actual = expected == folder
@@ -181,11 +209,11 @@ def _evaluate(vectors, labels, counts, fit, held_out):
         predictions = int(np.count_nonzero(selected))
         folders[folder] = dict(eligible=count, fit=count - support, held_out=support,
                                correct=correct, predicted=predictions, recall=correct / support,
-                               precision=correct / predictions if predictions else 0.0)
+                               precision=correct / predictions if predictions else None)
     model = io.BytesIO()
     joblib.dump(classifier, model, compress=3)
     return model.getvalue(), dict(fit=len(fit), held_out=len(held_out), accuracy=float(np.mean(expected == predicted)),
-                                  folders=folders)
+                                  folders=folders, confidence=_confidence(scores, classifier.classes_, expected, config))
 
 
 class AccountTraining:
@@ -203,24 +231,9 @@ class AccountTraining:
         """Resolve configuration, mailbox and profile inside one database snapshot."""
         return resolve_scope(db, self.registry, self.owner, self.account)
 
-    def _saved(self, db, binding):
-        """Read metadata for the current mailbox without deserializing a model."""
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='account_training_models'").fetchone():
-            return None
-        return db.execute(
-            """SELECT published_at, compatibility, report FROM account_training_models
-               WHERE owner=? AND account=? AND binding=?""", (self.owner, self.account, binding),
-        ).fetchone()
-
     def _compatible_report(self, db, scope):
         """Read a compatible publication and validate its evaluation metadata."""
-        saved = self._saved(db, scope.binding)
-        if saved:
-            published_at, raw_manifest, raw_report = saved
-            manifest = compatible_manifest(raw_manifest, scope, self.owner, self.account)
-            if manifest is not None:
-                return publication_report(raw_report, manifest, published_at)
-        return None
+        return compatible_report(db, scope, self.owner, self.account)
 
     def report(self):
         """Return the last published report only while its scope is compatible."""
@@ -314,7 +327,8 @@ class AccountTraining:
         try:
             report.update(_supplement(corpus, fit, included, assessment))
             counts = {folder: assessment[folder]["fit"] + assessment[folder]["held_out"] for folder in included}
-            artifact, evaluation = _evaluate(corpus.vectors, corpus.labels, counts, fit, held)
+            artifact, evaluation = _evaluate(corpus.vectors, corpus.labels, counts, fit, held,
+                                             settings.base_settings | settings.values)
         except Exception:
             # Model exceptions may include input data. Return only aggregate counts.
             return dict(report, status="fit_failed")
