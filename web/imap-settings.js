@@ -29,19 +29,21 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   const effectiveStatus = document.querySelector("#imap-effective-status");
   const discoverButton = document.querySelector("#discover-imap");
   const groups = Array.from(form.querySelectorAll("[data-folder-group]"));
-  const tree = createFolderTree(document.querySelector("#imap-listed-folders"), (role, name, scope) => {
-    const group = groups.find((field) => field.dataset.folderGroup === role);
-    const [existing, ...duplicates] = [...group.querySelectorAll(".folder-entry")].filter(
-      (row) => folderRuleKey(row.querySelector("input").value) === folderRuleKey(name),
-    );
-    if (!scope) {
-      existing?.remove();
-    } else if (existing) {
-      existing.querySelector('input[type="checkbox"]').checked = scope === "recursive";
-    } else {
-      addEntry(group, scope === "recursive" ? { name, include_subfolders: true } : name);
+  const tree = createFolderTree(document.querySelector("#imap-listed-folders"), (name, changes) => {
+    for (const { role, scope } of changes) {
+      const group = groups.find((field) => field.dataset.folderGroup === role);
+      const [existing, ...duplicates] = [...group.querySelectorAll(".folder-entry")].filter(
+        (row) => folderRuleKey(row.querySelector("input").value) === folderRuleKey(name),
+      );
+      if (!scope) {
+        existing?.remove();
+      } else if (existing) {
+        existing.querySelector('input[type="checkbox"]').checked = scope === "recursive";
+      } else {
+        addEntry(group, scope === "recursive" ? { name, include_subfolders: true } : name);
+      }
+      for (const row of duplicates) row.remove();
     }
-    for (const row of duplicates) row.remove();
     rulesEdited();
   });
   let account = null;
