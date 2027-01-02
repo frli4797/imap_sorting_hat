@@ -1,12 +1,14 @@
 """Exercise the release workflow's actual tag policy without Docker or credentials."""
 
 import base64
+from io import BytesIO
 import json
 import os
 import runpy
 from pathlib import Path
 import subprocess
 import sys
+from urllib.error import HTTPError
 
 import pytest
 import yaml
@@ -29,7 +31,7 @@ def test_release_builds_only_the_tested_revision_once():
     checkout, create = writer["steps"]
     assert checkout["with"]["ref"] == "${{ github.sha }}" and not checkout["with"]["persist-credentials"]
     assert create["run"] == "python3 -I workflow/.github/release.py publish"
-    assert "secrets." not in str(writer) and "inputs.ref" not in str(writer)
+    assert "secrets." not in str(writer) and "inputs.ref" not in str(writer) and "build-push-action" not in str(writer)
     assert jobs["test"]["uses"] == "./.github/workflows/main.yaml"
     assert jobs["test"]["with"]["tests_only"] is True
     assert jobs["release"]["needs"] == "test"
@@ -90,13 +92,31 @@ def publication(tmp_path, monkeypatch):
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     state = dict(notes=NOTES, refs=[dict(ref=f"refs/tags/{TAG}", object=dict(type="tag", sha="e" * 40))],
-                 releases=[], writes=[], digest=DIGEST, commit=SHA)
+                 releases=[], writes=[], digest=DIGEST, commit=SHA, image=False)
+
+    def registry(request, timeout):
+        """Permit only public token and manifest lookup GETs, including checked repository identity."""
+        if isinstance(request, str):
+            assert request == "https://auth.docker.io/token?service=registry.docker.io&scope=repository:owner/ish:pull"
+            return BytesIO(b'{"token": "read-only"}')
+        assert request.get_method() == "GET" and request.headers["Authorization"] == "Bearer read-only"
+        path = request.full_url.removeprefix("https://registry-1.docker.io/v2/owner/ish/")
+        if path == "tags/list?n=1":
+            response = BytesIO(json.dumps(dict(name=state.get("repo", "owner/ish"), tags=["edge"])).encode())
+        else:
+            assert path == "manifests/" + os.environ["VERSION"]
+            if state.get("offline"):
+                raise TimeoutError
+            if not state["image"]:
+                error = dict(errors=[dict(code=state.get("error", "MANIFEST_UNKNOWN"))])
+                raise HTTPError(path, state.get("status", 404), "", {}, BytesIO(json.dumps(error).encode()))
+            response = BytesIO()
+            response.headers = {"Docker-Content-Digest": state["digest"]}
+        response.status = 200
+        return response
 
     def invoke(command, **kwargs):
         """Check exact commands and apply create-only operations to the synthetic state."""
-        if command[0] == "docker":
-            assert command == ["docker", "buildx", "imagetools", "inspect", "owner/ish:" + os.environ["VERSION"]]
-            return subprocess.CompletedProcess(command, 0, f"Digest:  {state['digest']}\n  Digest:  unrelated\n")
         assert command[:2] == ["gh", "api"]
         path = command[2].removeprefix("repos/owner/ish/")
         if path == f"contents/docs/release-notes.md?ref={SHA}":
@@ -124,6 +144,7 @@ def publication(tmp_path, monkeypatch):
                     return subprocess.CompletedProcess(command, 1)
         return subprocess.CompletedProcess(command, 0, json.dumps(response).encode())
 
+    monkeypatch.setattr("urllib.request.urlopen", registry)
     monkeypatch.setattr(subprocess, "run", invoke)
     return runpy.run_path(str(WORKFLOWS.parent / "release.py"))["run"], state, tmp_path / "output"
 
@@ -134,6 +155,7 @@ def test_release_candidate_recovery(publication):
     state.update(lost_response=True, releases=[dict(tag_name="other")] * 100)
     run("check")
     assert output.read_text() == "push=true\nmissing=false\n"
+    state["image"] = True
     with pytest.raises(SystemExit, match="GitHub request failed"):
         run("publish")
     release = state["releases"][-1]
@@ -162,6 +184,7 @@ def test_missing_manual_tag(publication, monkeypatch, skip):
     monkeypatch.setenv("CREATE_TAG", "true")
     run("check")
     assert "missing=true" in output.read_text()
+    state["image"] = True
     with pytest.raises(SystemExit, match="disappeared"):
         run("publish")
     monkeypatch.setenv("MISSING", "true")
@@ -175,7 +198,8 @@ def test_missing_manual_tag(publication, monkeypatch, skip):
     dict(notes="wrong notes"), dict(refs=[]), dict(commit="f" * 40), dict(refs={}),
     dict(releases=[dict(tag_name=TAG, draft=True)]),
     dict(releases=[dict(tag_name=TAG, draft=False, prerelease=False)]),
-    dict(digest="sha256:" + "0" * 64),
+    dict(digest="sha256:" + "0" * 64), dict(status=401), dict(status=429),
+    dict(error="NAME_UNKNOWN"), dict(repo="other"), dict(offline=True),
 ])
 def test_release_conflicts(publication, change):
     """Stop before publishing on ambiguous remote state or mismatched inputs."""
@@ -185,6 +209,7 @@ def test_release_conflicts(publication, change):
         with pytest.raises(SystemExit):
             run("check")
         assert not output.exists()
+    state["image"] = not set(change).intersection({"error", "status", "repo"})
     with pytest.raises(SystemExit):
         run("publish")
     assert state["writes"] == []
@@ -200,3 +225,23 @@ def test_release_post_serializes_stdin(tmp_path, monkeypatch):
     api = runpy.run_path(str(WORKFLOWS.parent / "release.py"))["api"]
     payload = {"name": "v1.0.0", "body": "Release notes\n\n⚠"}
     assert api("releases", payload) == payload
+
+
+def test_release_full_retry_never_repushes(publication, monkeypatch):
+    """A fresh dispatch and a full retry must both stop after an orphaned push."""
+    run, state, output = publication
+    run("check")
+    assert "push=true" in output.read_text()
+    output.unlink()
+    state["image"] = True
+    for event in ("push", "workflow_dispatch"):
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+        with pytest.raises(SystemExit, match="publish"):
+            run("check")
+        assert not output.exists() and not state["writes"]
+    run("publish")
+    assert not output.exists() and state["writes"] == ["releases"]
+    state["image"] = False
+    with pytest.raises(SystemExit, match="missing"):
+        run("check")
+    assert not output.exists() and state["writes"] == ["releases"]

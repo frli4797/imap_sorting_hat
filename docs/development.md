@@ -58,7 +58,10 @@ Stable releases update Docker `latest` and GitHub's latest release unless you se
 
 Docker and GitHub publish separately. External edits can race the workflow.
 The read-only check can miss private drafts. Only the final GitHub job has write access and checks for drafts again.
-A matching published release skips the Docker push and keeps human edits.
+The workflow requires public Docker Hub access.
+It checks for a missing version manifest and a readable repository before a push.
+A matching published release with an existing image skips the push and keeps human edits.
+If only the image or release exists, a full run stops. Never adopt an image from an unknown run.
 A draft, conflicting release type or conflicting tag blocks publication.
 
 - If `publish` alone fails, check the tag, release and image before retrying.

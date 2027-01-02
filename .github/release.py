@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 import sys
+from urllib.error import HTTPError
 from urllib.parse import urljoin
+from urllib.request import Request, urlopen
 
 
 def api(path, payload=None):
@@ -59,7 +61,6 @@ def published(tag, prerelease, tagged):
     release, = matches
     if not tagged or release["draft"] is not False or release["prerelease"] is not prerelease:
         raise SystemExit("Existing release conflicts with this publication.")
-    print("Matching release exists. Leaving it unchanged.")
     return True
 
 
@@ -73,13 +74,37 @@ def release_notes(tag, sha, url):
     return re.sub(r"\]\(([^()\s]+)\)", lambda m: f"]({urljoin(path, m[1])})", notes)
 
 
-def verify_image(image, digest):
-    """Require the registry's version tag to resolve to the pushed multi-platform digest."""
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-        raise SystemExit("Missing or invalid build digest.")
-    inspection = subprocess.check_output(["docker", "buildx", "imagetools", "inspect", image], text=True)
-    if re.findall(r"^Digest:\s+(\S+)", inspection, re.MULTILINE) != [digest]:
-        raise SystemExit("Published image digest mismatch.")
+def image_digest(image, version):
+    """Treat only a missing manifest in an accessible public repository as safe to push."""
+    auth = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{image}:pull"
+    root = f"https://registry-1.docker.io/v2/{image}"
+    try:
+        with urlopen(auth, timeout=30) as response:
+            token = json.load(response)["token"]
+        if not isinstance(token, str) or not token:
+            raise ValueError
+        headers = {"Authorization": f"Bearer {token}"}
+        request = Request(f"{root}/manifests/{version}", headers=headers)
+        # Recognize existing single-platform images too, even though this workflow pushes an index.
+        request.add_header("Accept", "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+                           "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
+        try:
+            with urlopen(request, timeout=30) as response:
+                digest = response.headers["Docker-Content-Digest"]
+                if response.status != 200 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                    raise ValueError
+                return digest
+        except HTTPError as error:
+            if error.code != 404 or [item["code"] for item in json.load(error)["errors"]] != ["MANIFEST_UNKNOWN"]:
+                raise
+        with urlopen(Request(f"{root}/tags/list?n=1", headers=headers), timeout=30) as response:
+            listing = json.load(response)
+            if (response.status != 200 or listing["name"] != image or
+                    not isinstance(listing["tags"], list) or version in listing["tags"]):
+                raise ValueError
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit("Cannot verify Docker version. Reconcile before retrying. For a known push rerun only publish.") from None
 
 
 def run(phase):
@@ -91,11 +116,13 @@ def run(phase):
     tag = f"v{version}"
     prerelease = "-rc." in version
     url = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+    remote = image_digest(env["IMAGE_NAME"], version)
     if phase == "publish":
         digest, converter = env["DIGEST"], env["CONVERTER"]
         if not re.fullmatch(r"[a-f0-9]{64}", converter):
             raise SystemExit("Missing or invalid converter checksum.")
-        verify_image(f"{env['IMAGE_NAME']}:{version}", digest)
+        if remote != digest:
+            raise SystemExit("Published image missing or digest mismatch.")
     elif phase != "check":
         raise SystemExit("Expected check or publish.")
     notes = release_notes(tag, sha, url)
@@ -104,6 +131,12 @@ def run(phase):
     if not tagged and (env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or env["CREATE_TAG"] != "true"):
         raise SystemExit("Missing release tag. Only an explicitly authorized manual release can create it.")
     if phase == "check":
+        if exists and not remote:
+            raise SystemExit("The published release is missing its Docker version.")
+        if remote and not exists:
+            raise SystemExit("Docker version already exists. Reconcile or rerun only publish in the original run.")
+        if exists:
+            print("Matching release and Docker version exist. Leaving both unchanged.")
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print(f"push={str(not exists).lower()}", file=output)
             print(f"missing={str(not tagged).lower()}", file=output)
