@@ -947,6 +947,7 @@ def test_picker_maps_folder_rules_and_ignores_late_discovery(imap_settings, conf
                 first,
             )
             expect(dialog).to_be_hidden()
+            expect(page.locator("#folder-roles-dialog")).to_be_empty()
             browser.close()
     finally:
         release.set()

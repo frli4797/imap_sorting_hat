@@ -42,6 +42,9 @@ export function createFolderTree(list, changeRules) {
   const dialog = document.createElement("dialog");
   dialog.id = "folder-roles-dialog";
   dialog.setAttribute("aria-labelledby", "folder-roles-title");
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) dialog.replaceChildren();
+  });
   list.after(dialog);
 
   /** Stage changes for one folder until Apply rules is pressed. */
@@ -164,6 +167,7 @@ export function createFolderTree(list, changeRules) {
   /** Discard transient role choices when the tree is replaced. */
   function render(folders, current = false) {
     if (dialog.open) dialog.close();
+    dialog.replaceChildren();
     rows = [];
     nodes = new Set();
     const showEffective = current && folders.every(({ effective }) =>
