@@ -742,7 +742,7 @@ def test_training_request_isolation_and_supersession(tmp_path, monkeypatch):
         assert db.execute("SELECT id FROM training_requests").fetchall() == [(request["id"],)]
 
 
-@pytest.mark.parametrize("outcome", ["published", "stale_inputs", "publication_failed", "insufficient_examples"])
+@pytest.mark.parametrize("outcome", ["published", "stale_inputs", "arrivals", "publication_failed", "insufficient_examples"])
 def test_claimed_training_attempt(tmp_path, monkeypatch, capsys, outcome):
     """One due fit covers a ready request, with no success on rejection or rollback."""
     from ish import account_training
@@ -779,13 +779,17 @@ def test_claimed_training_attempt(tmp_path, monkeypatch, capsys, outcome):
         if outcome == "stale_inputs":
             with registry._connect() as db:
                 db.execute("DELETE FROM generated_training_vectors")
+        if outcome == "arrivals":
+            with registry._connect() as db:
+                db.execute("UPDATE index_coverage SET high_water=high_water+1")
         return evaluate(*data)
 
     monkeypatch.setattr(account_training, "_evaluate", during_fit)
     report = AccountTraining(*args, clock=lambda: first["published_at"] + (86400 if outcome == "published" else 1)).run()
-    assert report["status"] == outcome
+    expected = "stale_inputs" if outcome == "arrivals" else outcome
+    assert report["status"] == expected
     result = training_status(*args)
-    assert result["status"] == outcome and result["finished_at"]
+    assert result["status"] == expected and result["finished_at"]
     assert attempts == ([] if outcome == "insufficient_examples" else [request["id"]])
     if outcome == "insufficient_examples":
         assert result["assessment"][DESTINATIONS[0]]["reason"] == "missing_vectors"

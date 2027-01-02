@@ -1192,6 +1192,23 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
         page.evaluate("window.scrollTo(0, 0)")
         edit.click()
         expect(host).to_be_focused()
+        expect(feedback).to_contain_text("Waiting for the indexer")
+
+        def completed(route):
+            """Supply one terminal assessment without replacing the open Preview's model."""
+            result = route.fetch().json()
+            result.update(status="published", finished_at=time.time(), assessment={
+                "Work": dict(reason=None, eligible=20, groups=14, missing_vectors=0),
+                "New folder": dict(reason="insufficient_messages", eligible=2, groups=2, missing_vectors=3),
+            })
+            route.fulfill(json=result)
+
+        page.route("**/training", completed)
+        page.get_by_role("button", name="Refresh status").click()
+        expect(feedback).to_contain_text("Refresh Preview")
+        expect(page.locator("#training-folders dt")).to_have_text(["Work", "New folder"])
+        expect(page.locator("#training-folders dd")).to_contain_text(["Included", "Deferred (insufficient messages)"])
+        expect(train).to_be_enabled()
         back.click()
         expect(dialog).to_be_hidden()
         expect(box).to_be_focused()

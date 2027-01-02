@@ -343,6 +343,9 @@ class AccountTraining:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != starting:
                     return dict(report, status="stale_inputs")
+                # Arrivals can advance during fitting without changing a single training example.
+                if request and training_requests.readiness(db, index, scope.revision) != "pending":
+                    return dict(report, status="stale_inputs")
                 report.update(status="published", published_at=self.clock())
                 preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
                 if changing:
