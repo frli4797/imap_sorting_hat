@@ -454,6 +454,20 @@ Apply this rule to fitting, calibration, threshold selection and final evaluatio
 Use the same held-out messages across candidates. Keep threshold selection separate from final evaluation.
 Otherwise repeated text or threshold tuning can inflate the reported results.
 
+### Request one offline fit from Account details
+
+**Accepted after RC5.** Give the owner a durable request so closing the editor or restarting the trainer cannot lose the action.
+Keep one latest request and its assessment per owner and account. Use a request ID to reject late repeats.
+Bind the request to the mailbox and saved revision. A settings change supersedes it.
+Keep request times and outcome separate from the latest publication because scheduled training can run independently.
+
+Use the existing training lock and offline poller. Wait for index discovery under the saved revision
+and known destination arrivals. Historical gaps and unfinished embedding checks must not prevent a fit
+with available verified examples. Keep all [destination and replacement rules](#select-destinations-for-each-training-run).
+A ready request and due schedule share one fit. A waiting request leaves the ordinary schedule in effect.
+An interrupted claim can resume under the lock. Commit success together with publication so restart cannot repeat it.
+No credentials, mailbox work, paid requests or permission changes belong to this action.
+
 ### Supplement small training sets from history
 
 **Accepted design.** Recalculate the base and supplements on each offline run within one owner, account and mailbox binding.

@@ -101,6 +101,31 @@ limit. Neither fetches messages or calls OpenAI.
 the [dry-run worker](usage.md#run-an-account-worker) are operator CLI commands.
 Embedding key rotation advances the revision and invalidates earlier proposals.
 
+## Request offline training
+
+For an imported account, read `GET /v1/accounts/{id}/training`.
+Send `POST` to the same path with the saved IMAP `revision` and the last request `id` as `previous`.
+Use `null` for the first request. The usual authentication and same-origin rules apply.
+
+```json
+{"revision":"<saved revision>","previous":null}
+```
+
+A 202 response acknowledges the request. Repeated submissions while pending or running share the same request.
+A stale revision or a late repeat after completion returns 409. Reload status before submitting another request.
+
+- `status` starts at `idle`. A request can be `awaiting_discovery`, `awaiting_index`, `pending` or `running`.
+  Running means the trainer claimed the request. It can resume after interruption.
+- `requested_at`, `finished_at` and the separate `last_publication` use Unix seconds.
+  The publication time applies to the mailbox and does not guarantee current compatibility.
+- Terminal results include `published`, `insufficient_examples`, `stale_inputs`, `fit_failed` and `publication_failed`.
+  `assessment` maps destination names to that attempt's counts and deferral reasons when available.
+  `superseded` hides results for earlier settings or a different mailbox.
+- After discovery, GET includes current counts of oversized gaps (`gaps`), incomplete folder sweeps
+  (`incomplete`) and outstanding embedding checks (`queued`). A zero queue does not prove complete coverage.
+
+See [Retrain after changing folders](accounts.md#retrain-after-changing-folders) for recovery.
+
 ## Sorting preview
 
 Send `POST /v1/accounts/{id}/sorting-preview` with `{}` for an imported account.

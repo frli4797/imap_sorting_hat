@@ -192,7 +192,7 @@ Build on the [existing account controls and Preview](accounts.md).
    Support simulation for read or previously filed mail.
 5. **Correct historical labels.** Let users [review individual messages or groups and undo changes](architecture-decisions.md#change-historical-labels-without-moving-mail), including mail retained only in ISH.
    Show which corrections the latest model used and why it excluded others.
-6. **Manage background work.** Provide separate controls to refresh the index, retrain and regenerate embeddings.
+6. **Manage background work.** Add index refresh and embedding regeneration alongside [Retrain now](accounts.md#retrain-after-changing-folders).
    Show the scope and potential charges before confirmation. Report progress and failures after the browser reopens.
 7. **Review statistics and sorting history.** Show runs, moves, skips, corrections and uncertain outcomes by account and folder.
    Show evaluation precision, recall and automatic coverage separately. Compare current and historical example counts.

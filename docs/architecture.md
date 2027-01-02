@@ -148,6 +148,11 @@ It uses current indexed destinations and verified vectors for the selected embed
 Corrections retire individual indexed labels. They preserve independent labels and retained import records.
 Verified manual moves can label the indexed source observation with the selected folder.
 The [manual feedback decision](architecture-decisions.md#learn-from-confirmed-manual-moves) defines the required evidence.
+The [request service](../src/ish/training_requests.py) stores the latest owner request and result per account.
+The API checks the saved revision. The offline poller claims ready requests under the existing training lock.
+The first request adds an optional table to the registry. The API reads status without loading classifier code.
+See [requesting one fit](architecture-decisions.md#request-one-offline-fit-from-account-details).
+
 The [training set builder](../src/ish/training_corpus.py) separates current observations and protected human decisions from history.
 It keeps observations with the same formatted input in one partition, even if their labels differ.
 

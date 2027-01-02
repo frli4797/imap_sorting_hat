@@ -1145,10 +1145,26 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
             expect(back).to_be_in_viewport()
             expect(host).to_be_focused()
             expect(rows).to_have_count(0)
+            train = page.get_by_role("button", name="Retrain now")
+            feedback = page.locator("#training-status")
+            if width == 390:
+                expect(train).to_be_enabled()
+            else:
+                expect(feedback).to_contain_text("Waiting for the indexer")
+                expect(train).to_be_disabled()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             dry_run = page.get_by_label("Dry-run mode")
             if width == 768:
                 dry_run.uncheck()
             else:
+                password.fill("synthetic-draft")
+            expect(train).to_be_disabled()
+            expect(page.locator("#training-edits")).to_be_visible()
+            if width == 390:
+                password.fill("")
+                train.click()
+                expect(feedback).to_contain_text("Waiting for the indexer")
+                expect(train).to_be_disabled()
                 password.fill("synthetic-draft")
             exit_button.click()
             expect(dialog).to_be_visible()
@@ -1176,6 +1192,23 @@ def test_picker_returns_to_current_preview_from_account_details(approval_fixture
         page.evaluate("window.scrollTo(0, 0)")
         edit.click()
         expect(host).to_be_focused()
+        expect(feedback).to_contain_text("Waiting for the indexer")
+
+        def completed(route):
+            """Supply one terminal assessment without replacing the open Preview's model."""
+            result = route.fetch().json()
+            result.update(status="published", finished_at=time.time(), assessment={
+                "Work": dict(reason=None, eligible=20, groups=14, missing_vectors=0),
+                "New folder": dict(reason="insufficient_messages", eligible=2, groups=2, missing_vectors=3),
+            })
+            route.fulfill(json=result)
+
+        page.route("**/training", completed)
+        page.get_by_role("button", name="Refresh status").click()
+        expect(feedback).to_contain_text("Refresh Preview")
+        expect(page.locator("#training-folders dt")).to_have_text(["Work", "New folder"])
+        expect(page.locator("#training-folders dd")).to_contain_text(["Included", "Deferred (insufficient messages)"])
+        expect(train).to_be_enabled()
         back.click()
         expect(dialog).to_be_hidden()
         expect(box).to_be_focused()

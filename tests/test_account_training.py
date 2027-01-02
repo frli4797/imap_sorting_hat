@@ -665,3 +665,133 @@ def test_only_eligible_observations_can_reserve_or_conflict_with_imports(tmp_pat
     assert report["destination_assessment"][sparse]["reason"] == "insufficient_messages"
     assert report["excluded"]["old_generation"] == 2
     assert report["excluded"]["ineligible_destination"] == 2
+
+
+def test_request_saved_training(tmp_path, monkeypatch, capsys):
+    """An owner can request one isolated fit and see real results across restarts."""
+    from ish.account_api import create_app
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    service = AccountTraining(registry, "owner", account)
+    client = create_app(registry.path, secure_cookie=False).test_client()
+    path = f"/v1/accounts/{account}/training"
+    auth = {"Authorization": "Bearer " + registry.issue_token("owner")}
+    revision = service.config.resolve("owner", account).revision
+    payload = dict(revision=revision, previous=None)
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=auth).json["status"] == "idle"
+    queue = client.post(path, headers=auth, json=payload)
+    assert queue.status_code == 202
+    assert queue.json["status"] == "awaiting_discovery"
+    assert client.post(path, headers=auth, json=payload).json == queue.json
+    # A waiting request is separate from the ordinary schedule.
+    first = service.run()
+    assert first["status"] == "published"
+    assert client.get(path, headers=auth).json["status"] == "awaiting_discovery"
+    with registry._connect() as db:
+        db.execute("UPDATE index_scopes SET proof_revision=?", (revision,))
+        db.execute("INSERT INTO index_coverage (scope, folder, validity, high_water) "
+                   "SELECT scope, name, validity, newest+1 FROM index_folders")
+    assert service.run()["status"] == "not_due"
+    assert client.get(path, headers=auth).json["status"] == "awaiting_index"
+    with registry._connect() as db:
+        db.execute("UPDATE index_coverage SET high_water=high_water-1")
+        db.execute("INSERT INTO index_gaps SELECT scope, name, validity, 500 FROM index_folders LIMIT 1")
+    assert client.get(path, headers=auth).json["status"] == "pending"
+    restart = AccountTraining(type(registry)(registry.path), "owner", account)
+    published = restart.run()
+    assert published["status"] == "published" and published["publication"] != first["publication"]
+    result = client.get(path, headers=auth).json
+    assert result["status"] == "published" and result["gaps"] == 1
+    assert result["assessment"] == published["destination_assessment"]
+    assert result["last_publication"] == result["finished_at"] == published["published_at"]
+    assert client.post(path, headers=auth, json=payload).status_code == 409
+    assert service.run()["status"] == "not_due"
+    # A later publication cannot silently replace the saved request result.
+    later = service.run(force=True)
+    after = client.get(path, headers=auth).json
+    assert after["last_publication"] == later["published_at"] > result["finished_at"]
+    assert after["finished_at"] == result["finished_at"]
+    assert client.post(path, headers=auth, json=dict(payload, previous=result["id"])).json["id"] != result["id"]
+
+
+def test_training_request_isolation_and_supersession(tmp_path, monkeypatch):
+    """Reject stale forms, wrong owners and cross-origin sends."""
+    from ish.account_api import create_app
+    from ish.account_configuration import AccountConfigurationService
+
+    registry, account = register_index_account(tmp_path, monkeypatch)
+    _, foreign = register_index_account(tmp_path, monkeypatch, owner="other")
+    client = create_app(registry.path, secure_cookie=False).test_client()
+    path = f"/v1/accounts/{account}/training"
+    auth = {"Authorization": "Bearer " + registry.issue_token("owner")}
+    assert client.post("/session", headers=auth).status_code == 204
+    assert client.get(path.replace(account, foreign)).status_code == 404
+    assert client.post(path.replace(account, foreign), headers=auth, json={}).status_code == 404
+    revision = client.get(path).json["revision"]
+    form = dict(revision=revision, previous=None)
+    assert client.post(path, json=form).status_code == 403
+    assert client.post(path, headers=auth, json=dict(form, force=True)).status_code == 409
+    request = client.post(path, headers={"Origin": "http://localhost"}, json=form).json
+    assert request["status"] == "awaiting_discovery"
+    AccountConfigurationService(registry).update("owner", account, revision, dict(dry_run=True))
+    assert client.get(path).json["status"] == "superseded"
+    assert client.post(path, headers=auth, json=form).status_code == 409
+    with registry._connect() as db:
+        assert db.execute("SELECT id FROM training_requests").fetchall() == [(request["id"],)]
+
+
+@pytest.mark.parametrize("outcome", ["published", "stale_inputs", "arrivals", "publication_failed", "insufficient_examples"])
+def test_claimed_training_attempt(tmp_path, monkeypatch, capsys, outcome):
+    """One due fit covers a ready request, with no success on rejection or rollback."""
+    from ish import account_training
+    from ish.account_training import AccountTraining
+    from ish.training_requests import training_status
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    args = registry, "owner", account
+    service = AccountTraining(*args)
+    first = service.run()
+    revision = service.config.resolve("owner", account).revision
+    with registry._connect() as db:
+        db.execute("UPDATE index_scopes SET proof_revision=?", (revision,))
+        db.execute("INSERT INTO index_coverage (scope, folder, validity, high_water) "
+                   "SELECT scope, name, validity, newest FROM index_folders")
+        if outcome == "insufficient_examples":
+            db.execute("DELETE FROM generated_training_vectors")
+    form = dict(revision=revision, previous=None)
+    request = training_status(*args, form)
+    with registry._connect() as db:
+        # Simulate interruption after claiming and before publishing.
+        db.execute("UPDATE training_requests SET status='running'")
+        if outcome == "publication_failed":
+            db.execute("""CREATE TRIGGER reject_completion BEFORE UPDATE ON training_requests
+                          WHEN NEW.status='published' BEGIN SELECT RAISE(ABORT, 'failure'); END""")
+    evaluate = account_training._evaluate
+    attempts = []
+
+    def during_fit(*data):
+        """Check concurrency while fitting without a registry writer lock."""
+        attempts.append(training_status(*args, form)["id"])
+        assert training_status(*args)["status"] == "running"
+        assert AccountTraining(*args).run()["status"] == "training_busy"
+        if outcome == "stale_inputs":
+            with registry._connect() as db:
+                db.execute("DELETE FROM generated_training_vectors")
+        if outcome == "arrivals":
+            with registry._connect() as db:
+                db.execute("UPDATE index_coverage SET high_water=high_water+1")
+        return evaluate(*data)
+
+    monkeypatch.setattr(account_training, "_evaluate", during_fit)
+    report = AccountTraining(*args, clock=lambda: first["published_at"] + (86400 if outcome == "published" else 1)).run()
+    expected = "stale_inputs" if outcome == "arrivals" else outcome
+    assert report["status"] == expected
+    result = training_status(*args)
+    assert result["status"] == expected and result["finished_at"]
+    assert attempts == ([] if outcome == "insufficient_examples" else [request["id"]])
+    if outcome == "insufficient_examples":
+        assert result["assessment"][DESTINATIONS[0]]["reason"] == "missing_vectors"
+    assert service.report() == (report if outcome == "published" else first)
+    assert service.run()["status"] == "not_due"

@@ -253,6 +253,10 @@ Training uses the latest indexed destinations for the account's destination and 
 It works with an empty inbox.
 The training process uses only the registry. It requires no YAML file, IMAP connection or provider key.
 
+With the indexer and training poller running, owners can [request a fit in Account details](accounts.md#retrain-after-changing-folders).
+The poller checks pending requests every minute, including before the daily run is due.
+Requests arriving after a fit starts wait for the next poll. The CLI `once` command runs independently.
+
 1. [Index the imported account](#index-an-imported-account).
 2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
 3. Check that at least two destinations have ten eligible base messages and two distinct inputs each.

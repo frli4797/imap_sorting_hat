@@ -104,6 +104,25 @@ The API uses these settings for previews and moves. The
 Accounts with [YAML fallback](migration.md#return-to-legacy-imap-settings) still need
 the file for embeddings and thresholds. The standalone sorter reads its own YAML.
 
+## Retrain after changing folders
+
+1. Save your changes in **Account details**. Give the indexer time to process the new folders.
+2. Select **Retrain now** under the folder rules. The imported account uses available offline examples.
+   This action cannot fetch mail, request embeddings or move messages.
+3. Choose **Refresh status** or reopen Account details. Check when you requested training and which folders qualified.
+   A folder needs ten eligible base examples and two distinct inputs. At least two folders must qualify.
+   For missing vectors or a split conflict, see [registry training](usage.md#train-a-registry-account-offline).
+4. After publication, refresh Preview before approving suggestions. A new model invalidates old suggestion approvals.
+
+The indexer must discover folders for the saved settings and catch up on known destination arrivals.
+**Refresh folders** only checks the editor rules. Historical scans, oversized messages and pending
+embedding checks can limit available examples without blocking the request.
+
+The offline trainer normally checks every minute. A request age cannot confirm that the trainer is still running.
+If the wait persists, ask the operator to check indexing and the training poller.
+A settings change supersedes the request. If inputs changed during fitting, let indexing settle and request training again.
+Only successful publication changes the daily due time. The last mailbox publication may belong to a separate run.
+
 ## Schedule automatic sorting
 
 These controls apply to imported accounts. Ask your operator to start the

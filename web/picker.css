@@ -103,7 +103,7 @@ button:disabled, select:disabled { opacity: 0.6; cursor: default; }
 #imap-settings #back-to-preview { margin: 0 0 0.75rem; }
 #status, #imap-settings p, #imap-settings dl { margin-block: 0.75rem; }
 #status:empty, #preview-status:empty, #move-status:empty, #move-results:empty, #imap-status:empty { display: none; }
-#imap-settings dt { font-weight: 650; }
+#imap-settings dt { font-weight: 650; overflow-wrap: anywhere; }
 #imap-settings dd { margin: 0 0 0.5rem; overflow-wrap: anywhere; }
 #account-id { font-family: ui-monospace, monospace; }
 #imap-form > label { margin-top: 0.75rem; }

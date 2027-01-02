@@ -34,6 +34,10 @@ export const accountApi = {
     return fetch(accountPath(id));
   },
 
+  training(id, payload, signal) {
+    return fetch(`${accountPath(id)}/training`, payload ? jsonRequest("POST", payload, signal) : { signal });
+  },
+
   preview(id, signal, after) {
     const query = new URLSearchParams({ include_review: "true" });
     if (after) query.set("after", after);

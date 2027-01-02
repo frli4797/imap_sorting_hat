@@ -12,6 +12,7 @@ from uuid import uuid4
 import joblib
 import numpy as np
 
+from . import training_requests
 from .account_configuration import AccountConfigurationService, ConfigurationError
 from .account_model_compatibility import compatible_manifest, manifest_for, publication_report
 from .embedding_compatibility import PROFILES
@@ -239,8 +240,20 @@ class AccountTraining:
             raise ValueError("Select an existing embedding profile.")
         self.config.authorize(self.owner, self.account)
         try:
-            with self.config.operation_lock("training", self.account):
-                return self._run(force, interval, candidate_profile)
+            with self.config.operation_lock("training", self.account), self.registry._connect() as db:
+                request = None
+                if not force and candidate_profile is None:
+                    request = training_requests.claim(db, self.registry, self.owner, self.account)
+                try:
+                    result = self._run(db, force or bool(request), interval, candidate_profile, request)
+                except sqlite3.Error:
+                    if not request:
+                        raise
+                    result = {"status": "training_storage_error"}
+                if request and result["status"] != "published":
+                    db.rollback()
+                    training_requests.finish(db, self.owner, self.account, request, result)
+                return result
         except ConfigurationError as exc:
             if exc.code != "configuration_busy":
                 raise
@@ -253,92 +266,99 @@ class AccountTraining:
         scope, index, settings = self._scope(db)
         return version, scope, index, settings
 
-    def _run(self, force, interval, candidate_profile):
+    def _run(self, db, force, interval, candidate_profile, request):
         """Fit outside a write transaction and reject changed training inputs."""
-        with self.registry._connect() as db:
-            version, scope, index, settings = self._read(db)
-            starting = scope
-            selection = scope.selection
-            if selection and selection.held:
-                return {"status": "embedding_upgrade_held"}
-            if scope.awaiting_discovery:
-                return {"status": "awaiting_folder_discovery" if self._compatible_report(db, scope)
-                        else "no_compatible_model"}
-            changing = candidate_profile is not None and selection and selection.profile not in (None, candidate_profile)
-            if changing:
-                scope = replace(scope, selection=selection._replace(profile=candidate_profile,
-                                                                  generation=selection.generation + 1))
-            saved = None if changing else self._compatible_report(db, scope)
-            if saved and not force:
-                due = saved["published_at"] + interval
-                if self.clock() < due:
-                    return {"status": "not_due", "next_at": due}
+        version, scope, index, settings = self._read(db)
+        if request and ((scope.binding, scope.revision) != request[1]
+                        or training_requests.readiness(db, index, scope.revision) != "pending"):
+            return {"status": "stale_inputs"}
+        starting = scope
+        selection = scope.selection
+        if selection and selection.held:
+            return {"status": "embedding_upgrade_held"}
+        if scope.awaiting_discovery:
+            return {"status": "awaiting_folder_discovery" if self._compatible_report(db, scope)
+                    else "no_compatible_model"}
+        changing = candidate_profile is not None and selection and selection.profile not in (None, candidate_profile)
+        if changing:
+            scope = replace(scope, selection=selection._replace(profile=candidate_profile,
+                                                              generation=selection.generation + 1))
+        saved = None if changing else self._compatible_report(db, scope)
+        if saved and not force:
+            due = saved["published_at"] + interval
+            if self.clock() < due:
+                return {"status": "not_due", "next_at": due}
 
-            corpus = collect(
-                db, self.owner, self.account, scope, index, settings,
-            )
+        corpus = collect(
+            db, self.owner, self.account, scope, index, settings,
+        )
+        db.rollback()
+        fit, held, included, assessment = _assess_destinations(scope, settings, corpus, saved)
+        report = dict(corpus.report, fit=0, held_out=0, destinations=sorted(included),
+                      destination_assessment=assessment, evaluation_method="base-input-groups-v2",
+                      prior_assessment="available" if any(
+                          value["previously_deferred"] is not None for value in assessment.values()
+                      ) else "unknown")
+        if not scope.selection or not scope.selection.profile:
+            return dict(report, status="inactive_profile")
+        if saved:
+            lost = set(saved["compatibility"]["destinations"]) - included
+            reasons = {assessment[folder]["reason"] for folder in lost}
+            if "split_conflict" in reasons:
+                return dict(report, status="established_split_conflict")
+            if reasons == {"temporary_absence"}:
+                return dict(report, status="established_temporary_absence")
+        if len(included) < 2:
+            return dict(report, status="insufficient_examples",
+                        eligible_by_folder={folder: value["eligible"] for folder, value in assessment.items()})
+        try:
+            report.update(_supplement(corpus, fit, included, assessment))
+            counts = {folder: assessment[folder]["fit"] + assessment[folder]["held_out"] for folder in included}
+            artifact, evaluation = _evaluate(corpus.vectors, corpus.labels, counts, fit, held)
+        except Exception:
+            # Model exceptions may include input data. Return only aggregate counts.
+            return dict(report, status="fit_failed")
+        # Recheck the complete candidate pool, including unused surplus, without a second split.
+        digest, corpus_report = corpus.digest, corpus.report
+        del corpus
+
+        # Continuous indexing and sorting can write during fitting. Recheck the
+        # effective corpus only if this connection observed another commit.
+        if db.execute("PRAGMA data_version").fetchone()[0] != version:
+            version, current, index, settings = self._read(db)
+            if current != starting:
+                return dict(report, status="stale_inputs")
+            fresh = collect(db, self.owner, self.account, scope, index, settings)
             db.rollback()
-            fit, held, included, assessment = _assess_destinations(scope, settings, corpus, saved)
-            report = dict(corpus.report, fit=0, held_out=0, destinations=sorted(included),
-                          destination_assessment=assessment, evaluation_method="base-input-groups-v2",
-                          prior_assessment="available" if any(
-                              value["previously_deferred"] is not None for value in assessment.values()
-                          ) else "unknown")
-            if not scope.selection or not scope.selection.profile:
-                return dict(report, status="inactive_profile")
-            if saved:
-                lost = set(saved["compatibility"]["destinations"]) - included
-                reasons = {assessment[folder]["reason"] for folder in lost}
-                if "split_conflict" in reasons:
-                    return dict(report, status="established_split_conflict")
-                if reasons == {"temporary_absence"}:
-                    return dict(report, status="established_temporary_absence")
-            if len(included) < 2:
-                return dict(report, status="insufficient_examples",
-                            eligible_by_folder={folder: value["eligible"] for folder, value in assessment.items()})
-            try:
-                report.update(_supplement(corpus, fit, included, assessment))
-                counts = {folder: assessment[folder]["fit"] + assessment[folder]["held_out"] for folder in included}
-                artifact, evaluation = _evaluate(corpus.vectors, corpus.labels, counts, fit, held)
-            except Exception:
-                # Model exceptions may include input data. Return only aggregate counts.
-                return dict(report, status="fit_failed")
-            # Recheck the complete candidate pool, including unused surplus, without a second split.
-            digest, corpus_report = corpus.digest, corpus.report
-            del corpus
+            if fresh.digest != digest or fresh.report != corpus_report:
+                return dict(report, status="stale_inputs")
 
-            # Continuous indexing and sorting can write during fitting. Recheck the
-            # effective corpus only if this connection observed another commit.
-            if db.execute("PRAGMA data_version").fetchone()[0] != version:
-                version, current, index, settings = self._read(db)
-                if current != starting:
+        published = replace(scope, destinations=tuple(sorted(included)),
+                            generations={folder: scope.generations[folder] for folder in sorted(included)})
+        report.update(evaluation, compatibility=manifest_for(published, self.owner, self.account), corpus_digest=digest,
+                      publication=str(uuid4()), artifact_digest=hashlib.sha256(artifact).hexdigest())
+        try:
+            # Coordinate the publication with native move dispatch, leaving the fit independent.
+            with self.config.write_lock(self.owner, self.account):
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != starting:
                     return dict(report, status="stale_inputs")
-                fresh = collect(db, self.owner, self.account, scope, index, settings)
-                db.rollback()
-                if fresh.digest != digest or fresh.report != corpus_report:
+                # Arrivals can advance during fitting without changing a single training example.
+                if request and training_requests.readiness(db, index, scope.revision) != "pending":
                     return dict(report, status="stale_inputs")
-
-            published = replace(scope, destinations=tuple(sorted(included)),
-                                generations={folder: scope.generations[folder] for folder in sorted(included)})
-            report.update(evaluation, compatibility=manifest_for(published, self.owner, self.account), corpus_digest=digest,
-                          publication=str(uuid4()), artifact_digest=hashlib.sha256(artifact).hexdigest())
-            try:
-                # Coordinate the publication with native move dispatch, leaving the fit independent.
-                with self.config.write_lock(self.owner, self.account):
-                    db.execute("BEGIN IMMEDIATE")
-                    if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != starting:
-                        return dict(report, status="stale_inputs")
-                    report.update(status="published", published_at=self.clock())
-                    preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
-                    if changing:
-                        set_profile(db, selection, candidate_profile)
-                    self._publish(db, scope.binding, artifact, report)
-                    db.commit()
-            except (sqlite3.Error, ConfigurationError):
-                db.rollback()
-                report.pop("published_at", None)
-                return dict(report, status="publication_failed")
-            return report
+                report.update(status="published", published_at=self.clock())
+                preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
+                if changing:
+                    set_profile(db, selection, candidate_profile)
+                self._publish(db, scope.binding, artifact, report)
+                if request:
+                    training_requests.finish(db, self.owner, self.account, request, report)
+                db.commit()
+        except (sqlite3.Error, ConfigurationError):
+            db.rollback()
+            report.pop("published_at", None)
+            return dict(report, status="publication_failed")
+        return report
 
     def _publish(self, db, binding, artifact, report):
         """Commit the model, compatibility, evaluation and schedule in one row."""

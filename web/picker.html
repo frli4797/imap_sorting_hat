@@ -97,6 +97,15 @@
           <button type="button" class="add-folder">Add ignored folder</button>
         </fieldset>
         </details>
+        <fieldset id="training" hidden>
+          <legend>Training</legend>
+          <p>Use saved folder rules and available offline examples. No mail is fetched or moved.</p>
+          <button type="button" id="retrain" disabled>Retrain now</button>
+          <button type="button" id="refresh-training">Refresh status</button>
+          <p id="training-edits" hidden>Save or discard your edits before retraining.</p>
+          <p id="training-status" role="status"></p>
+          <dl id="training-folders"></dl>
+        </fieldset>
         <button type="button" id="test-imap">Test IMAP login</button>
         <button type="button" id="save-imap">Save IMAP settings</button>
         <button type="button" id="rollback-imap" hidden>Return to legacy settings</button>

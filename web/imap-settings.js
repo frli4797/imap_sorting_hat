@@ -50,12 +50,103 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   let snapshot = null;
   let savedDraft = null;
   let editedIdentity = null;
+  const training = document.querySelector("#training");
+  const retrain = document.querySelector("#retrain");
+  const refresh = document.querySelector("#refresh-training");
+  const trainingStatus = document.querySelector("#training-status");
+  const folders = document.querySelector("#training-folders");
+  let latest = null;
+  let checking = null;
+
+  /** Refresh controls after both typed and tree-driven edits. */
+  function trainingControls() {
+    const dirty = password.value || (snapshot && savedDraft !== draft());
+    document.querySelector("#training-edits").hidden = !dirty;
+    refresh.disabled = Boolean(active || checking);
+    retrain.disabled = Boolean(refresh.disabled || dirty || !latest || latest.requested_at && !latest.finished_at);
+  }
+
+  /** Keep attempt results separate from the most recent publication for this mailbox. */
+  function showTraining(result) {
+    const date = (time) => new Date(time * 1000).toLocaleString();
+    const messages = {
+      idle: "No retraining requested.", superseded: "Settings changed. Request again for the saved settings.",
+      pending: "Waiting for the offline trainer. It normally checks every minute. If the wait persists, ask the operator to check the trainer.",
+      running: "Trainer started. Refresh to check completion.",
+      awaiting_discovery: "Waiting for the indexer to discover folders with the saved settings.",
+      awaiting_index: "Waiting for the indexer to catch up with destination folders.",
+      stale_inputs: "Training inputs changed. Request again after indexing settles.",
+      published: "Model published. Refresh Preview before approving suggestions.",
+    };
+    const failed = ["fit_failed", "publication_failed", "training_storage_error"].includes(result.status);
+    const lines = [messages[result.status] ||
+      `${failed ? "Training failed" : "Deferred"} (${result.status.replaceAll("_", " ")}).`];
+    if (result.requested_at) {
+      const age = Math.max(0, Math.floor((Date.now() / 1000 - result.requested_at) / 60));
+      lines.push(`Requested ${date(result.requested_at)} (${age} min ago).`);
+    }
+    if (result.finished_at) lines.push(`Finished ${date(result.finished_at)}.`);
+    if (result.last_publication) lines.push(`Last mailbox publication ${date(result.last_publication)}.`);
+    if (result.gaps != null) lines.push(`Current index: ${result.incomplete} incomplete folders, ${result.gaps} oversized messages, ${result.queued} embedding checks queued.`);
+    trainingStatus.textContent = lines.join(" ");
+    for (const [name, row] of Object.entries(result.assessment || {})) {
+      const term = document.createElement("dt");
+      const info = document.createElement("dd");
+      term.textContent = name;
+      const decision = row.reason ? `Deferred (${row.reason.replaceAll("_", " ")})`
+        : result.status === "published" ? "Included" : "Qualified";
+      info.textContent = `${decision}. ${row.eligible} eligible, ${row.groups} distinct inputs, ${row.missing_vectors} missing vectors, ${(row.indexed_supplements || 0) + (row.retained_supplements || 0)} supplements.`;
+      folders.append(term, info);
+    }
+  }
+
+  /** A closed or replaced editor must never display another account's result. */
+  async function checkTraining(submit = false) {
+    if (!snapshot?.imported || (submit && (retrain.disabled || password.value || draft() !== savedDraft))) return;
+    const payload = submit ? { revision: snapshot.revision, previous: latest.id } : null;
+    checking?.abort();
+    const controller = new AbortController();
+    checking = controller;
+    trainingControls();
+    folders.replaceChildren();
+    trainingStatus.textContent = "Checking training…";
+    try {
+      const response = await accountApi.training(account, payload, controller.signal);
+      if (checking !== controller) return;
+      if (response.status === 401) return onSessionExpired();
+      const result = await response.json();
+      if (checking !== controller) return;
+      if (!response.ok || snapshot.revision !== result.revision) {
+        latest = null;
+        trainingStatus.textContent = result.error || "Settings changed. Reopen Account details.";
+      } else {
+        latest = result;
+        showTraining(result);
+      }
+    } catch {
+      if (checking === controller) {
+        latest = null;
+        trainingStatus.textContent = "Training status unavailable. Refresh to check.";
+      }
+    } finally {
+      if (checking === controller) {
+        checking = null;
+        trainingControls();
+      }
+    }
+  }
+
+  form.addEventListener("input", trainingControls);
+  form.addEventListener("change", trainingControls);
+  retrain.addEventListener("click", () => checkTraining(true));
+  refresh.addEventListener("click", () => checkTraining());
 
   /** Disable form actions during requests and keep the editor open while saving. */
   function setBusy(busy, saving = false) {
     for (const control of form.querySelectorAll("input, button, select")) control.disabled = busy;
     edit.disabled = back.disabled = cancelEdits.disabled = saving;
     if (!busy) updateAutomaticControl();
+    trainingControls();
   }
 
   function clearDiscovery() {
@@ -75,6 +166,7 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   }
 
   function rulesEdited() {
+    trainingControls();
     if (discoveries.hidden) return;
     clearEffective();
     updateRules();
@@ -127,6 +219,10 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
   function reset() {
     active?.abort();
     active = null;
+    checking?.abort();
+    checking = latest = null;
+    trainingStatus.textContent = "";
+    folders.replaceChildren();
     snapshot = null;
     savedDraft = null;
     editedIdentity = null;
@@ -223,6 +319,8 @@ export function createImapSettings({ onSessionExpired, onSave, onVisibilityChang
     if (keepTree) rulesEdited();
     savedDraft = draft();
     form.hidden = false;
+    training.hidden = !settings.imported;
+    checkTraining();
   }
 
   /** Read IMAP settings as accepted by the account API, excluding the password. */
