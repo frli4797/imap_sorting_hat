@@ -12,6 +12,7 @@ Use the [architecture overview](docs/architecture.md) for current behavior and t
   Significant changes always require independent Architect and Enterprise Architect approval before implementation and again before merge.
   Preserve required QA and checks. Obtain every required verdict on the exact final revision.
   Run independent reviews in parallel when practical. Reviewers must not delegate.
+- For every UX or UI change, [obtain explicit human maintainer approval](docs/codex-playbook.md#independent-reviews) of a preview or mockup before merge.
 - Follow the [architecture review roles](docs/architecture-decisions.md#architecture-review-roles).
   The Enterprise Architect reviews decisions with the maintainer and sends recommendations to the Architect.
   In this role, edit only documentation and agent guidance.
