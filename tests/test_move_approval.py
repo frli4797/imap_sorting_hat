@@ -144,9 +144,10 @@ def test_versioned_suggestion_feedback_and_competing_dispatch(approval_fixture, 
             assert applied.json["items"][0]["status"] == "applied"
     if outcome in ("new_approval", "same_choice"):
         assert b"\\Seen" in mailbox.folders[target][3].flags
-        with f.registry._connect(read_only=True) as db:
+        with f.registry._connect() as db:
             scope, index, config = resolve_scope(db, f.registry, "alice", account)
-            _, _, _, _, report, _ = collect(db, "alice", account, scope, index, config)
+            db.execute("UPDATE index_observations SET absent=2 WHERE scope=? AND folder='INBOX' AND uid=?", (index, uid))
+            report = collect(db, "alice", account, scope, index, config).report
         assert report["eligible_by_source"] == {"manual_filing": 1}
     else:
         assert not any(row.state == "manual_filing" for row in indexed_examples(f.registry, "alice", account))

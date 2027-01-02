@@ -21,6 +21,9 @@ from .model_training import balanced_forest
 from .registry_embeddings import set_profile
 from .training_corpus import collect, resolve_scope
 
+MIN_MESSAGES = 10
+MIN_GROUPS = 2
+FIT_TARGET = 200
 DEFAULT_INTERVAL = 24 * 60 * 60
 
 _SCHEMA = """CREATE TABLE IF NOT EXISTS account_training_models (
@@ -82,8 +85,9 @@ def _partition(labels, inputs, eligible, established, deferred):
     return fit, held, included
 
 
-def _assess_destinations(scope, settings, labels, inputs, missing, saved):
+def _assess_destinations(scope, settings, corpus, saved):
     """Report each destination and compare only against a scoped published assessment."""
+    labels, inputs, missing = corpus.labels, corpus.inputs, corpus.missing
     counts = Counter(labels)
     groups = defaultdict(set)
     for label, group in zip(labels, inputs, strict=True):
@@ -104,15 +108,19 @@ def _assess_destinations(scope, settings, labels, inputs, missing, saved):
         reason = None
         if type(validity) is not int or not 1 <= validity < 2 ** 32:
             reason = "unverified_identity"
-        elif count < 10:
-            reason = "missing_vectors" if count + missing[folder] >= 10 else "insufficient_messages"
-        elif distinct < 2:
+        elif count < MIN_MESSAGES:
+            reason = "missing_vectors" if count + missing[folder] >= MIN_MESSAGES else "insufficient_messages"
+        elif distinct < MIN_GROUPS:
             reason = "insufficient_groups"
         else:
             eligible.add(folder)
             if previously_deferred:
                 deferred.add(folder)
-        assessments[folder] = dict(uidvalidity=validity, eligible=count, groups=distinct,
+        absent = corpus.temporary.get(folder, ())
+        if (reason in ("insufficient_messages", "missing_vectors", "insufficient_groups")
+                and count + len(absent) >= MIN_MESSAGES and len(groups[folder].union(absent)) >= MIN_GROUPS):
+            reason = "temporary_absence"
+        assessments[folder] = dict(uidvalidity=validity, eligible=count, groups=distinct, temporary_absence=len(absent),
                                    missing_vectors=missing[folder], reason=reason,
                                    previously_deferred=previously_deferred, fit=0, held_out=0)
     established = set(saved["compatibility"]["destinations"]) if saved else set()
@@ -127,6 +135,32 @@ def _assess_destinations(scope, settings, labels, inputs, missing, saved):
         )
         evidence.update(fit=fit_counts[folder], held_out=held_counts[folder])
     return fit, held, included, assessments
+
+
+def _supplement(corpus, fit, included, assessment):
+    """Append distinct fit-only vectors after freezing the base holdout."""
+    sources = Counter(corpus.report["eligible_by_source"])
+    excluded = Counter(corpus.report["excluded"])
+    for folder, candidates in corpus.history.items():
+        if folder not in included:
+            excluded["history_deferred"] += sum(map(len, candidates.values()))
+    for folder in sorted(included):
+        row = assessment[folder]
+        row["base_fit"] = row["fit"]
+        for source in ("indexed", "retained"):
+            candidates = corpus.history.get(folder, {}).get(source, ())
+            selected = candidates[:max(0, FIT_TARGET - row["fit"])]
+            if len(candidates) > len(selected):
+                excluded["history_surplus"] += len(candidates) - len(selected)
+            row[source + "_supplements"] = len(selected)
+            row["fit"] += len(selected)
+            if selected:
+                sources[source] += len(selected)
+                fit.extend(range(len(corpus.labels), len(corpus.labels) + len(selected)))
+                corpus.vectors.extend(selected)
+                corpus.labels.extend([folder] * len(selected))
+        row["unfilled"] = max(0, FIT_TARGET - row["fit"])
+    return dict(eligible=len(corpus.labels), eligible_by_source=dict(sources), excluded=dict(excluded))
 
 
 def _evaluate(vectors, labels, counts, fit, held_out):
@@ -240,31 +274,38 @@ class AccountTraining:
                 if self.clock() < due:
                     return {"status": "not_due", "next_at": due}
 
-            vectors, labels, inputs, missing, corpus_report, digest = collect(
+            corpus = collect(
                 db, self.owner, self.account, scope, index, settings,
             )
             db.rollback()
-            fit, held, included, assessment = _assess_destinations(scope, settings, labels, inputs, missing, saved)
-            report = dict(corpus_report, fit=0, held_out=0, destinations=sorted(included),
-                          destination_assessment=assessment, evaluation_method="exact-input-groups-v1",
+            fit, held, included, assessment = _assess_destinations(scope, settings, corpus, saved)
+            report = dict(corpus.report, fit=0, held_out=0, destinations=sorted(included),
+                          destination_assessment=assessment, evaluation_method="base-input-groups-v2",
                           prior_assessment="available" if any(
                               value["previously_deferred"] is not None for value in assessment.values()
                           ) else "unknown")
             if not scope.selection or not scope.selection.profile:
                 return dict(report, status="inactive_profile")
-            if saved and any(assessment[folder]["reason"] == "split_conflict"
-                             for folder in saved["compatibility"]["destinations"]):
-                return dict(report, status="established_split_conflict")
+            if saved:
+                lost = set(saved["compatibility"]["destinations"]) - included
+                reasons = {assessment[folder]["reason"] for folder in lost}
+                if "split_conflict" in reasons:
+                    return dict(report, status="established_split_conflict")
+                if reasons == {"temporary_absence"}:
+                    return dict(report, status="established_temporary_absence")
             if len(included) < 2:
                 return dict(report, status="insufficient_examples",
                             eligible_by_folder={folder: value["eligible"] for folder, value in assessment.items()})
             try:
-                counts = {folder: assessment[folder]["eligible"] for folder in included}
-                artifact, evaluation = _evaluate(vectors, labels, counts, fit, held)
+                report.update(_supplement(corpus, fit, included, assessment))
+                counts = {folder: assessment[folder]["fit"] + assessment[folder]["held_out"] for folder in included}
+                artifact, evaluation = _evaluate(corpus.vectors, corpus.labels, counts, fit, held)
             except Exception:
                 # Model exceptions may include input data. Return only aggregate counts.
                 return dict(report, status="fit_failed")
-            del vectors, labels
+            # Recheck the complete candidate pool, including unused surplus, without a second split.
+            digest, corpus_report = corpus.digest, corpus.report
+            del corpus
 
             # Continuous indexing and sorting can write during fitting. Recheck the
             # effective corpus only if this connection observed another commit.
@@ -272,9 +313,9 @@ class AccountTraining:
                 version, current, index, settings = self._read(db)
                 if current != starting:
                     return dict(report, status="stale_inputs")
-                *_, fresh_report, fresh_digest = collect(db, self.owner, self.account, scope, index, settings)
+                fresh = collect(db, self.owner, self.account, scope, index, settings)
                 db.rollback()
-                if fresh_digest != digest or fresh_report != corpus_report:
+                if fresh.digest != digest or fresh.report != corpus_report:
                     return dict(report, status="stale_inputs")
 
             published = replace(scope, destinations=tuple(sorted(included)),
