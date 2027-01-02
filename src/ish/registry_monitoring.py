@@ -29,13 +29,14 @@ _ISSUES = _PROVIDER | {"embedding_cache_invalid", "embedding_input_too_large", "
 _OUTCOMES = {"complete", "partial", "dry_run", "published", "index_pass_failed", "automatic_pass_failed",
              "awaiting_folder_discovery", "model_missing", "model_incompatible", "model_corrupt",
              "model_changed", "training_destinations_changed", "training_generation_changed",
-             "insufficient_examples", "established_split_conflict", "inactive_profile", "embedding_upgrade_held",
+             "insufficient_examples", "established_split_conflict", "established_temporary_absence", "inactive_profile", "embedding_upgrade_held",
              "fit_failed", "publication_failed", "stale_inputs", "training_busy", "training_storage_error",
              "configuration_busy", "configuration_changed", "configuration_invalid", "discovery_failed",
              "credential_unavailable", "deadline_exceeded", "mailbox_read_failed", "account_not_found"}
-_EXCLUSIONS = {"ambiguous", "retired", "ish_move", "uncertain_placement", "inactive_profile",
+_EXCLUSIONS = {"temporary_absence", "history_reserved", "history_duplicate", "history_conflict", "old_generation",
+               "history_deferred", "history_surplus", "ambiguous", "retired", "ish_move", "uncertain_placement", "inactive_profile",
                "incompatible_input", "ineligible_destination", "missing_label", "missing_vector"}
-_DEFERRALS = {"insufficient_groups", "insufficient_messages", "missing_vectors", "split_conflict", "unverified_identity"}
+_DEFERRALS = {"temporary_absence", "insufficient_groups", "insufficient_messages", "missing_vectors", "split_conflict", "unverified_identity"}
 _COUNTS = {"indexed", "examined", "proposed", "skipped", "messages_unavailable", "vectors_unavailable",
            "eligible", "fit", "held_out"}
 _PROGRESS = ("pending", "discovery_complete", "oversized_pending", "unreadable_pending")

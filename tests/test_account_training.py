@@ -115,7 +115,7 @@ def corpus(tmp_path, monkeypatch, capsys, historical, indexed, *, configure=None
     return registry, account, binding
 
 
-@pytest.mark.parametrize("historical,indexed", [(3400, 12599), (0, 36)],
+@pytest.mark.parametrize("historical,indexed", [(3400, 15999), (0, 36)],
                          ids=("capacity_16000_pre_split", "small_offline_corpus"))
 def test_fit_and_evaluate_offline(tmp_path, monkeypatch, capsys, historical, indexed):
     """Measure rows reaching the real forest fit and held-out evaluation."""
@@ -136,27 +136,29 @@ def test_fit_and_evaluate_offline(tmp_path, monkeypatch, capsys, historical, ind
     service = AccountTraining(registry, "owner", account)
     report = service.run(force=True)
     print(json.dumps(report, sort_keys=True))
-    eligible = historical + indexed + 4
+    eligible = indexed + 3
     assert report["status"] == "published"
     assert report["retained"] == historical + 2
     assert report["indexed"] == indexed + 6
-    assert report["excluded"] == {"missing_label": 1, "missing_vector": 2, "retired": 1}
+    expected = {"missing_label": 1, "missing_vector": 2, "retired": 1, "history_reserved": 1}
+    if historical:
+        expected["history_surplus"] = historical
+    assert report["excluded"] == expected
     assert report["eligible"] == eligible
     assert report["fit"] + report["held_out"] == eligible
     assert shapes == [(report["fit"], 1536)]
     assert report["eligible_by_source"] == {
-        "retained": historical + 1,
         "observed": indexed + 2,
         "manual_correction": 1,
     }
     assert sum(folder["fit"] for folder in report["folders"].values()) == report["fit"]
     assert sum(folder["held_out"] for folder in report["folders"].values()) == report["held_out"]
     assert set(report["folders"]) == set(DESTINATIONS if historical else DESTINATIONS[:2])
-    assert report["evaluation_method"] == "exact-input-groups-v1"
+    assert report["evaluation_method"] == "base-input-groups-v2"
     if historical:
         assert report["accuracy"] >= 0.95
         assert all(folder["recall"] >= 0.9 for folder in report["folders"].values())
-        assert (report["eligible"], report["fit"], report["held_out"]) == (16_003, 12_002, 4_001)
+        assert (report["eligible"], report["fit"], report["held_out"]) == (16_002, 12_002, 4_000)
     assert AccountTraining(registry, "owner", account).run()["status"] == "not_due"
 
 
@@ -210,7 +212,7 @@ def test_schedule_restart_and_failure_recovery(tmp_path, monkeypatch, capsys):
     assert restart.report() == second
 
 
-@pytest.mark.parametrize("change", ["corpus", "rebuild", "rebind"])
+@pytest.mark.parametrize("change", ["corpus", "rebuild", "rebind", "membership"])
 def test_changed_inputs_during_fit_are_not_published(tmp_path, monkeypatch, capsys, change):
     """Reject revised examples and remove access to incompatible publications."""
     from ish import account_training
@@ -218,6 +220,9 @@ def test_changed_inputs_during_fit_are_not_published(tmp_path, monkeypatch, caps
 
     registry, account, binding = corpus(tmp_path, monkeypatch, capsys, 0, 36)
     service = AccountTraining(registry, "owner", account)
+    if change == "membership":
+        with registry._connect() as db:
+            db.execute("UPDATE index_observations SET absent=2 WHERE uid=10")
     first = service.run()
     evaluate = account_training._evaluate
 
@@ -226,6 +231,10 @@ def test_changed_inputs_during_fit_are_not_published(tmp_path, monkeypatch, caps
             with registry._connect() as db:
                 db.execute("DELETE FROM generated_training_vectors WHERE input_digest=("
                            "SELECT input_digest FROM generated_training_vectors WHERE digest<>'invalid' LIMIT 1)")
+        elif change == "membership":
+            # Swap a base row and its same-folder supplement without changing any source counts.
+            with registry._connect() as db:
+                db.execute("UPDATE index_observations SET absent=2-absent WHERE uid IN (10,12)")
         elif change == "rebuild":
             update_embeddings(registry, "owner", account, binding, "rebuild")
         else:
@@ -237,7 +246,7 @@ def test_changed_inputs_during_fit_are_not_published(tmp_path, monkeypatch, caps
     assert service.run(force=True)["status"] == "stale_inputs"
     with registry._connect() as db:
         assert db.execute("SELECT report FROM account_training_models").fetchone() == (json.dumps(first),)
-    if change == "corpus":
+    if change in ("corpus", "membership"):
         assert service.report() == first
     else:
         assert service.report()["status"] == "no_compatible_model"
@@ -294,7 +303,7 @@ def test_overlapping_uids_and_ish_move_are_isolated(tmp_path, monkeypatch, capsy
     report = original.run()
     assert report["status"] == "published"
     assert report["excluded"]["ish_move"] == 1
-    assert report["eligible"] == 39
+    assert report["eligible"] == 38
 
 
 def test_cli_runs_without_yaml(tmp_path, monkeypatch, capsys):
@@ -311,7 +320,7 @@ def test_cli_runs_without_yaml(tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit) as result:
             main()
         assert result.value.code == 0
-        assert json.loads(capsys.readouterr().out)["eligible"] == 40
+        assert json.loads(capsys.readouterr().out)["eligible"] == 39
 
 
 def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, capsys):
@@ -333,12 +342,13 @@ def test_exact_embedding_inputs_only_enter_one_partition(tmp_path, monkeypatch, 
     service = AccountTraining(registry, "owner", account)
     with registry._connect(read_only=True) as db:
         scope, index, config = service._scope(db)
-        _, labels, groups, _, _, _ = collect(db, "owner", account, scope, index, config)
+        base = collect(db, "owner", account, scope, index, config)
+        labels, groups = base.labels, base.inputs
     assert any({label for label, key in zip(labels, groups) if key == group}
                >= {DESTINATIONS[1], DESTINATIONS[2]} for group in groups)
     report = service.run()
     assert report["status"] == "published"
-    assert report["eligible"] == 42
+    assert report["eligible"] == 41
     assert report["destination_assessment"][DESTINATIONS[2]]["eligible"] == 1
 
 
@@ -528,8 +538,8 @@ def test_unresolved_retained_states_never_supply_a_training_label(tmp_path, monk
     trainer = AccountTraining(registry, "owner", account)
     baseline = trainer.run(force=True)
     records = [row for row in message_library(registry, "owner", account)
-               if row.retained and row.state == "imported"][:3]
-    assert baseline["eligible_by_source"]["retained"] == 19
+               if row.retained and row.state == "imported" and row.message.body.startswith("Archive body")][:3]
+    assert baseline["eligible_by_source"]["retained"] == 18
     assert len(records) == 3 and all(record.label for record in records)
     states = ("unmapped", "not_destination", "ambiguous")
     with registry._connect() as db:
@@ -537,7 +547,121 @@ def test_unresolved_retained_states_never_supply_a_training_label(tmp_path, monk
                        ((state, record.key) for state, record in zip(states, records, strict=True)))
     checked = trainer.run(force=True)
     assert checked["status"] == "published"
-    assert checked["eligible_by_source"]["retained"] == 16
+    assert checked["eligible_by_source"]["retained"] == 15
     excluded = {row.state: row.label for row in message_library(registry, "owner", account)
                 if row.retained and row.state in states}
     assert excluded == dict.fromkeys(states)
+
+
+def test_supplement_after_split_keeps_holdout_and_prefers_index(tmp_path, monkeypatch, capsys):
+    """Use one verified input once, only for the fit of a qualifying folder."""
+    from ish import account_training
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 440, 36)
+    service = account_training.AccountTraining(registry, "owner", account)
+    first, second, empty = DESTINATIONS[:3]
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+        keys = [db.execute("SELECT hash FROM index_content WHERE json_extract(payload,'$[3]')=?",
+                           (f"Archive body {i}",)).fetchone()[0] for i in range(5)]
+        # Matching history, conflicting history, one absence, current and history-only folder.
+        db.executemany(_INSERT_OBSERVATION, [
+            (scope, first, 101, keys[0], 0, 2), (scope, first, 102, keys[1], 0, 2),
+            (scope, second, 103, keys[2], 0, 1), (scope, first, 104, keys[3], 0, 0),
+        ])
+        db.execute("UPDATE training_labels SET folder=? WHERE msg_hash=?", (empty, keys[4]))
+        db.execute("UPDATE index_observations SET absent=2 WHERE uid=2")
+    evaluate = account_training._evaluate
+    partitions = []
+
+    def inspect(vectors, labels, counts, fit, held):
+        partitions.append(([vectors[i].tobytes() for i in fit], [vectors[i].tobytes() for i in held]))
+        assert not set(partitions[-1][0]).intersection(partitions[-1][1])
+        return evaluate(vectors, labels, counts, fit, held)
+
+    monkeypatch.setattr(account_training, "_evaluate", inspect)
+    report = service.run(force=True)
+    assert report["status"] == "published" and report["fit"] == 400
+    assert report["eligible_by_source"]["manual_correction"] == 1
+    assert report["excluded"]["history_conflict"] == 2
+    assert report["excluded"]["history_reserved"] == 3
+    assert report["excluded"]["history_duplicate"] == 1
+    assert report["excluded"]["temporary_absence"] == 1
+    assert report["destination_assessment"][empty]["eligible"] == 0
+    assert report["destination_assessment"][empty]["reason"] == "insufficient_messages"
+    assert report["destination_assessment"][first]["indexed_supplements"] == 1
+    assert all(report["destination_assessment"][folder]["fit"] == 200 for folder in (first, second))
+    assert all(row["fit"] + row["held_out"] == row["eligible"] for row in report["folders"].values())
+    assert partitions[-1][0].count(vector(0, 0).tobytes()) == 1
+    assert service.run(force=True)["corpus_digest"] == report["corpus_digest"]
+    assert partitions[0] == partitions[1]
+    with registry._connect() as db:
+        db.execute("UPDATE training_labels SET state='unmapped'")
+    reduced = service.run(force=True)
+    assert reduced["held_out"] == report["held_out"] and partitions[0][1] == partitions[-1][1]
+    with registry._connect() as db:
+        db.execute("UPDATE index_folders SET validity=2 WHERE name=?", (first,))
+    changed = service.run(force=True)
+    assert changed["status"] == "insufficient_examples"
+    assert changed["excluded"]["old_generation"] > 0
+    assert service.report()["status"] == "no_compatible_model"
+
+
+@pytest.mark.parametrize("loss", ["minimum", "groups", "mixed"])
+def test_temporary_absence_protects_only_recoverable_established_classes(tmp_path, monkeypatch, capsys, loss):
+    """Protect the prior model only while restoring verified absences would suffice."""
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    folder = DESTINATIONS[2]
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+        a, b = [row[0] for row in db.execute(
+            "SELECT hash FROM index_observations WHERE folder=? ORDER BY uid LIMIT 2", (DESTINATIONS[0],),
+        )]
+        db.executemany(_INSERT_OBSERVATION, (
+            (scope, folder, uid, a if uid != 1 else b, 0, 0) for uid in range(1, 12 if loss == "groups" else 11)
+        ))
+    service = AccountTraining(registry, "owner", account)
+    original = service.run(force=True)
+    assert folder in original["destinations"]
+
+    def refresh(absent):
+        with registry._connect() as db:
+            db.execute("UPDATE index_observations SET absent=? WHERE folder=? AND uid=1", (absent, folder))
+            if loss == "mixed":
+                db.execute("UPDATE index_observations SET filing_eligible=0 WHERE folder=?", (DESTINATIONS[0],))
+        return AccountTraining(type(registry)(registry.path), "owner", account).run(force=True)
+
+    result = refresh(1)
+    if loss == "mixed":
+        assert result["status"] == "insufficient_examples"
+        return
+    assert result["status"] == "established_temporary_absence"
+    assert service.report() == original
+    assert refresh(0)["status"] == "published"
+    confirmed = refresh(2)
+    assert confirmed["status"] == "published" and folder not in confirmed["destinations"]
+
+
+def test_only_eligible_observations_can_reserve_or_conflict_with_imports(tmp_path, monkeypatch, capsys):
+    """Ignore stale generations and removed destinations before comparing exact inputs."""
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    target, _, stale, removed, sparse = DESTINATIONS[:5]
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+        for uid, (folder, absent) in enumerate(((stale, 0), (stale, 2), (removed, 0), (removed, 2),
+                                                (sparse, 0), (sparse, 1)), 1):
+            key, = db.execute("SELECT hash FROM index_content WHERE json_extract(payload,'$[3]')=?",
+                              (f"Archive body {uid * 2}",)).fetchone()
+            db.execute(_INSERT_OBSERVATION, (scope, folder, uid, key, 0, absent))
+        db.execute("UPDATE index_folders SET validity=2 WHERE name=?", (stale,))
+        db.execute("UPDATE index_folders SET listed=0 WHERE name=?", (removed,))
+    report = AccountTraining(registry, "owner", account).run(force=True)
+    # Of nine eligible imports, only the two in the sparse current generation are reserved.
+    assert report["destination_assessment"][target]["retained_supplements"] == 7
+    assert report["destination_assessment"][sparse]["reason"] == "insufficient_messages"
+    assert report["excluded"]["old_generation"] == 2
+    assert report["excluded"]["ineligible_destination"] == 2

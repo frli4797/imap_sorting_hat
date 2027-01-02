@@ -255,7 +255,7 @@ The training process uses only the registry. It requires no YAML file, IMAP conn
 
 1. [Index the imported account](#index-an-imported-account).
 2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
-3. Check that at least two destinations have ten eligible messages and two distinct inputs each.
+3. Check that at least two destinations have ten eligible base messages and two distinct inputs each.
 4. Run training as the registry owner.
 
 ```sh
@@ -275,9 +275,23 @@ After a fit or publication error, the previous model stays in the registry.
 The automatic sorter loads the latest compatible publication each pass.
 It can continue to use an earlier compatible model after a failed fit.
 
-Check `eligible_by_source` for retained, indexed and explicit correction counts.
+The base includes current indexed examples, verified manual filings and explicit corrections.
+History can [supplement the fit](architecture-decisions.md#supplement-small-training-sets-from-history) only after the trainer qualifies folders and sets aside evaluation examples.
+Only eligible evidence can block a matching historical input. This includes sparse folders and one verified absence.
+Removed destinations and earlier generations of ordinary observations cannot block it.
+The target is 200 fit examples per folder. Larger base sets keep all their fit examples.
+The new rules apply at the next successful training run. Existing compatible models stay available.
+
+For reports with `evaluation_method` set to `base-input-groups-v2`, check these fields.
+
+- See `eligible_by_source` for base counts and selected indexed or retained supplements.
+- Check `destination_assessment` for each folder's base count (`eligible`), input groups and deferral reason.
+- For included folders, compare `base_fit`, `indexed_supplements`, `retained_supplements`, total `fit` and `unfilled`.
+- Check `temporary_absence` for examples awaiting a second absence check.
+
+If `once` returns `established_temporary_absence`, let indexing continue. The trainer kept the previous compatible publication.
+
 Check `excluded` for missing vectors and other exclusions.
-Check `destination_assessment` for each folder's message count, input group count and deferral reason.
 A repeated deferral means the folder was deferred in the current run and the last comparable publication.
 A missing comparable assessment leaves the previous outcome unknown.
 Check `fit`, `held_out` and `folders` for evaluation counts, precision and recall.

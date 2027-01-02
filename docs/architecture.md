@@ -148,11 +148,13 @@ It uses current indexed destinations and verified vectors for the selected embed
 Corrections retire individual indexed labels. They preserve independent labels and retained import records.
 Verified manual moves can label the indexed source observation with the selected folder.
 The [manual feedback decision](architecture-decisions.md#learn-from-confirmed-manual-moves) defines the required evidence.
-The [training set builder](../src/ish/training_corpus.py) counts each eligible import and indexed observation once.
+The [training set builder](../src/ish/training_corpus.py) separates current observations and protected human decisions from history.
 It keeps observations with the same formatted input in one partition, even if their labels differ.
 
-Each training run reassesses the destinations. A folder needs ten eligible messages and at least two input groups.
-Training requires at least two destinations. It aims to hold out one quarter of the examples.
+Each training run reassesses the destinations. A folder needs ten eligible base messages and at least two input groups.
+Training requires at least two destinations. It aims to hold out one quarter of the base examples.
+The trainer then [supplements small fit sets](architecture-decisions.md#supplement-small-training-sets-from-history) from verified history up to 200 examples per folder.
+The stale-input check includes the candidate pool. Changing even an unused candidate can defer publication until the next attempt.
 Each included folder appears in both sets. The report lists counts and reasons for any deferral.
 It fits a class-balanced random forest with 100 trees and reports precision and recall by folder.
 This evaluation scores all held-out predictions before the automatic sorting thresholds apply.

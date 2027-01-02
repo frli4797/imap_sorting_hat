@@ -6,6 +6,12 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
+### Evaluate selective training history
+
+Compare [selective supplementation](architecture-decisions.md#supplement-small-training-sets-from-history) with all eligible history and with base examples alone.
+Use the same grouped holdout and verified vectors. Check confident correct and incorrect decisions, coverage, deferrals and per-folder support.
+Review the matched results before deciding on release inclusion.
+
 ### Qualify the registry release candidate
 
 Follow the [release procedure](development.md#prepare-a-release-candidate).

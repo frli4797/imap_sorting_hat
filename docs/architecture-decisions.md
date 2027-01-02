@@ -230,9 +230,9 @@ Use observed production behaviour to decide which changes warrant investigation.
 
 | Area | Agreed direction | Still open |
 | --- | --- | --- |
-| [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Sampling limits and any future purge policy. |
+| [History](#separate-retention-from-training-selection) | Preserve filing evidence independently of training selection. | Any future purge policy. |
 | [Embeddings](#choose-the-embedding-input-and-vector-size-separately) | Use profile A for the first registry migration. | Whether production evidence justifies a later change. |
-| [Training](#select-destinations-for-each-training-run) | Require 10 eligible messages per destination and a grouped split. Use a [300-second evidence window](#learn-from-unambiguous-folder-changes) for inferred corrections. | None for these rules. |
+| [Training](#select-destinations-for-each-training-run) | Require 10 eligible base messages per destination and a grouped split. Use a [300-second evidence window](#learn-from-unambiguous-folder-changes) for inferred corrections. | None for these rules. |
 | [Scheduling](#sort-new-mail-before-background-work) | Prioritize arrivals and schedule training at least daily. | Latency target and worker arrangement. |
 | [Automatic moves](#evaluate-automatic-sorting-separately-from-classification) | Keep the existing confidence thresholds and move checks. | Whether observed errors or abstentions warrant recalibration. |
 
@@ -443,16 +443,45 @@ Keep the current compatible model if preparation fails or loses an eligible dest
 ### Count distinct labelled messages during training
 
 **Accepted design.** Count each [eligible observation](#handle-identical-messages-and-vectors) once before sampling and evaluation.
-Count each eligible imported record and each eligible indexed observation independently, even when they probably overlap.
+Preserve each imported record and indexed observation independently, even when they probably overlap.
 Replaying the same import or scanning the same observation adds no example.
 Exclude unresolved labels. Preserve independently valid labels even when they disagree.
 Uncertainty about a copy or independent delivery alone does not invalidate a folder label.
-The [trainer](architecture.md#independent-account-training) uses every independently eligible label.
+The [trainer](architecture.md#independent-account-training) uses all eligible base examples and selects [supplements](#supplement-small-training-sets-from-history) separately.
 
 Keep all examples with the same exact formatted input in one partition, across folders and sources.
 Apply this rule to fitting, calibration, threshold selection and final evaluation whenever those steps run.
 Use the same held-out messages across candidates. Keep threshold selection separate from final evaluation.
 Otherwise repeated text or threshold tuning can inflate the reported results.
+
+### Supplement small training sets from history
+
+**Accepted design.** Recalculate the base and supplements on each offline run within one owner, account and mailbox binding.
+Keep current eligible indexed observations with verified vectors in the base.
+Protect verified manual filings and explicit corrections even after the original observation disappears.
+Apply the existing eligibility, retirement and [MOVE safeguards](#learn-from-confirmed-manual-moves) first.
+
+Exclude removed destinations and ordinary observations from older folder generations before reserving inputs or checking historical conflicts.
+Eligible evidence in folders below the training minimum still counts for these checks.
+One verified absence temporarily excludes an ordinary observation and reserves its input.
+Two verified absences make it a historical candidate within the current folder generation.
+Never infer absence from an incomplete read or a gap.
+Skip replacement when only temporary absences would remove established destinations from a compatible publication.
+Restoring those verified examples must meet both base minimums for every lost destination.
+A genuine loss in another established folder prevents this temporary hold.
+The existing split conflict check remains independent.
+
+1. Qualify destinations and freeze the grouped holdout using the base alone.
+2. Keep every base fit row. For each included destination, fill any shortfall to 200 fit examples from history.
+3. Require a verified vector under the selected profile. Prefer indexed history over eligible imports.
+4. Exclude inputs reserved by current or protected evidence across folders, including deferred destinations and held-out examples.
+5. Reject conflicting historical labels. Select at most one supplement per exact formatted input.
+6. Within each source, order inputs by digest and then exact text. Break ties by observation ID or import key.
+
+History cannot qualify a destination or contribute evaluation rows.
+Equal text limits sampling only. It never proves identity, changes a label or deletes a copy.
+The target addresses sparse fit sets without limiting larger classes.
+A single-account comparison suggested a small gain. The target is provisional and is independent of age.
 
 ### Select destinations for each training run
 
@@ -462,10 +491,10 @@ Users can file examples there while ISH sorts other mail.
 | Set | Rule |
 | --- | --- |
 | Configured destinations | Collect filing evidence for the eligible folders selected by the user, including empty folders. |
-| Training destinations | Recalculate the eligible subset at every training run. Use one application-wide minimum of **10 distinct eligible messages per folder**. |
+| Training destinations | Recalculate the eligible subset at every training run. Use one application-wide minimum of **10 distinct eligible base messages per folder**. |
 | Model destinations | Predict only folders represented in the published classifier. A new folder becomes available after successful publication. |
 
-Count [eligible examples](#count-distinct-labelled-messages-during-training) with verified vectors before splitting the data.
+Count [eligible base examples](#count-distinct-labelled-messages-during-training) with verified vectors before splitting the data.
 Report missing vectors separately. Retain the messages and labels for later runs.
 The minimum limits reliance on very few filings. It gives no guarantee of prediction quality.
 Use the same confidence and move checks for every folder.

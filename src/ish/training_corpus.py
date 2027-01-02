@@ -46,10 +46,48 @@ def resolve_scope(db, registry, owner, account):
     return scope, index, settings
 
 
+@dataclass
+class Corpus:
+    """Keep the base separate from candidate vectors and unconfirmed absences."""
+
+    vectors: list
+    labels: list[str]
+    inputs: list[int]
+    missing: Counter
+    temporary: dict
+    history: dict
+    report: dict
+    digest: str
+
+
+def _candidates(examples, excluded):
+    """Keep independent base labels or a single unambiguous historical input."""
+    base, past = [], []
+    for example in examples:
+        if example.retained or (example.state == "observed" and example.observation.absent_checks >= 2):
+            past.append(example)
+        else:
+            base.append(example)
+    # Even a deferred class or a single absence reserves its input across folders.
+    if base:
+        if past:
+            excluded["history_reserved"] += len(past)
+        return base, True
+    if len({row.label for row in past}) > 1:
+        excluded["history_conflict"] += len(past)
+        return [], False
+    if len(past) > 1:
+        excluded["history_duplicate"] += len(past) - 1
+    # Library readers order imports by key and indexed observations by ID.
+    return [min(past, key=lambda row: row.retained)], False
+
+
 def collect(db, owner, account, scope, index, settings):
-    """Count each verified observation or retained record once within its input group."""
+    """Group verified inputs before deciding if history can supply one fit row."""
     counts, excluded, eligible_by_source = Counter(), Counter(), Counter()
     groups, missing = defaultdict(list), Counter()
+    temporary = defaultdict(list)
+    history = defaultdict(lambda: {"indexed": [], "retained": []})
 
     def invalid_input(retained):
         """Count damaged evidence without consulting its label."""
@@ -64,8 +102,11 @@ def collect(db, owner, account, scope, index, settings):
             excluded[example.state] += 1
         elif example.label is None:
             excluded["missing_label"] += 1
-        elif example.label not in scope.generations:
+        elif not scope.generations.get(example.label):
             excluded["ineligible_destination"] += 1
+        elif (example.state == "observed"
+              and example.observation.uidvalidity != scope.generations[example.label]):
+            excluded["old_generation"] += 1
         elif profile is None:
             excluded["inactive_profile"] += 1
         elif not has_embedding_input(example.message, profile):
@@ -77,22 +118,33 @@ def collect(db, owner, account, scope, index, settings):
     vectors, labels, inputs = [], [], []
     fingerprint = hashlib.sha256()
     for group, ((digest, text), examples) in enumerate(sorted(groups.items())):
-        cached = cached_vector(db, selection, profile, examples[0].message)
+        candidates, base = _candidates(examples, excluded)
+        if not candidates:
+            continue
+        cached = cached_vector(db, selection, profile, candidates[0].message)
         if cached is None:
-            excluded["missing_vector"] += len(examples)
-            missing.update(example.label for example in examples)
+            excluded["missing_vector"] += len(candidates)
+            if base:
+                missing.update(e.label for e in candidates if e.state != "observed" or not e.observation.absent_checks)
             continue
         fingerprint.update(json.dumps((digest, text), ensure_ascii=True).encode())
         fingerprint.update(cached)
         vector = np.frombuffer(cached, dtype="<f8")
-        for example in examples:
-            source = "retained" if example.retained else example.state
-            identity = ("retained", example.key) if example.retained else ("indexed", example.observation.observation_id)
-            fingerprint.update(json.dumps((identity, example.label), ensure_ascii=True).encode())
-            vectors.append(vector)
-            labels.append(example.label)
-            inputs.append(group)
-            eligible_by_source[source] += 1
+        for example in candidates:
+            obs = example.observation
+            identity = ("retained", example.key) if example.retained else ("indexed", obs.observation_id)
+            absence = obs.absent_checks if example.state == "observed" else None
+            fingerprint.update(json.dumps((identity, example.label, example.state, absence)).encode())
+            if not base:
+                history[example.label]["retained" if example.retained else "indexed"].append(vector)
+            elif absence == 1:
+                excluded["temporary_absence"] += 1
+                temporary[example.label].append(group)
+            else:
+                vectors.append(vector)
+                labels.append(example.label)
+                inputs.append(group)
+                eligible_by_source[example.state] += 1
     report = {"retained": counts[True], "indexed": counts[False], "eligible": len(labels),
               "excluded": dict(excluded), "eligible_by_source": dict(eligible_by_source)}
-    return vectors, labels, inputs, missing, report, fingerprint.hexdigest()
+    return Corpus(vectors, labels, inputs, missing, temporary, history, report, fingerprint.hexdigest())
