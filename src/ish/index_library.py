@@ -75,6 +75,7 @@ _OBSERVATION_COLUMNS = {
         "proof_complete INTEGER NOT NULL DEFAULT 0",
         "proof_epoch INTEGER NOT NULL DEFAULT 0",
         "proof_revision TEXT",
+        "training_revision TEXT",
     ),
     "index_folders": (
         "positive_window TEXT",

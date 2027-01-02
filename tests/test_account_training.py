@@ -671,11 +671,14 @@ def test_only_eligible_observations_can_reserve_or_conflict_with_imports(tmp_pat
 
 
 def test_request_saved_training(tmp_path, monkeypatch, capsys):
-    """An owner can request one isolated fit and see real results across restarts."""
+    """Role overrides must not strand a saved request across discovery and trainer restarts."""
+    from ish.account_indexing import _discover
+    from ish.preview_runner import PreviewError
     from ish.account_api import create_app
     from ish.account_training import AccountTraining
 
     registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    monkeypatch.delenv("ISH_DRY_RUN", raising=False)
     service = AccountTraining(registry, "owner", account)
     client = create_app(registry.path, secure_cookie=False).test_client()
     path = f"/v1/accounts/{account}/training"
@@ -693,20 +696,39 @@ def test_request_saved_training(tmp_path, monkeypatch, capsys):
     assert first["status"] == "published"
     assert client.get(path, headers=auth).json["status"] == "awaiting_discovery"
     with registry._connect() as db:
-        db.execute("UPDATE index_scopes SET proof_revision=?", (revision,))
+        # Simulate the registry before the first post-upgrade discovery.
+        db.execute("ALTER TABLE index_scopes DROP COLUMN training_revision")
+    mailbox = synthetic_mailbox()
+    with monkeypatch.context() as indexer:
+        indexer.setenv("ISH_DRY_RUN", "1")
+        config, effective = service.config.network_config("owner", account)
+        assert effective != revision
+        assert client.post(path, headers=auth, json=payload).status_code == 409
+        with pytest.raises(PreviewError, match="discovery_failed"):
+            _discover(registry, "owner", account, effective, None, config, float("inf"))
+        assert service.run()["status"] == "not_due"
+        assert client.get(path, headers=auth).json["status"] == "awaiting_discovery"
+        _discover(registry, "owner", account, effective, mailbox, config, float("inf"))
+    with registry._connect() as db:
+        assert db.execute("SELECT proof_revision FROM index_scopes").fetchone() == (effective,)
         db.execute("INSERT INTO index_coverage (scope, folder, validity, high_water) "
-                   "SELECT scope, name, validity, newest+1 FROM index_folders")
+                   "SELECT scope, name, validity, newest+1 FROM index_folders WHERE eligible")
     assert service.run()["status"] == "not_due"
     assert client.get(path, headers=auth).json["status"] == "awaiting_index"
     with registry._connect() as db:
         db.execute("UPDATE index_coverage SET high_water=high_water-1")
-        db.execute("INSERT INTO index_gaps SELECT scope, name, validity, 500 FROM index_folders LIMIT 1")
+        db.execute("INSERT INTO index_gaps SELECT scope, name, validity, 500 FROM index_folders WHERE eligible LIMIT 1")
     assert client.get(path, headers=auth).json["status"] == "pending"
-    restart = AccountTraining(type(registry)(registry.path), "owner", account)
-    published = restart.run()
+    with monkeypatch.context() as trainer:
+        trainer.setenv("ISH_DRY_RUN", "1")
+        trainer.setenv("ISH_CLASSIFICATION_PROBABILITY_THRESHOLD", "0.61")
+        trainer.setenv("ISH_CLASSIFICATION_RUNNER_UP_GAP_THRESHOLD", "0.22")
+        restart = AccountTraining(type(registry)(registry.path), "owner", account)
+        published = restart.run()
     assert published["status"] == "published" and published["publication"] != first["publication"]
     result = client.get(path, headers=auth).json
     assert result["status"] == "published" and result["gaps"] == 1
+    assert result["revision"] == revision and result["id"] == queue.json["id"]
     assert result["assessment"] == published["destination_assessment"]
     assert client.get(path + "/report", headers=auth).json["published_at"] == published["published_at"]
     assert result["last_publication"] == result["finished_at"] == published["published_at"]
@@ -721,7 +743,7 @@ def test_request_saved_training(tmp_path, monkeypatch, capsys):
 
 
 def test_training_request_isolation_and_supersession(tmp_path, monkeypatch):
-    """Reject stale forms, wrong owners and cross-origin sends."""
+    """Reject wrong owners, cross-origin sends and stale forms even after an edit and revert."""
     from ish.account_api import create_app
     from ish.account_configuration import AccountConfigurationService
 
@@ -740,11 +762,39 @@ def test_training_request_isolation_and_supersession(tmp_path, monkeypatch):
     assert client.post(path, headers=auth, json=dict(form, force=True)).status_code == 409
     request = client.post(path, headers={"Origin": "http://localhost"}, json=form).json
     assert request["status"] == "awaiting_discovery"
-    AccountConfigurationService(registry).update("owner", account, revision, dict(dry_run=True))
+    config = AccountConfigurationService(registry)
+    original = config.resolve("owner", account).values["dry_run"]
+    config.update("owner", account, revision, dict(dry_run=not original))
+    config.update("owner", account, config.resolve("owner", account).revision, dict(dry_run=original))
     assert client.get(path).json["status"] == "superseded"
     assert client.post(path, headers=auth, json=form).status_code == 409
     with registry._connect() as db:
         assert db.execute("SELECT id FROM training_requests").fetchall() == [(request["id"],)]
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "published"])
+def test_legacy_training_request_requires_fresh_submission(tmp_path, monkeypatch, capsys, status):
+    """Never claim an old effective revision, even if this role has the same environment."""
+    from ish.account_training import AccountTraining
+    from ish.training_requests import training_status
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 0, 36)
+    args = registry, "owner", account
+    service = AccountTraining(*args)
+    first = service.run()
+    revision = service.config.resolve("owner", account).revision
+    request = training_status(*args, dict(revision=revision, previous=None))
+    with registry._connect() as db:
+        db.execute("UPDATE training_requests SET revision=?, status=?, finished_at=?",
+                   (revision, status, first["published_at"] if status == "published" else None))
+        db.execute("UPDATE index_scopes SET proof_revision=?", (revision,))
+        db.execute("INSERT INTO index_coverage (scope, folder, validity, high_water) "
+                   "SELECT scope, name, validity, newest FROM index_folders")
+    assert service.run()["status"] == "not_due"
+    assert training_status(*args)["status"] == "superseded"
+    assert service.report() == first
+    fresh = training_status(*args, dict(revision=revision, previous=request["id"]))
+    assert fresh["id"] != request["id"] and fresh["status"] == "awaiting_discovery"
 
 
 @pytest.mark.parametrize("outcome", ["published", "stale_inputs", "arrivals", "publication_failed", "insufficient_examples"])
@@ -758,9 +808,10 @@ def test_claimed_training_attempt(tmp_path, monkeypatch, capsys, outcome):
     args = registry, "owner", account
     service = AccountTraining(*args)
     first = service.run()
-    revision = service.config.resolve("owner", account).revision
+    settings = service.config.resolve("owner", account)
+    revision = settings.revision
     with registry._connect() as db:
-        db.execute("UPDATE index_scopes SET proof_revision=?", (revision,))
+        db.execute("UPDATE index_scopes SET training_revision=?", (settings.training_revision,))
         db.execute("INSERT INTO index_coverage (scope, folder, validity, high_water) "
                    "SELECT scope, name, validity, newest FROM index_folders")
         if outcome == "insufficient_examples":

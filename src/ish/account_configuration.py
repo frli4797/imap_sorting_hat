@@ -300,9 +300,10 @@ class CredentialProvider:
 
 @dataclass(frozen=True)
 class EffectiveConfiguration:
-    """Hold public IMAP settings and protected sorter inputs at one revision."""
+    """Keep the effective revision separate from the saved version shared by imported account roles."""
 
     revision: str
+    training_revision: str | None
     values: dict
     base_settings: dict = field(repr=False)
     sealed_credential: bytes | None = field(repr=False)
@@ -407,7 +408,9 @@ class AccountConfigurationService:
                 enabled, live, interval, live_binding = row
                 automation = {"automatic_sorting": bool(enabled), "automatic_live_moves": bool(live),
                               "poll_interval_seconds": interval}
-        return EffectiveConfiguration(revision, values, base, sealed, managed, bound, embedding, live_binding, automation)
+        training_revision = f"saved:{account}:{version}" if sorter_settings is not None else None
+        return EffectiveConfiguration(revision, training_revision, values, base, sealed, managed, bound,
+                                      embedding, live_binding, automation)
 
     def resolve(self, owner, account, db=None, *, require_imported=False):
         """Resolve the current snapshot without decrypting credentials."""

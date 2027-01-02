@@ -30,6 +30,8 @@ Check that history supplements small fit sets toward 200 without limiting larger
 Verify that temporary absence alone preserves the established model.
 Check the training report for `base-input-groups-v2`.
 Verify [Retrain now](accounts.md#retrain-after-changing-folders) after a folder change.
+Check the upgrade from RC6 with different dry-run and threshold overrides across registry roles.
+Verify that earlier requests stay superseded and fresh requests proceed after discovery.
 Check request recovery and the next scheduled training cycle.
 Compare the [model report](accounts.md#view-the-model-report) for older and new publications.
 Verify that **Back to Preview** preserves the selection.

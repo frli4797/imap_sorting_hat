@@ -282,8 +282,8 @@ class AccountTraining:
     def _run(self, db, force, interval, candidate_profile, request):
         """Fit outside a write transaction and reject changed training inputs."""
         version, scope, index, settings = self._read(db)
-        if request and ((scope.binding, scope.revision) != request[1]
-                        or training_requests.readiness(db, index, scope.revision) != "pending"):
+        if request and ((scope.binding, settings.training_revision) != request[1]
+                        or training_requests.readiness(db, index, settings.training_revision) != "pending"):
             return {"status": "stale_inputs"}
         starting = scope
         selection = scope.selection
@@ -358,7 +358,7 @@ class AccountTraining:
                 if db.execute("PRAGMA data_version").fetchone()[0] != version or self._scope(db)[0] != starting:
                     return dict(report, status="stale_inputs")
                 # Arrivals can advance during fitting without changing a single training example.
-                if request and training_requests.readiness(db, index, scope.revision) != "pending":
+                if request and training_requests.readiness(db, index, settings.training_revision) != "pending":
                     return dict(report, status="stale_inputs")
                 report.update(status="published", published_at=self.clock())
                 preserve_legacy_discovery(db, self.registry, self.owner, self.account, settings, scope=index)
