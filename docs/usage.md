@@ -277,6 +277,8 @@ It can continue to use an earlier compatible model after a failed fit.
 
 The base includes current indexed examples, verified manual filings and explicit corrections.
 History can [supplement the fit](architecture-decisions.md#supplement-small-training-sets-from-history) only after the trainer qualifies folders and sets aside evaluation examples.
+Only eligible evidence can block a matching historical input. This includes sparse folders and one verified absence.
+Removed destinations and earlier generations of ordinary observations cannot block it.
 The target is 200 fit examples per folder. Larger base sets keep all their fit examples.
 The new rules apply at the next successful training run. Existing compatible models stay available.
 

@@ -642,3 +642,26 @@ def test_temporary_absence_protects_only_recoverable_established_classes(tmp_pat
     assert refresh(0)["status"] == "published"
     confirmed = refresh(2)
     assert confirmed["status"] == "published" and folder not in confirmed["destinations"]
+
+
+def test_only_eligible_observations_can_reserve_or_conflict_with_imports(tmp_path, monkeypatch, capsys):
+    """Ignore stale generations and removed destinations before comparing exact inputs."""
+    from ish.account_training import AccountTraining
+
+    registry, account, _ = corpus(tmp_path, monkeypatch, capsys, 18, 36)
+    target, _, stale, removed, sparse = DESTINATIONS[:5]
+    with registry._connect() as db:
+        scope, = db.execute("SELECT id FROM index_scopes").fetchone()
+        for uid, (folder, absent) in enumerate(((stale, 0), (stale, 2), (removed, 0), (removed, 2),
+                                                (sparse, 0), (sparse, 1)), 1):
+            key, = db.execute("SELECT hash FROM index_content WHERE json_extract(payload,'$[3]')=?",
+                              (f"Archive body {uid * 2}",)).fetchone()
+            db.execute(_INSERT_OBSERVATION, (scope, folder, uid, key, 0, absent))
+        db.execute("UPDATE index_folders SET validity=2 WHERE name=?", (stale,))
+        db.execute("UPDATE index_folders SET listed=0 WHERE name=?", (removed,))
+    report = AccountTraining(registry, "owner", account).run(force=True)
+    # Of nine eligible imports, only the two in the sparse current generation are reserved.
+    assert report["destination_assessment"][target]["retained_supplements"] == 7
+    assert report["destination_assessment"][sparse]["reason"] == "insufficient_messages"
+    assert report["excluded"]["old_generation"] == 2
+    assert report["excluded"]["ineligible_destination"] == 2

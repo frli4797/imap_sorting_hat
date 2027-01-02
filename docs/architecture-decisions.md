@@ -461,6 +461,8 @@ Keep current eligible indexed observations with verified vectors in the base.
 Protect verified manual filings and explicit corrections even after the original observation disappears.
 Apply the existing eligibility, retirement and [MOVE safeguards](#learn-from-confirmed-manual-moves) first.
 
+Exclude removed destinations and ordinary observations from older folder generations before reserving inputs or checking historical conflicts.
+Eligible evidence in folders below the training minimum still counts for these checks.
 One verified absence temporarily excludes an ordinary observation and reserves its input.
 Two verified absences make it a historical candidate within the current folder generation.
 Never infer absence from an incomplete read or a gap.

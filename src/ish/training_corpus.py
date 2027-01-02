@@ -60,7 +60,7 @@ class Corpus:
     digest: str
 
 
-def _candidates(examples, generations, excluded):
+def _candidates(examples, excluded):
     """Keep independent base labels or a single unambiguous historical input."""
     base, past = [], []
     for example in examples:
@@ -72,24 +72,14 @@ def _candidates(examples, generations, excluded):
     if base:
         if past:
             excluded["history_reserved"] += len(past)
-    elif len({row.label for row in past}) > 1:
+        return base, True
+    if len({row.label for row in past}) > 1:
         excluded["history_conflict"] += len(past)
         return [], False
-
-    candidates = []
-    for example in base or past:
-        if not generations.get(example.label):
-            excluded["ineligible_destination"] += 1
-        elif (example.state == "observed"
-              and example.observation.uidvalidity != generations[example.label]):
-            excluded["old_generation"] += 1
-        else:
-            candidates.append(example)
-    if not base and len(candidates) > 1:
-        excluded["history_duplicate"] += len(candidates) - 1
-        # Library readers order imports by key and indexed observations by ID.
-        candidates = [min(candidates, key=lambda row: row.retained)]
-    return candidates, bool(base)
+    if len(past) > 1:
+        excluded["history_duplicate"] += len(past) - 1
+    # Library readers order imports by key and indexed observations by ID.
+    return [min(past, key=lambda row: row.retained)], False
 
 
 def collect(db, owner, account, scope, index, settings):
@@ -112,6 +102,11 @@ def collect(db, owner, account, scope, index, settings):
             excluded[example.state] += 1
         elif example.label is None:
             excluded["missing_label"] += 1
+        elif not scope.generations.get(example.label):
+            excluded["ineligible_destination"] += 1
+        elif (example.state == "observed"
+              and example.observation.uidvalidity != scope.generations[example.label]):
+            excluded["old_generation"] += 1
         elif profile is None:
             excluded["inactive_profile"] += 1
         elif not has_embedding_input(example.message, profile):
@@ -123,7 +118,7 @@ def collect(db, owner, account, scope, index, settings):
     vectors, labels, inputs = [], [], []
     fingerprint = hashlib.sha256()
     for group, ((digest, text), examples) in enumerate(sorted(groups.items())):
-        candidates, base = _candidates(examples, scope.generations, excluded)
+        candidates, base = _candidates(examples, excluded)
         if not candidates:
             continue
         cached = cached_vector(db, selection, profile, candidates[0].message)
