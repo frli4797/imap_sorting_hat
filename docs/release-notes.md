@@ -1,7 +1,7 @@
-# Release notes for v0.3.0-rc.4
+# Release notes for v0.3.0-rc.5
 
-Review the schema change before upgrading from RC3.
-The planned Git tag is `v0.3.0-rc.4`, the Docker tag is `0.3.0-rc.4` and the Python package version is `0.3.0rc4`.
+Review the upgrade steps for your current registry version.
+The planned Git tag is `v0.3.0-rc.5`, the Docker tag is `0.3.0-rc.5` and the Python package version is `0.3.0rc5`.
 The release workflow leaves `latest` unchanged for candidates.
 
 **Caution.** The image starts the standalone sorter by default.
@@ -9,9 +9,42 @@ Use explicit commands for the registry services.
 Never let two sorters move mail in the same mailbox.
 A dry run can still read mail and incur embedding charges.
 
-## Upgrading from v0.3.0-rc.3
+## Upgrading from v0.3.0-rc.4
 
-**Warning.** RC4 upgrades the registry from schema 9 to 10 at startup.
+RC5 keeps registry schema 10. Follow the [shared upgrade steps](#registry-upgrade-and-rollback).
+
+### Selective training history
+
+[Refactor #100](https://github.com/frli4797/imap_sorting_hat/pull/100) changes which examples the next training run uses.
+The upgrade keeps the current compatible model. Predictions can change after the trainer publishes a replacement.
+
+The base includes eligible current indexed observations, verified manual filings and explicit corrections with verified vectors.
+At least two destinations must qualify. Each needs ten eligible base messages and two distinct inputs.
+The trainer uses only the base to qualify destinations and set aside grouped evaluation examples.
+
+The trainer keeps all base fit examples. For each included destination below 200 fit examples, it adds eligible history toward 200.
+It prefers indexed history over imports. Some folders can remain below the target.
+
+One verified absence temporarily excludes an ordinary observation. A second can make it eligible as history.
+If temporary absences alone would remove established destinations, the trainer keeps the compatible model.
+For `established_temporary_absence`, let indexing continue.
+
+Check the [training report](usage.md#train-a-registry-account-offline) for `evaluation_method` set to `base-input-groups-v2`.
+The evaluation population changed. Do not compare precision or recall directly with earlier reports.
+
+### MOVE diagnostics in RC5
+
+[Fix #98](https://github.com/frli4797/imap_sorting_hat/pull/98) accepts quoted and unquoted Message-ID field names in the final IMAP response before MOVE.
+Both spellings can supply the same private fingerprint without another request.
+Duplicate sections, conflicting offsets or missing evidence leave the fingerprint empty.
+Keep Message-IDs and fingerprints out of logs.
+
+The fix applies only to new dispatches. It leaves existing claims and receipts unchanged.
+Never repeat a MOVE to collect missing evidence.
+
+## Registry upgrade and rollback
+
+**Warning.** When upgrading from RC3, RC5 changes the registry from schema 9 to 10 at startup.
 RC3 cannot open the upgraded registry. These precautions also apply when upgrading from earlier candidates.
 
 1. Stop all registry services. Check for unfinished operations before upgrading.
@@ -21,7 +54,12 @@ RC3 cannot open the upgraded registry. These precautions also apply when upgradi
 
 For rollback, stop the services and preserve the latest registry and key.
 [Reconcile later actions](migration.md#reconcile-actions-before-resuming) before resuming with the matching application and backup.
+Switching back to the RC4 image does not restore a previous model.
 A restore cannot reverse mail moves or charges.
+
+## Upgrading from v0.3.0-rc.3
+
+Review the [schema warning and upgrade steps](#registry-upgrade-and-rollback) before starting RC5.
 
 ### IMAP folder tree
 
@@ -110,7 +148,7 @@ Check [`oversized_pending` and `unreadable_pending`](usage.md#index-an-imported-
 | --- | --- |
 | Account management | Use the [web interface or CLI](accounts.md) to manage accounts, preview suggestions and approve moves. |
 | Indexing | [Index each imported account](usage.md#index-an-imported-account) separately. A zero pending count can precede complete embedding discovery. |
-| Training | [Train offline](usage.md#train-a-registry-account-offline) from retained and indexed examples. Each destination needs at least ten eligible messages and two distinct input groups. |
+| Training | [Train offline](usage.md#train-a-registry-account-offline) from retained and indexed examples. Each destination needs at least ten eligible base messages and two distinct input groups. |
 | Sorting | Preview and [automatic sorting](usage.md#run-registry-automatic-sorting) share the published model. A destination or ignore edit pauses predictions until successful folder discovery. |
 | Monitoring | Check [pass results, outstanding requests and model status](registry-monitoring.md). Keep private recovery logs out of central collection. |
 

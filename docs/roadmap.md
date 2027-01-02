@@ -6,27 +6,28 @@ For design choices, see the [architecture decisions](architecture-decisions.md).
 
 ## Now
 
-### Evaluate selective training history
-
-Compare [selective supplementation](architecture-decisions.md#supplement-small-training-sets-from-history) with all eligible history and with base examples alone.
-Use the same grouped holdout and verified vectors. Check confident correct and incorrect decisions, coverage, deferrals and per-folder support.
-Review the matched results before deciding on release inclusion.
-
 ### Qualify the registry release candidate
 
 Follow the [release procedure](development.md#prepare-a-release-candidate).
-Review the [v0.3.0-rc.4 release notes](release-notes.md) before tagging.
+Review the [v0.3.0-rc.5 release notes](release-notes.md) before tagging.
 Require the same offline and browser checks for manual and tagged releases.
 After approval, verify the CI build against the source commit, image digest and converter checksum.
-On the pinned image, rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
+On the pinned image, verify that RC5 opens an RC4 registry without changing schema 10.
+Rehearse the RC3 upgrade to schema 10 and recovery with a matching schema 9 backup.
 Use a synthetic mailbox to check the discovery notice before opening **Account details**.
 Verify that the [folder tree](accounts.md#edit-imap-settings) shows saved recursive rules and respects ignored folders.
 Check that edits clear effective roles until **Refresh folders** succeeds.
 Verify local Preview and dry-run controls.
 Check repeated Preview requests, account isolation and recovery after a worker timeout.
 Use synthetic mail to check skipped suggestions, manual filing, suggestion approvals and move receipts.
-Verify that missing Message-ID evidence leaves the fingerprint empty. Keep private evidence out of logs.
+Check that quoted and unquoted Message-ID field names produce identical fingerprints for the same eligible header and mailbox.
+Verify that missing or ambiguous evidence leaves the fingerprint empty. Keep private evidence out of logs.
 Check training feedback for verified manual moves. Verify that uncertain and automatic moves give no feedback.
+Use a synthetic registry to check [selective training history](architecture-decisions.md#supplement-small-training-sets-from-history).
+Verify that only base examples qualify folders and supply the grouped evaluation set.
+Check that history supplements small fit sets toward 200 without limiting larger sets.
+Verify that temporary absence alone preserves the established model.
+Check the training report for `base-input-groups-v2`.
 Verify [normal polling with a known gap](https://github.com/frli4797/imap_sorting_hat/pull/80) and no other backlog. Coverage should remain partial.
 Keep `latest` on the stable release.
 
