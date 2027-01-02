@@ -113,6 +113,7 @@ Use `null` for the first request. The usual authentication and same-origin rules
 
 A 202 response acknowledges the request. Repeated submissions while pending or running share the same request.
 A stale revision or a late repeat after completion returns 409. Reload status before submitting another request.
+Use the API's effective revision even when worker settings differ. Process overrides alone cannot supersede a queued request.
 
 - `status` starts at `idle`. A request can be `awaiting_discovery`, `awaiting_index`, `pending` or `running`.
   Running means the trainer claimed the request. It can resume after interruption.
@@ -121,6 +122,7 @@ A stale revision or a late repeat after completion returns 409. Reload status be
 - Terminal results include `published`, `insufficient_examples`, `stale_inputs`, `fit_failed` and `publication_failed`.
   `assessment` maps destination names to that attempt's counts and deferral reasons when available.
   `superseded` hides results for earlier settings or a different mailbox.
+  It also covers requests from RC6 that lack the saved configuration version.
 - After discovery, GET includes current counts of oversized gaps (`gaps`), incomplete folder sweeps
   (`incomplete`) and outstanding embedding checks (`queued`). A zero queue does not prove complete coverage.
 

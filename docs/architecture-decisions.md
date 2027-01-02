@@ -883,6 +883,12 @@ Any requested mailbox correction requires [separate approval and fresh checks](#
 Manual indexing, retraining and regeneration use the same [priorities](#sort-new-mail-before-background-work) as scheduled work.
 Let users leave the page and return to check progress, failures and the last successful publication.
 
+Bind a manual training request to the owner, account, mailbox and saved configuration version.
+The API, indexer and trainer can use different dry-run and threshold overrides.
+Keep the effective revision for API submissions, correction proof, training consistency checks and MOVE safety.
+Record the saved revision separately on successful index discovery.
+This lets the trainer verify discovery across roles and reject intervening edits, even after a revert.
+
 ## Separate frontend source and keep one deployment
 
 The original picker script handled requests, account selection, rendering and

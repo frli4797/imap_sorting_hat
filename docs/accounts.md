@@ -125,6 +125,9 @@ If the wait persists, ask the operator to check indexing and the training poller
 A settings change supersedes the request. If inputs changed during fitting, let indexing settle and request training again.
 Only successful publication changes the daily due time. The last mailbox publication may belong to a separate run.
 
+After upgrading from RC6, earlier requests show as superseded. The trainer cannot resume them.
+Check the model report before requesting a new fit. Wait for the indexer to discover folders again.
+
 ## View the model report
 
 Select an imported account. Choose **View model report** in Preview.

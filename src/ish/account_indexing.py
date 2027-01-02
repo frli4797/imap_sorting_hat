@@ -164,7 +164,7 @@ def _discover(registry, owner, account, revision, imap, config, deadline):
         policy = destination_policy(snapshot.values)
         scan_policy = source_policy(snapshot.values)
         previous = db.execute("SELECT name, eligible, listed FROM index_folders WHERE scope=?", (scope,)).fetchall()
-        discover_scan(db, scope, revision, {name for name, _, listed in previous if listed} != folders.keys())
+        discover_scan(db, scope, snapshot, {name for name, _, listed in previous if listed} != folders.keys())
         for name, was_eligible, _ in previous:
             if was_eligible != (name in eligible):
                 db.execute(

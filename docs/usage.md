@@ -257,6 +257,10 @@ With the indexer and training poller running, owners can [request a fit in Accou
 The poller checks pending requests every minute, including before the daily run is due.
 Requests arriving after a fit starts wait for the next poll. The CLI `once` command runs independently.
 
+Upgrade all registry roles together. Mixed versions can supersede requests or leave them waiting for discovery.
+Keep the dry-run safeguards for each role. The indexer records the saved account version on its next successful folder discovery.
+Until then, new requests wait. [Check earlier requests](accounts.md#retrain-after-changing-folders) before submitting again.
+
 1. [Index the imported account](#index-an-imported-account).
 2. [Fill registry embeddings](#fill-registry-embeddings) for the selected profile.
 3. Check that at least two destinations have ten eligible base messages and two distinct inputs each.

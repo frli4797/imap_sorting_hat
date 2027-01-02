@@ -24,12 +24,13 @@ def start_scan(registry, owner, account, revision):
             )
 
 
-def discover_scan(db, scope, revision, folders_changed):
-    """Begin proof for a new scope and invalidate earlier discovery identities."""
+def discover_scan(db, scope, snapshot, folders_changed):
+    """Stamp saved settings for training while keeping correction proof tied to the effective revision."""
     db.execute(
-        """UPDATE index_scopes SET proof_pass=MAX(1, proof_pass), proof_revision=?,
+        """UPDATE index_scopes SET proof_pass=MAX(1, proof_pass), training_revision=?, proof_revision=?,
            proof_epoch=CASE WHEN proof_revision IS NOT ? OR ? THEN MAX(1, proof_pass) ELSE proof_epoch END
-           WHERE id=?""", (revision, revision, folders_changed, scope),
+           WHERE id=?""",
+        (snapshot.training_revision, snapshot.revision, snapshot.revision, folders_changed, scope),
     )
 
 

@@ -28,8 +28,8 @@ def _latest(db, owner, account):
 
 def readiness(db, index, revision):
     """Wait for a saved-settings LIST and known arrivals, independently of historical gaps."""
-    if (index is None or not any(row[1] == "proof_revision" for row in db.execute("PRAGMA table_info(index_scopes)"))
-            or not db.execute("SELECT 1 FROM index_scopes WHERE id=? AND proof_revision=?",
+    if (index is None or not any(row[1] == "training_revision" for row in db.execute("PRAGMA table_info(index_scopes)"))
+            or not db.execute("SELECT 1 FROM index_scopes WHERE id=? AND training_revision=?",
                               (index, revision)).fetchone()):
         return "awaiting_discovery"
     if db.execute(
@@ -47,12 +47,12 @@ def training_status(registry, owner, account, submit=None):
     with registry._connect(read_only=submit is None) as db:
         db.execute("BEGIN" if submit is None else "BEGIN IMMEDIATE")
         index, settings = scoped_id(db, registry, owner, account)
-        binding, revision = mailbox_binding(settings.values), settings.revision
+        binding, revision = mailbox_binding(settings.values), settings.training_revision
         row = _latest(db, owner, account)
         identity = row[2] if row else None
         current = row and row[:2] == (binding, revision)
         if submit is not None:
-            if set(submit) != {"revision", "previous"} or submit["revision"] != revision:
+            if set(submit) != {"revision", "previous"} or submit["revision"] != settings.revision:
                 raise ConfigurationError(409, "revision_conflict", "Reload Account details before retraining.")
             if not current or row[5] is not None:
                 if submit["previous"] != identity:
@@ -63,7 +63,7 @@ def training_status(registry, owner, account, submit=None):
                            (owner, account, binding, revision, identity, time()))
                 row = _latest(db, owner, account)
                 current = True
-        result = dict(id=identity, revision=revision, status="idle", last_publication=None)
+        result = dict(id=identity, revision=settings.revision, status="idle", last_publication=None)
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='account_training_models'").fetchone():
             saved = db.execute("SELECT published_at FROM account_training_models WHERE owner=? AND account=? AND binding=?",
                                (owner, account, binding)).fetchone()
@@ -96,9 +96,9 @@ def claim(db, registry, owner, account):
         return None
     db.execute("BEGIN")
     index, settings = scoped_id(db, registry, owner, account)
-    if row[:2] != (mailbox_binding(settings.values), settings.revision):
+    if row[:2] != (mailbox_binding(settings.values), settings.training_revision):
         status = "superseded"
-    elif readiness(db, index, settings.revision) == "pending":
+    elif readiness(db, index, settings.training_revision) == "pending":
         status = "running"
     elif row[4] == "running":
         status = "pending"
