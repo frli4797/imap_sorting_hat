@@ -1278,6 +1278,7 @@ def test_model_report_comparison(approval_fixture, approval_url):
                               confidence=dict(accepted=n - 10, correct=hits - 10, errors=n - hits,
                                               precision=(hits - 10) / (n - 10), coverage=(n - 10) / n,
                                               correct_share=(hits - 10) / n))
+        rows["Accounts"].update(base_fit=90, indexed_supplements=0)
         rows["Bookings"] = dict(reason="insufficient_messages", eligible=4, groups=4, missing_vectors=2)
         rows["Family"].update(precision=None, predicted=0, correct=0, recall=0, confidence=dict(
             accepted=0, correct=0, errors=0, precision=None, coverage=0, correct_share=0))
@@ -1340,6 +1341,7 @@ def test_model_report_comparison(approval_fixture, approval_url):
             expect(rows.first).to_contain_text("Accounts")
         report.locator("tbody summary").first.press("Enter")
         expect(rows.first).to_contain_text("30 predicted here")
+        expect(rows.first).to_contain_text("0 indexed and Unavailable retained supplements")
         page.locator("#leave-report").click()
         expect(view).to_be_focused()
         old_model = True

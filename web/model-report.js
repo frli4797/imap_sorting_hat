@@ -24,7 +24,7 @@ function evidence(parent, name, row) {
     return;
   }
   if (row.base_fit != null) {
-    add(details, "p", `Fit · ${row.base_fit} base, ${row.indexed_supplements} indexed and ${row.retained_supplements} retained supplements`);
+    add(details, "p", `Fit · ${row.base_fit} base, ${number(row.indexed_supplements)} indexed and ${number(row.retained_supplements)} retained supplements`);
   }
   add(details, "p", `Top choice · ${row.predicted} predicted here, ${row.correct} correct`);
   const c = row.confidence;
