@@ -140,6 +140,7 @@ The report describes the latest compatible publication independently of the last
 - Optional `confidence` gives `accepted`, `correct`, `errors`, `precision`, `coverage` and `correct_share`.
   The overall block records the trainer's evaluated `probability` and `gap` thresholds.
   Folder blocks count accepted predictions by predicted folder and `covered` examples by actual folder.
+  Inconsistent confidence counts hide only confidence results. Inconsistent top choice counts return `report_unavailable`.
 
 See [View the model report](accounts.md#view-the-model-report) for interpretation and limitations.
 

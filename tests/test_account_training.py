@@ -881,6 +881,7 @@ assert "sklearn" not in sys.modules
     legacy.pop("confidence")
     legacy["evaluation_method"] = "exact-input-groups-v1"
     legacy["folders"][DESTINATIONS[0]].update(predicted=0, precision=0, correct=0, note="private")
+    legacy["folders"][DESTINATIONS[1]]["predicted"] = legacy["held_out"]
     with registry._connect() as db:
         db.execute("UPDATE account_training_models SET report=?", (json.dumps(legacy),))
         db.execute("UPDATE index_folders SET listed=0 WHERE name=?", (DESTINATIONS[2],))
@@ -888,9 +889,37 @@ assert "sklearn" not in sys.modules
     assert "confidence" not in result and result["evaluation_method"] == "exact-input-groups-v1"
     assert result["folders"][DESTINATIONS[0]]["precision"] is None
     assert DESTINATIONS[2] not in result["folders"]
+    legacy["folders"][DESTINATIONS[0]]["correct"] = 1
+    with registry._connect() as db:
+        db.execute("UPDATE account_training_models SET report=?", (json.dumps(legacy),))
+    assert read()["status"] == "report_unavailable"
     with registry._connect() as db:
         db.execute("UPDATE index_folders SET validity=2 WHERE name=?", (DESTINATIONS[0],))
     assert read()["status"] == "no_compatible_model"
     with registry._connect() as db:
         db.execute("UPDATE index_folders SET revision=''")
     assert read()["status"] == "awaiting_folder_discovery"
+
+
+def test_report_confidence_requires_consistent_counts():
+    """Predictions to B may exceed its support, but coverage must count actual B rows."""
+    from types import SimpleNamespace
+    from ish.model_report import _summary
+
+    scope = SimpleNamespace(destinations=["A", "B"])
+    decisions = dict(probability=.6, gap=.1, accepted=2, correct=1, folders={
+        "A": dict(accepted=0, correct=0, covered=1),
+        "B": dict(accepted=2, correct=1, covered=1),
+    })
+    report = dict(compatibility=dict(destinations=scope.destinations), fit=8, held_out=2, folders={
+        "A": dict(fit=4, predicted=0, correct=0, held_out=1),
+        "B": dict(fit=4, predicted=2, correct=1, held_out=1),
+    }, confidence=decisions)
+    assert _summary(report, scope)["folders"]["B"]["confidence"]["coverage"] == 1
+    for changes in (dict(correct=3), dict(accepted=1), dict(folders={}),
+                    dict(folders={"A": decisions["folders"]["A"], "B": dict(accepted=2, correct=1)}),
+                    dict(folders={"A": decisions["folders"]["A"], "B": dict(accepted=2, correct=1, covered=2)})):
+        report["confidence"] = decisions | changes
+        result = _summary(report, scope)
+        assert result["accuracy"] == .5 and "confidence" not in result
+        assert all("confidence" not in row for row in result["folders"].values())
