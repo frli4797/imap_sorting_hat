@@ -176,6 +176,18 @@ def create_app(
             raise ConfigurationError(400, "invalid_configuration", "Send an IMAP settings object.")
         return payload
 
+    @app.route("/v1/accounts/<account_id>/training", methods=["GET", "POST"])
+    def training(account_id):
+        """Inspect or queue one offline fit for the owner's saved settings."""
+        from .training_requests import training_status
+
+        owner = authenticated_owner()
+        if owner is None:
+            return unauthorized()
+        configurations.authorize(owner, account_id)
+        submit = configuration_payload() if request.method == "POST" else None
+        return training_status(registry, owner, account_id, submit), 202 if submit is not None else 200
+
     @app.route("/v1/accounts/<account_id>/imap", methods=["GET", "PATCH"])
     def imap_configuration(account_id):
         """Show sanitized effective settings or save an explicit revisioned update."""
