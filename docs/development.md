@@ -27,27 +27,49 @@ offline suite and the build both run on GitHub-hosted runners.
 
 ## Prepare a release candidate
 
-**Caution.** Pushing a release tag or starting the [release workflow](../.github/workflows/release.yml) can publish an image.
+**Caution.** Pushing a version tag or starting the [release workflow](../.github/workflows/release.yml) can publish a Docker image and a GitHub Release.
 Use [edge validation](#validate-the-edge-image) for a build without publication.
 
-1. Choose a version. For example, Git tag `v0.3.0-rc.1` corresponds to Docker tag `0.3.0-rc.1` and Python version `0.3.0rc1`.
+1. Choose a version. Git tag `v0.3.0-rc.1` corresponds to Docker tag `0.3.0-rc.1` and Python version `0.3.0rc1`.
 2. Check the package version in [pyproject.toml](../pyproject.toml).
-3. Review the [release notes](release-notes.md) and [offline tests](#offline-tests).
-4. Obtain approval before tagging the reviewed commit.
-5. Check the release log for the tested commit, Docker tags, image digest and converter SHA-256 checksum.
-6. Compare the tag and converter from a clean checkout with that record.
-7. [Verify the published image](docker.md#select-and-promote-one-image) by its multi-platform index digest.
+3. Review the [offline tests](#offline-tests) and [release notes](release-notes.md) at the selected commit.
+   Start the notes with `# Release notes for v0.3.0-rc.1` for this example.
+   Use simple inline Markdown links. The workflow pins relative links and anchors to the tagged files.
+4. Check for an existing Docker version, Git tag, GitHub Release or draft. Resolve conflicts before starting.
+5. Obtain approval for the reviewed commit and publication. Start only one release at a time.
+6. Push the approved version tag or use the manual procedure below.
+7. Compare the tested commit, tag and converter SHA-256 checksum with a clean checkout.
+8. [Verify the published image](docker.md#select-and-promote-one-image) by its multi-platform index digest.
+9. Check the GitHub Release notes, links, source commit, workflow run, digest and checksum.
 
-For a manual release, run the [release workflow](../.github/workflows/release.yml) from `main`.
-Specify the source in `ref`.
-Enter the Docker tag without the leading `v` in `version`.
-The release builds the commit that passed the tests, even if a branch moves.
-Manual and tagged releases require the same browser checks and converter.
-An older commit that lacks either requirement cannot pass.
+### Publish manually
 
-A stable version such as `0.3.0` also updates `latest` unless you select `skip_latest` during manual release.
-Candidates always leave `latest` unchanged.
-Use other names for custom edge builds.
+Run the [release workflow](../.github/workflows/release.yml) from `main`.
+Set `ref` to the approved commit, tag or branch. Enter the Docker tag without the leading `v` in `version`.
+Select `create_tag` only with approval to create a missing Git tag.
+The workflow creates that tag at the tested commit after it verifies the published image.
+An existing tag must resolve to that commit. The workflow never moves tags.
+
+Both paths require the same browser checks and converter. The build uses the tested commit even if a branch moves.
+Candidates become GitHub prereleases and leave both latest designations unchanged.
+Stable releases update Docker `latest` and GitHub's latest release unless you select `skip_latest`.
+
+### Recover a partial release
+
+Docker and GitHub publish separately. External edits can race the workflow.
+The read-only check can miss private drafts. Only the final GitHub job has write access and checks for drafts again.
+The workflow requires public Docker Hub access.
+It checks for a missing version manifest and a readable repository before a push.
+A matching published release with an existing image skips the push and keeps human edits.
+If only the image or release exists, a full run stops. Never adopt an image from an unknown run.
+A draft, conflicting release type or conflicting tag blocks publication.
+
+- If `publish` alone fails, check the tag, release and image before retrying.
+  Rerun only the failed `publish` job in the same run.
+  It checks the public Docker version digest, tag and releases again without rebuilding.
+- If the push outcome is unknown, stop. Compare the run log with Docker Hub, including `latest` for stable releases.
+  Reconcile any missing evidence or conflicts with the maintainer before another run.
+  Do not overwrite an existing version or delete a tag to force a retry.
 
 ## Offline tests
 
